@@ -37,6 +37,7 @@ function AddUserModal({ open, onClose, onSave }: { open: boolean; onClose: () =>
 
             <option value="viewer">Viewer</option>
           </select>
+          <p className="text-xs text-vdm-textMuted mt-1">Viewer: read-only, no consoles or container shells (those give full control of the guest).</p>
         </div>
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
@@ -146,6 +147,11 @@ export default function SettingsPage() {
                   onChange={(e) => saveSettingsMut.mutate({ ...settings, allowSelfSigned: e.target.checked })} />
                 Allow self-signed TLS certificates when connecting to nodes
               </label>
+              <p className="text-xs text-vdm-textMuted -mt-1">
+                The certificate of each https node is pinned (SHA-256) on first contact and checked on every
+                request and console; a different certificate is refused. Unchecked: only certificates signed by
+                a public CA are accepted. Nodes reached over plain http are not protected — prefer https.
+              </p>
             </div>
           </SectionCard>
 

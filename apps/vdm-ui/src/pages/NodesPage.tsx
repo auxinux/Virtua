@@ -13,6 +13,16 @@ function Icon({ path, className = "w-4 h-4" }: { path: string; className?: strin
   );
 }
 
+/** http:// to anything but loopback: the node token travels in clear. */
+function isPlainHttpRemote(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 // ── Add/Edit Node Modal ────────────────────────────────────────────────────
 interface NodeForm { name: string; displayName: string; apiUrl: string; authToken: string; }
 
@@ -40,7 +50,13 @@ const [form, setForm] = useState<NodeForm>(initial ?? { name: "", displayName: "
         <h3 className="text-base font-semibold text-vdm-text">{isEdit ? "Edit Node" : "Add Node"}</h3>
         {field("Internal Name (unique slug)", "name", "text", "node-paris-01")}
         {field("Display Name", "displayName", "text", "Paris Node 1")}
-        {field("API URL", "apiUrl", "url", "https://192.168.1.10:3001")}
+        {field("API URL", "apiUrl", "url", "https://192.168.1.10:8441")}
+        {isPlainHttpRemote(form.apiUrl) && (
+          <p className="text-xs text-vdm-warning -mt-2">
+            Plain http: the node token (root-equivalent on that node) and storage credentials cross the
+            network unencrypted. Prefer https — the node certificate is then pinned on first contact.
+          </p>
+        )}
         <div>
           <label className="vdm-label">Node Token</label>
           <input className="vdm-input font-mono text-xs" type="password" placeholder="Paste the node's AUXINUX_NODE_TOKEN value"
@@ -94,6 +110,10 @@ export default function NodesPage() {
   });
   const deleteMut = useMutation({
     mutationFn: (nodeName: string) => api.delete(`/api/vdm/nodes/${encodeURIComponent(nodeName)}`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["vdm-nodes"] }),
+  });
+  const trustCertMut = useMutation({
+    mutationFn: (nodeName: string) => api.post(`/api/vdm/nodes/${encodeURIComponent(nodeName)}/trust-certificate`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["vdm-nodes"] }),
   });
   const pingMut = useMutation({
@@ -198,6 +218,16 @@ export default function NodesPage() {
                   <span className="text-xs text-vdm-textMuted font-mono">{node.name}</span>
                   <StatusBadge status={node.status} />
                   {node.virtuaVersion && <span className={node.compatibility === "incompatible" ? "pill-red" : "pill-blue"}>Virtua {node.virtuaVersion}</span>}
+                  {node.insecureTransport && (
+                    <span className="pill-yellow" title="The node token and storage credentials cross the network unencrypted. Switch the node URL to https.">
+                      http — not encrypted
+                    </span>
+                  )}
+                  {node.tlsFingerprint && (
+                    <span className="pill-gray font-mono" title={`Pinned TLS certificate (SHA-256): ${node.tlsFingerprint}`}>
+                      TLS pinned {node.tlsFingerprint.slice(0, 11)}…
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-vdm-textMuted mt-0.5 flex items-center gap-3">
                   <span>{node.apiUrl}</span>
@@ -215,6 +245,17 @@ export default function NodesPage() {
                   <Icon path="M8.288 15.038a5.25 5.25 0 0 1 7.424 0M5.106 11.856c3.807-3.808 9.98-3.808 13.788 0M1.924 8.674c5.565-5.565 14.587-5.565 20.152 0M12.53 18.22l-.53.53-.53-.53a.75.75 0 0 1 1.06 0Z" />
                   Ping
                 </button>
+                {isAdmin && node.apiUrl.toLowerCase().startsWith("https:") && /certificate/i.test(node.lastError ?? "") && (
+                  <button className="vdm-btn-ghost text-xs" disabled={trustCertMut.isPending} onClick={async () => {
+                    if (await confirm({
+                      title: `Trust the current certificate of ${node.displayName}?`,
+                      message: "Do this only if you know the node certificate was replaced (reinstall, renewal). If not, someone may be intercepting the connection to this node.",
+                      confirmLabel: "Trust certificate",
+                    })) trustCertMut.mutate(node.name);
+                  }}>
+                    Trust certificate
+                  </button>
+                )}
                 {isAdmin && (
                   <>
                     <button className="vdm-btn-ghost text-xs" onClick={() => setEditNode({ nodeName: node.name, name: node.name, displayName: node.displayName, apiUrl: node.apiUrl, authToken: "" })}>
