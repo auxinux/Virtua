@@ -118,7 +118,8 @@ export const UsbDeviceAssignmentSchema = z.object({
 });
 
 export const CreateSnapshotSchema = z.object({
-  name: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+  // Must not start with "-": the name reaches virsh argv (read as an option).
+  name: z.string().max(64).regex(/^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/, "Snapshot name: letters, digits, - and _ (not starting with -)"),
   description: z.string().max(500).optional(),
   liveSnapshot: z.boolean().default(false),
 });
@@ -131,6 +132,22 @@ export const BackupVmSchema = z.object({
   // it runs at disk speed, while 9 made large backups CPU-bound.
   compressionLevel: z.number().int().min(1).max(19).default(3),
   notes: z.string().max(500).optional(),
+});
+
+/** libvirt disk target (vda, sdb, hdc, fda, xvda, nvme0n1): reaches virsh argv and a regex in the runner. */
+export const VmDiskTargetSchema = z.string().regex(/^(?:(?:vd|sd|hd|xvd|fd)[a-z]{1,3}|nvme\d{1,2}n\d{1,2})$/, "Invalid disk device (e.g. vda, sdb)");
+
+export const DetachDiskSchema = z.object({
+  device: VmDiskTargetSchema,
+});
+
+export const ResizeDiskSchema = z.object({
+  device: VmDiskTargetSchema,
+  sizeGb: z.number().int().min(1).max(65536),
+});
+
+export const CloneVmSchema = z.object({
+  newName: z.string().regex(vmNameRegex, "VM name must start with a letter and contain only letters, digits, hyphens, underscores"),
 });
 
 export type CreateVmInput = z.infer<typeof CreateVmSchema>;

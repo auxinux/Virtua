@@ -56,7 +56,7 @@ export const DESKTOP_ACTIONS = ["start", "stop", "restart", "snapshot"] as const
 export type DesktopAction = (typeof DESKTOP_ACTIONS)[number];
 
 export const DesktopSnapshotSchema = z.object({
-  name: z.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/, "Invalid snapshot name"),
+  name: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/, "Invalid snapshot name"),
   description: z.string().max(512).optional(),
 });
 export type DesktopSnapshotInput = z.infer<typeof DesktopSnapshotSchema>;

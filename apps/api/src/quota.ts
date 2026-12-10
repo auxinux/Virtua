@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import type { FastifyReply } from "fastify";
+import { storageQuotaRemainingBytes } from "./security.js";
 
 interface UserLimitsRow {
   max_vms: number;
@@ -53,6 +54,40 @@ export function checkPermission(db: Database.Database, userId: number, role: str
   if (role === "ADMIN") return { ok: true };
   const limits = getLimits(db, userId);
   if (!limits[action]) return { ok: false, reason: `You do not have permission to perform this action` };
+  return { ok: true };
+}
+
+const GIB = 1024 ** 3;
+
+/**
+ * Storage a user is charged for: files they uploaded/downloaded (library and
+ * templates) plus the disk size requested when their VMs/containers were
+ * created through the panel (machines created before 0.8.20 count as 0).
+ */
+export function storageUsedBytes(db: Database.Database, userId: number): number {
+  const files = (db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS b FROM iso_files WHERE owner_id = ?").get(userId) as { b: number }).b;
+  const templates = (db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS b FROM templates WHERE owner_id = ?").get(userId) as { b: number }).b;
+  const vms = (db.prepare("SELECT COALESCE(SUM(disk_gb), 0) AS g FROM qemu_vms WHERE user_id = ?").get(userId) as { g: number }).g;
+  const lxc = (db.prepare("SELECT COALESCE(SUM(disk_gb), 0) AS g FROM lxc_containers WHERE user_id = ?").get(userId) as { g: number }).g;
+  return files + templates + (vms + lxc) * GIB;
+}
+
+/** Bytes a user may still add under max_storage_gb (Infinity for admins / unlimited). */
+export function storageRemainingBytes(db: Database.Database, userId: number, role: string): number {
+  if (role === "ADMIN") return Infinity;
+  const max = getLimits(db, userId).max_storage_gb;
+  if (max < 0) return Infinity;
+  return storageQuotaRemainingBytes(max, storageUsedBytes(db, userId));
+}
+
+/** Refuse adding `addBytes` when it would exceed the user's storage quota. */
+export function checkStorageQuota(db: Database.Database, userId: number, role: string, addBytes: number): { ok: boolean; reason?: string } {
+  const remaining = storageRemainingBytes(db, userId, role);
+  if (remaining === Infinity) return { ok: true };
+  if (addBytes > remaining || remaining <= 0) {
+    const max = getLimits(db, userId).max_storage_gb;
+    return { ok: false, reason: `Storage quota exceeded: ${max} GB per user (${(remaining / GIB).toFixed(1)} GB left)` };
+  }
   return { ok: true };
 }
 

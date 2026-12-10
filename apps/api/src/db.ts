@@ -8,7 +8,26 @@ const DATA_DIR = process.env.AUXINUX_DATA_DIR ?? "/var/lib/auxinux";
 const DB_PATH = process.env.AUXINUX_DB ?? path.join(DATA_DIR, "db", "auxinux.sqlite");
 
 function ensureParentDirectory(filePath: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const dir = path.dirname(filePath);
+  // A dedicated db/ directory is created private (see lockDownDatabaseFiles).
+  fs.mkdirSync(dir, { recursive: true, ...(path.basename(dir) === "db" ? { mode: 0o700 } : {}) });
+}
+
+/**
+ * The database holds secrets (node tokens, SMTP/Twilio credentials, password
+ * hashes): only root may read it. The dedicated db/ directory is 0700 and the
+ * database, WAL and SHM files 0600 — fixed on every start, since older
+ * installers created them world-readable. A directory not named "db" (custom
+ * AUXINUX_DB) may be shared with other files and is left alone.
+ */
+function lockDownDatabaseFiles(dbPath: string): void {
+  const dir = path.dirname(dbPath);
+  if (path.basename(dir) === "db") {
+    try { fs.chmodSync(dir, 0o700); } catch (err) { console.error(`[db] could not chmod ${dir}:`, err); }
+  }
+  for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+    try { fs.chmodSync(file, 0o600); } catch { /* absent */ }
+  }
 }
 
 let _db: Database.Database | null = null;
@@ -47,10 +66,15 @@ export function removeInitialAdminPasswordFile() {
 export function getDb(): Database.Database {
   if (_db) return _db;
   ensureParentDirectory(DB_PATH);
+  // The process umask is left alone (pool folders, uploads and shells need
+  // it): the private db/ directory is locked first, so the files are never
+  // reachable by other accounts even before their own chmod below.
+  lockDownDatabaseFiles(DB_PATH);
   _db = new Database(DB_PATH);
   // WAL autorise les lectures pendant une écriture, ce qui convient au nœud
   // autonome. Le service VDM utilise un réglage distinct pour son mode HA.
   _db.pragma("journal_mode = WAL");
+  lockDownDatabaseFiles(DB_PATH);
   _db.pragma("foreign_keys = ON");
   migrate(_db);
   return _db;
@@ -459,6 +483,10 @@ function migrate(db: Database.Database) {
   if (!vmColumnNames.has("display_name")) {
     db.exec("ALTER TABLE qemu_vms ADD COLUMN display_name TEXT");
   }
+  // Disk size requested at creation (GB): counted against the owner's storage quota.
+  if (!vmColumnNames.has("disk_gb")) {
+    db.exec("ALTER TABLE qemu_vms ADD COLUMN disk_gb INTEGER");
+  }
 
   // Docker containers gained a free-text description (used for the Notes card).
   const dockerDescCols = db.prepare("PRAGMA table_info(docker_containers)").all() as Array<{ name: string }>;
@@ -473,6 +501,9 @@ function migrate(db: Database.Database) {
   }
   if (!lxcColumnNames.has("display_name")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN display_name TEXT");
+  }
+  if (!lxcColumnNames.has("disk_gb")) {
+    db.exec("ALTER TABLE lxc_containers ADD COLUMN disk_gb INTEGER");
   }
 
   const dockerColumns = db.prepare("PRAGMA table_info(docker_containers)").all() as Array<{ name: string }>;
@@ -511,6 +542,11 @@ function migrate(db: Database.Database) {
   }
   if (!userColumnNames.has("mfa_email_enabled")) {
     db.exec("ALTER TABLE users ADD COLUMN mfa_email_enabled INTEGER NOT NULL DEFAULT 0");
+  }
+  // Bumped on suspension and password reset: every session carrying an older
+  // value is refused (sessions predating the column carry none = 0 = current).
+  if (!userColumnNames.has("session_version")) {
+    db.exec("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0");
   }
 
   // One-time MFA codes: ownership verification (verify-phone / verify-email,
@@ -733,10 +769,21 @@ export function getAuditRetentionDays(): number {
 export function pruneAuditLogs(db: Database.Database, retentionDays = getAuditRetentionDays()): number {
   if (retentionDays <= 0) return 0;
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  // Security events are immutable: never prune them, regardless of retention.
+  // Security events are immutable: never prune them, regardless of retention…
   const info = db.prepare("DELETE FROM audit_logs WHERE created_at < ? AND category != 'security'").run(cutoff);
-  return info.changes;
+  // …except anonymous failed sign-ins (no account behind them): anyone can
+  // produce those, so they expire with the normal retention and are capped.
+  const anon = db.prepare(`DELETE FROM audit_logs WHERE category = 'security' AND user_id IS NULL AND result = 'error'
+    AND action LIKE 'auth.%' AND created_at < ?`).run(cutoff);
+  const capped = db.prepare(`DELETE FROM audit_logs WHERE id IN (
+      SELECT id FROM audit_logs WHERE category = 'security' AND user_id IS NULL AND result = 'error' AND action LIKE 'auth.%'
+      ORDER BY id DESC LIMIT -1 OFFSET ?
+    )`).run(MAX_ANONYMOUS_AUTH_FAILURES);
+  return info.changes + anon.changes + capped.changes;
 }
+
+/** Most recent anonymous failed sign-in entries kept in the security log. */
+export const MAX_ANONYMOUS_AUTH_FAILURES = 50_000;
 
 /** Schedule a periodic prune. Returns a cancel handle. */
 export function startAuditLogPruner(db: Database.Database, intervalMs = 60 * 60 * 1000): NodeJS.Timeout {
