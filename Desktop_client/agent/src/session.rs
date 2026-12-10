@@ -3,8 +3,11 @@
 //! The service runs as SYSTEM in session 0, which sees neither the user's
 //! clipboard nor their screen. It starts `virtua-agent.exe session` in the
 //! active console session (again whenever it exits or the user changes) and
-//! talks to it over a named pipe that only SYSTEM and interactive users may
-//! open. Host requests for the session (`clipboard-set`, `clipboard-get`,
+//! talks to it over a named pipe. The pipe's DACL lets in SYSTEM,
+//! Administrators and the session's own user only (not every interactive
+//! user), and each side checks the other's process: the service accepts only
+//! the helper it started, the helper only a pipe served by that service (a
+//! pipe squatted under the same name by another account is refused). Host requests for the session (`clipboard-set`, `clipboard-get`,
 //! `display`, `display-modes`) are forwarded as-is; the helper's replies and
 //! its `clipboard` events go back to the host unchanged.
 
@@ -21,22 +24,30 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
 };
-use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_USER};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateProcessAsUserW, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcessId, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WNDCLASSW,
 };
@@ -45,8 +56,20 @@ use crate::protocol::LineBuffer;
 use crate::windows::{wide, Port};
 
 const PIPE_NAME: &str = r"\\.\pipe\virtua-agent-session";
-/// SYSTEM: full; interactive users: read/write. Nobody else.
-const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GRGW;;;IU)";
+
+/// SYSTEM and Administrators: full; the helper's user (its SID): read/write.
+/// Nobody else — the former `IU` let any interactive user (a second RDP
+/// session…) take the helper's place and read the host's clipboard.
+fn pipe_sddl(user_sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})")
+}
+
+/// The helper the service started: its process id and its user's SID.
+static HELPER: Mutex<Option<(u32, String)>> = Mutex::new(None);
+
+fn current_helper() -> Option<(u32, String)> {
+    HELPER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 const CF_UNICODETEXT: u32 = 13;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 /// Commands the service hands to the session helper.
@@ -82,13 +105,30 @@ impl SessionHub {
 
     fn pipe_server(&self, to_host: Arc<dyn Fn(String) + Send + Sync>, stop: Arc<AtomicBool>) {
         while !stop.load(Ordering::SeqCst) {
-            let Some(pipe) = create_pipe() else {
+            // No helper yet (logon screen): nobody may connect.
+            let Some((helper_pid, user_sid)) = current_helper() else {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            };
+            let Some(pipe) = create_pipe(&user_sid) else {
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             };
-            if !wait_for_client(pipe) {
+            let still_current = || current_helper().is_some_and(|(pid, _)| pid == helper_pid) && !stop.load(Ordering::SeqCst);
+            if !wait_for_client(pipe, &still_current) {
                 unsafe { CloseHandle(pipe) };
                 std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            // Only the helper this service started, never another process
+            // of the same user.
+            let mut client_pid = 0u32;
+            if unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) } == 0 || client_pid != helper_pid {
+                unsafe {
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                }
+                std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
             let port = Arc::new(Port::from_handle(pipe));
@@ -112,10 +152,10 @@ impl SessionHub {
     }
 }
 
-fn create_pipe() -> Option<HANDLE> {
+fn create_pipe(user_sid: &str) -> Option<HANDLE> {
     unsafe {
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(PIPE_SDDL).as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(&pipe_sddl(user_sid)).as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 {
             return None;
         }
         let attributes = SECURITY_ATTRIBUTES {
@@ -123,10 +163,11 @@ fn create_pipe() -> Option<HANDLE> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        // First instance: fails if another process already serves the name.
         let pipe = CreateNamedPipeW(
             wide(PIPE_NAME).as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
             64 * 1024,
@@ -138,7 +179,9 @@ fn create_pipe() -> Option<HANDLE> {
     }
 }
 
-fn wait_for_client(pipe: HANDLE) -> bool {
+/// Wait for a client while `keep_waiting` holds (the helper — hence the
+/// user allowed by the DACL — may change meanwhile).
+fn wait_for_client(pipe: HANDLE, keep_waiting: &dyn Fn() -> bool) -> bool {
     unsafe {
         let event = CreateEventW(null(), 1, 0, null());
         let mut overlapped: OVERLAPPED = std::mem::zeroed();
@@ -148,10 +191,18 @@ fn wait_for_client(pipe: HANDLE) -> bool {
         } else {
             match GetLastError() {
                 ERROR_PIPE_CONNECTED => true,
-                ERROR_IO_PENDING => {
-                    let mut done = 0u32;
-                    GetOverlappedResult(pipe, &overlapped, &mut done, 1) != 0
-                }
+                ERROR_IO_PENDING => loop {
+                    if WaitForSingleObject(event, 2000) == WAIT_OBJECT_0 {
+                        let mut done = 0u32;
+                        break GetOverlappedResult(pipe, &overlapped, &mut done, 0) != 0;
+                    }
+                    if !keep_waiting() {
+                        CancelIo(pipe);
+                        let mut done = 0u32;
+                        GetOverlappedResult(pipe, &overlapped, &mut done, 1);
+                        break false;
+                    }
+                },
                 _ => false,
             }
         };
@@ -168,6 +219,7 @@ fn keep_helper_running(stop: Arc<AtomicBool>) {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         let alive = current.is_some_and(|(id, process)| id == session && unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT);
         if !alive {
+            *HELPER.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some((_, process)) = current.take() {
                 unsafe {
                     TerminateProcess(process, 0);
@@ -175,7 +227,10 @@ fn keep_helper_running(stop: Arc<AtomicBool>) {
                 }
             }
             if session != u32::MAX {
-                current = launch_in_session(session, &exe).map(|process| (session, process));
+                current = launch_in_session(session, &exe).map(|(process, pid, sid)| {
+                    *HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, sid));
+                    (session, process)
+                });
             }
         }
         std::thread::sleep(Duration::from_secs(3));
@@ -188,19 +243,49 @@ fn keep_helper_running(stop: Arc<AtomicBool>) {
     }
 }
 
-fn launch_in_session(session: u32, exe: &std::path::Path) -> Option<HANDLE> {
+/// The SID (`S-1-5-21-…`) of the token's user.
+unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    // u64 storage: TOKEN_USER holds pointers.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr() as _, needed, &mut needed) == 0 {
+        return None;
+    }
+    let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+    let mut text: *mut u16 = null_mut();
+    if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 || text.is_null() {
+        return None;
+    }
+    let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+    LocalFree(text as _);
+    // Only a well-formed SID goes into the SDDL string.
+    (sid.starts_with("S-1-") && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')).then_some(sid)
+}
+
+/// Start the helper as the session's user: (process, its id, the user's SID).
+fn launch_in_session(session: u32, exe: &std::path::Path) -> Option<(HANDLE, u32, String)> {
     unsafe {
         let mut token: HANDLE = null_mut();
         if WTSQueryUserToken(session, &mut token) == 0 {
             return None; // nobody logged on yet
         }
+        let Some(sid) = token_user_sid(token) else {
+            CloseHandle(token);
+            return None;
+        };
         let mut environment: *mut core::ffi::c_void = null_mut();
         CreateEnvironmentBlock(&mut environment, token, 0);
         let mut startup: STARTUPINFOW = std::mem::zeroed();
         startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut desktop = wide(r"winsta0\default");
         startup.lpDesktop = desktop.as_mut_ptr();
-        let mut command = wide(&format!("\"{}\" session", exe.display()));
+        // The helper only trusts a pipe served by this process.
+        let mut command = wide(&format!("\"{}\" session {}", exe.display(), GetCurrentProcessId()));
         let mut info: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessAsUserW(
             token,
@@ -223,7 +308,7 @@ fn launch_in_session(session: u32, exe: &std::path::Path) -> Option<HANDLE> {
             return None;
         }
         CloseHandle(info.hThread);
-        Some(info.hProcess)
+        Some((info.hProcess, info.dwProcessId, sid))
     }
 }
 
@@ -246,12 +331,22 @@ fn send(value: Value) {
 }
 
 pub fn run_helper() -> Result<(), String> {
+    // `session <service pid>`: the pipe must be served by that process.
+    let service_pid: u32 = std::env::args()
+        .nth(2)
+        .and_then(|pid| pid.parse().ok())
+        .ok_or("session : identifiant du service manquant")?;
     let pipe = loop {
         let handle = unsafe {
             CreateFileW(wide(PIPE_NAME).as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null_mut())
         };
         if handle != INVALID_HANDLE_VALUE {
-            break Arc::new(Port::from_handle(handle));
+            let mut server_pid = 0u32;
+            if unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } != 0 && server_pid == service_pid {
+                break Arc::new(Port::from_handle(handle));
+            }
+            // Someone else's pipe under our name: never talk to it.
+            unsafe { CloseHandle(handle) };
         }
         std::thread::sleep(Duration::from_secs(1));
     };
