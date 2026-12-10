@@ -52,10 +52,34 @@ start() {
   return "$OCF_ERR_GENERIC"
 }
 
+container_state() {
+  lxc-info -P "$LXC_PATH" -n "$NAME" -sH 2>/dev/null || echo UNKNOWN
+}
+
+# Success only once the container is really STOPPED. Reporting success while it
+# still runs lets Pacemaker start a second VDM on another node against the same
+# database. "monitor" is not used as the gate: it fails when the container runs
+# but the service inside does not, which is exactly a container to stop.
 stop() {
-  monitor || return "$OCF_SUCCESS"
-  lxc-stop -P "$LXC_PATH" -n "$NAME" -t 90 || lxc-stop -P "$LXC_PATH" -n "$NAME" -k || return "$OCF_ERR_GENERIC"
-  return "$OCF_SUCCESS"
+  local state i
+  state="$(container_state)"
+  [[ "$state" == "STOPPED" ]] && return "$OCF_SUCCESS"
+  # 75 s clean + 10 s check + kill + 15 s check stays inside the 120 s stop op.
+  lxc-stop -P "$LXC_PATH" -n "$NAME" -t 75 >/dev/null 2>&1 || true
+  for i in $(seq 1 10); do
+    [[ "$(container_state)" == "STOPPED" ]] && return "$OCF_SUCCESS"
+    sleep 1
+  done
+  ocf_log warn "VDM LXC ${NAME} still $(container_state) after a clean stop; killing it"
+  lxc-stop -P "$LXC_PATH" -n "$NAME" -k >/dev/null 2>&1 || true
+  for i in $(seq 1 15); do
+    [[ "$(container_state)" == "STOPPED" ]] && return "$OCF_SUCCESS"
+    sleep 1
+  done
+  # Still running (or state unknown): report the failure so Pacemaker fences
+  # this node instead of starting a second active VDM elsewhere.
+  ocf_log err "VDM LXC ${NAME} did not stop (state: $(container_state))"
+  return "$OCF_ERR_GENERIC"
 }
 
 case "${1:-}" in

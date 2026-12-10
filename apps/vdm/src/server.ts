@@ -16,8 +16,21 @@ import { WebSocketServer, WebSocket } from "ws";
 import type { IncomingMessage } from "http";
 import type { Socket } from "net";
 import { getDb, getSetting, setSetting, DATA_DIR } from "./db.js";
-import { fetchNode, tryFetchNode, pingNode, NodeRequestError, type VdmNodeRow } from "./nodeClient.js";
-import { decryptSecret, encryptSecret } from "./secrets.js";
+import { fetchNode, tryFetchNode, pingNode, nodeHttp, connectNodeTls, configureNodeTls, isInsecureNodeUrl, NodeRequestError, type VdmNodeRow } from "./nodeClient.js";
+import { decryptSecret, encryptSecret, reencryptStoredSecrets, resolveSessionSecret } from "./secrets.js";
+import {
+  AnonymousAuditLimiter,
+  LoginGuard,
+  chooseInitialAdminPassword,
+  classifyJoin,
+  isJoinTokenUsable,
+  parseBooleanQuery,
+  removeInitialAdminPasswordFile,
+  standbyAllowsRequest,
+  writeInitialAdminPasswordFile,
+  INITIAL_ADMIN_PASSWORD_FILENAME,
+} from "./security.js";
+import { selectRetainedBackups } from "./retention.js";
 import { parseLogSettings, serializeLogSettings, shouldLog, recordVdmLog, purgeOldLogs, LOG_SETTINGS_KEY, type VdmLogLevel, type VdmLogCategory, type VdmLogSettings } from "./logs.js";
 import { reconcileStorageMounts } from "./storageReconcile.js";
 import { registerVdmDesktopApi } from "./desktop.js";
@@ -49,13 +62,12 @@ declare module "@fastify/session" {
 }
 
 const PORT = parseInt(process.env.AUXINUX_VDM_PORT ?? "8440");
-const SESSION_SECRET = process.env.AUXINUX_VDM_SESSION_SECRET ?? "auxinux-vdm-dev-secret-change-in-production!";
+// Without /etc/auxinux-vdm.env the VDM used to sign sessions with a secret
+// written in its source; it now generates one and keeps it in the data dir.
+const SESSION_SECRET = resolveSessionSecret();
 const APP_ROOT = path.resolve(fileURLToPath(new URL("../../../", import.meta.url)));
 const UI_DIST_DIR = path.join(APP_ROOT, "apps", "vdm-ui", "dist");
-
-if (SESSION_SECRET === "auxinux-vdm-dev-secret-change-in-production!") {
-  console.warn("[vdm] WARNING: Using default session secret. Set AUXINUX_VDM_SESSION_SECRET for production!");
-}
+const INITIAL_ADMIN_PASSWORD_FILE = path.join(DATA_DIR, INITIAL_ADMIN_PASSWORD_FILENAME);
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface VdmSharedStorageRow {
@@ -182,13 +194,61 @@ const RESOURCE_LOCK_TTL_MS = Math.max(60_000, Number(process.env.AUXINUX_VDM_LOC
 const LONG_OPERATION_TIMEOUT_MS = Math.max(60_000, Number(process.env.AUXINUX_VDM_LONG_OPERATION_TIMEOUT_MS ?? 4 * 60 * 60_000));
 const TERMINAL_TASK_STATUSES = new Set(["completed", "completed-with-warning", "failed", "cancelled"]);
 
-// ── Ensure default admin user on first boot ────────────────────────────────
-const adminCount = (db.prepare("SELECT COUNT(*) as c FROM vdm_users WHERE role = 'admin'").get() as { c: number }).c;
-if (adminCount === 0) {
-  const hash = await argon2.hash("admin123");
-  db.prepare("INSERT INTO vdm_users (username, password_hash, role, display_name, must_change_password) VALUES (?, ?, ?, ?, 1)").run("admin", hash, "admin", "Administrator");
-  console.log("[vdm] Default admin user created — username: admin, password: admin123 — CHANGE IMMEDIATELY");
+const IS_ACTIVE = INSTANCE_ROLE === "active";
+
+// ── Ensure an admin account on first boot ──────────────────────────────────
+// Never a well-known password: the panel of a fresh manager can be reachable
+// from anywhere. A random one goes to a root-only file (read it over SSH) and
+// must be changed at first login; BOOTSTRAP_ADMIN_PASSWORD (8+ chars) is used
+// as given when the operator sets it explicitly.
+if (IS_ACTIVE) {
+  const adminCount = (db.prepare("SELECT COUNT(*) as c FROM vdm_users WHERE role = 'admin'").get() as { c: number }).c;
+  if (adminCount === 0) {
+    const { password, generated } = chooseInitialAdminPassword(process.env.BOOTSTRAP_ADMIN_PASSWORD);
+    if (generated) writeInitialAdminPasswordFile(DATA_DIR, password);
+    const hash = await argon2.hash(password);
+    db.prepare("INSERT OR REPLACE INTO vdm_users (username, password_hash, role, display_name, must_change_password) VALUES (?, ?, ?, ?, ?)")
+      .run("admin", hash, "admin", "Administrator", generated ? 1 : 0);
+    console.log(generated
+      ? `[vdm] Admin account created: user "admin", random password in ${INITIAL_ADMIN_PASSWORD_FILE} (read it as root; it must be changed at first login)`
+      : "[vdm] Admin account created with the password from BOOTSTRAP_ADMIN_PASSWORD");
+  }
+
+  // Older installs created admin / admin123. While that account has never been
+  // signed into (password change still pending), anyone could take it over:
+  // replace the well-known password by a random one, readable as root only.
+  const pendingAdmins = db.prepare("SELECT id, username, password_hash FROM vdm_users WHERE role = 'admin' AND must_change_password = 1").all() as Array<{ id: number; username: string; password_hash: string }>;
+  for (const admin of pendingAdmins) {
+    if (!await argon2.verify(admin.password_hash, "admin123").catch(() => false)) continue;
+    const { password } = chooseInitialAdminPassword(undefined);
+    writeInitialAdminPasswordFile(DATA_DIR, password);
+    db.prepare("UPDATE vdm_users SET password_hash = ?, updated_at = ? WHERE id = ?").run(await argon2.hash(password), new Date().toISOString(), admin.id);
+    console.warn(`[vdm] Account "${admin.username}" still had the well-known default password and was never used: replaced by a random one in ${INITIAL_ADMIN_PASSWORD_FILE}`);
+    recordVdmLog(db, "warn", "vdm", "system", `Default password of the unused account "${admin.username}" replaced by a random one (read ${INITIAL_ADMIN_PASSWORD_FILE} as root)`);
+  }
+
+  // Bring stored secrets onto the current key (legacy key / clear text).
+  try {
+    const { reencrypted, unreadable } = reencryptStoredSecrets(db);
+    if (reencrypted > 0) console.log(`[vdm] re-encrypted ${reencrypted} stored secret(s) with the current key`);
+    if (unreadable > 0) console.error(`[vdm] ${unreadable} stored secret(s) cannot be decrypted with any known key — re-enter them (node tokens: edit the node)`);
+  } catch (error) {
+    console.error("[vdm] stored secret re-encryption failed:", error);
+  }
 }
+
+// ── Node TLS: pinning policy ───────────────────────────────────────────────
+configureNodeTls({
+  // Unset means allowed (the historical default shown by the Settings page).
+  allowSelfSigned: () => getSetting(db, "allowSelfSigned") !== "false",
+  onPinned: (node, fingerprint, previous) => {
+    if (!IS_ACTIVE || !node.id) return; // standby: read-only; id 0: node not saved yet
+    db.prepare("UPDATE vdm_nodes SET tls_fingerprint = ? WHERE id = ?").run(fingerprint, node.id);
+    recordVdmLog(db, previous ? "warn" : "info", node.name, "nodes", previous
+      ? `Node TLS certificate replaced by a CA-valid one; pin updated to SHA-256 ${fingerprint} (was ${previous})`
+      : `Node TLS certificate pinned on first contact: SHA-256 ${fingerprint}`);
+  },
+});
 
 // ── Plugins ────────────────────────────────────────────────────────────────
 await app.register(fastifyCookie);
@@ -263,6 +323,15 @@ function requireAdmin(req: FastifyRequest, _reply: FastifyReply): void {
   }
 }
 
+/**
+ * Consoles (serial, VNC, SPICE, RDP) and container shells give full control of
+ * the guest — a root shell in any LXC/Docker container — so they are not a
+ * "viewer" capability. The VDM role model is admin / viewer: admin only.
+ */
+function requireConsoleAccess(req: FastifyRequest, reply: FastifyReply): void {
+  requireAdmin(req, reply);
+}
+
 // ── Task helpers ──────────────────────────────────────────────────────────
 function createTask(opts: {
   kind: string;
@@ -328,7 +397,8 @@ function recoverInterruptedTasks(): void {
   })();
 }
 
-recoverInterruptedTasks();
+// A standby shares the database with the active instance: never touch its tasks.
+if (IS_ACTIVE) recoverInterruptedTasks();
 
 function getNode(name: string): VdmNodeRow | undefined {
   return db.prepare("SELECT * FROM vdm_nodes WHERE name = ?").get(name) as VdmNodeRow | undefined;
@@ -353,14 +423,8 @@ function parseBoundedInt(value: unknown, fallback: number, min: number, max: num
  * management VLAN — but the operator gets a durable warning in the VDM log.
  */
 function warnIfInsecureNodeUrl(nodeName: string, value: string): void {
-  try {
-    const url = new URL(value);
-    const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
-    if (url.protocol === "http:" && !loopback) {
-      recordVdmLog(db, "warn", nodeName, "nodes", `Node registered over plain http (${url.origin}) — node tokens and storage credentials are sent unencrypted. Prefer https.`);
-    }
-  } catch {
-    // assertNodeApiUrl already rejected malformed URLs.
+  if (isInsecureNodeUrl(value)) {
+    recordVdmLog(db, "warn", nodeName, "nodes", `Node registered over plain http (${new URL(value).origin}) — node tokens and storage credentials are sent unencrypted. Prefer https (the certificate is pinned on first contact).`);
   }
 }
 
@@ -467,6 +531,7 @@ async function syncNodeState(node: VdmNodeRow): Promise<boolean> {
 }
 
 async function syncEnabledNodes(): Promise<void> {
+  if (!IS_ACTIVE) return; // standby: read-only, the active instance keeps node state
   const nodes = db.prepare("SELECT * FROM vdm_nodes WHERE enabled = 1").all() as VdmNodeRow[];
   const concurrency = Math.max(1, Math.min(10, Number(process.env.AUXINUX_VDM_HEARTBEAT_CONCURRENCY ?? 4)));
   for (let index = 0; index < nodes.length; index += concurrency) {
@@ -509,6 +574,9 @@ function mapNodeRow(row: VdmNodeRow) {
     virtuaVersion: row.virtua_version ?? null, compatibility: row.compatibility ?? "unknown",
     lastError: row.last_error ?? null, failureCount: row.failure_count ?? 0, latencyMs: row.latency_ms ?? null,
     notes: row.notes, createdAt: row.created_at, updatedAt: row.updated_at,
+    // http: the node token crosses the network in clear; https: certificate pinned.
+    insecureTransport: isInsecureNodeUrl(row.api_url),
+    tlsFingerprint: row.tls_fingerprint ?? null,
   };
 }
 
@@ -633,7 +701,7 @@ async function resolveCreateStoragePool(node: VdmNodeRow, storagePool?: string, 
 // ── Automatic shared-storage mount reconciliation ──────────────────────────
 let storageReconcileRunning = false;
 async function runStorageMountReconciliation(): Promise<void> {
-  if (storageReconcileRunning) return;
+  if (storageReconcileRunning || !IS_ACTIVE) return;
   storageReconcileRunning = true;
   try {
     const nodes = db.prepare("SELECT * FROM vdm_nodes WHERE enabled = 1").all() as VdmNodeRow[];
@@ -659,33 +727,23 @@ async function transferFileBetweenNodes(
   targetPool: string,
   filename: string,
 ): Promise<{ filename: string; sizeBytes: number }> {
-  const base = sourceNode.api_url.replace(/\/+$/, "");
-  const url = `${base}/api/internal/storage/pools/${encodeURIComponent(sourcePool)}/content/download?itemPath=${encodeURIComponent(sourcePath)}`;
+  const downloadPath = `/api/internal/storage/pools/${encodeURIComponent(sourcePool)}/content/download?itemPath=${encodeURIComponent(sourcePath)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("Cross-node transfer timeout")), LONG_OPERATION_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
-      headers: { "x-auxinux-node-token": decryptSecret(sourceNode.auth_token) },
-      signal: controller.signal,
-    });
+    const res = await nodeHttp(sourceNode, downloadPath, { signal: controller.signal });
     if (!res.ok || !res.body) {
       const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string };
       throw new Error(`Download from ${sourceNode.name} failed: ${err.error ?? res.statusText}`);
     }
     const expectedSize = Number(res.headers.get("content-length") ?? 0);
 
-    const targetBase = targetNode.api_url.replace(/\/+$/, "");
-    const uploadUrl = `${targetBase}/api/internal/storage/pools/${encodeURIComponent(targetPool)}/content/upload?filename=${encodeURIComponent(filename)}`;
-    const uploadRes = await fetch(uploadUrl, {
+    const uploadPath = `/api/internal/storage/pools/${encodeURIComponent(targetPool)}/content/upload?filename=${encodeURIComponent(filename)}`;
+    const uploadRes = await nodeHttp(targetNode, uploadPath, {
       method: "POST",
-      headers: {
-        "x-auxinux-node-token": decryptSecret(targetNode.auth_token),
-        "content-type": "application/octet-stream",
-      },
-      body: res.body as unknown as BodyInit,
+      headers: { "content-type": "application/octet-stream" },
+      body: res.body,
       signal: controller.signal,
-      // @ts-expect-error duplex is required for streaming request bodies in undici
-      duplex: "half",
     });
     if (!uploadRes.ok) {
       const err = await uploadRes.json().catch(() => ({ error: uploadRes.statusText })) as { error?: string };
@@ -774,7 +832,26 @@ async function validateRestoredResource(node: VdmNodeRow, resourceType: "vm" | "
   await fetchNode(node, `/api/internal/${resourceType === "vm" ? "vms" : "lxc"}/${encodeURIComponent(name)}`, { timeoutMs: 30_000, retries: 2 });
 }
 
-async function runScheduledBackup(job: { id: string; repository_id: number; resource_type: string; resource_name: string; source_node: string; compress: number }): Promise<void> {
+type ScheduledBackupJob = { id: string; repository_id: number; resource_type: string; resource_name: string; source_node: string; compress: number };
+
+/**
+ * Never rejects: a job that cannot even start (machine locked by another task,
+ * node disabled, repository gone) used to throw before its try block, and the
+ * unhandled rejection hit the process handlers at every interval.
+ */
+async function runScheduledBackup(job: ScheduledBackupJob): Promise<void> {
+  try {
+    await runScheduledBackupUnsafe(job);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Scheduled backup failed";
+    app.log.warn({ err: error, job: job.id }, "scheduled backup could not start");
+    try {
+      recordVdmLog(db, "error", job.source_node || "vdm", "backup", `Scheduled backup ${job.resource_type} ${job.resource_name} not started: ${message}`);
+    } catch { /* logging must not throw either */ }
+  }
+}
+
+async function runScheduledBackupUnsafe(job: ScheduledBackupJob): Promise<void> {
   const repository = db.prepare("SELECT * FROM vdm_backup_repositories WHERE id = ? AND enabled = 1").get(job.repository_id) as VdmBackupRepositoryRow | undefined;
   if (!repository) throw new Error("Backup repository unavailable");
   const storage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ? AND enabled = 1").get(repository.storage_name) as VdmSharedStorageRow | undefined;
@@ -799,32 +876,16 @@ async function runScheduledBackup(job: { id: string; repository_id: number; reso
   }
 }
 
-function retentionBucket(date: Date, kind: "daily" | "weekly" | "monthly"): string {
-  if (kind === "daily") return date.toISOString().slice(0, 10);
-  if (kind === "monthly") return date.toISOString().slice(0, 7);
-  const firstDay = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
-  const week = Math.ceil((((date.getTime() - firstDay.getTime()) / 86_400_000) + firstDay.getUTCDay() + 1) / 7);
-  return `${date.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
-}
-
 async function pruneBackupRepository(repositoryId: number): Promise<{ deleted: number; failed: number; kept: number }> {
   const repository = db.prepare("SELECT * FROM vdm_backup_repositories WHERE id = ?").get(repositoryId) as VdmBackupRepositoryRow | undefined;
   if (!repository) throw new Error("Repository not found");
   const items = db.prepare("SELECT * FROM vdm_backup_items WHERE repository_id = ? AND status != 'deleted' ORDER BY created_at DESC").all(repositoryId) as VdmBackupItemRow[];
-  const keep = new Set<string>();
-  const selectBuckets = (kind: "daily" | "weekly" | "monthly", limit: number) => {
-    const buckets = new Set<string>();
-    for (const item of items) {
-      if (buckets.size >= limit) break;
-      const key = retentionBucket(new Date(item.created_at), kind);
-      if (buckets.has(key)) continue;
-      buckets.add(key);
-      keep.add(item.id);
-    }
-  };
-  selectBuckets("daily", repository.retention_daily);
-  selectBuckets("weekly", repository.retention_weekly);
-  selectBuckets("monthly", repository.retention_monthly);
+  // Daily/weekly/monthly counts apply to each machine of the repository.
+  const keep = selectRetainedBackups(items, {
+    daily: repository.retention_daily,
+    weekly: repository.retention_weekly,
+    monthly: repository.retention_monthly,
+  });
   let deleted = 0;
   let failed = 0;
   for (const item of items) {
@@ -860,7 +921,9 @@ async function runDueBackupJobs(): Promise<void> {
   }
 }
 
-setInterval(() => { void runDueBackupJobs(); }, 30_000).unref();
+setInterval(() => {
+  runDueBackupJobs().catch((error) => app.log.error({ err: error }, "backup scheduler tick failed"));
+}, 30_000).unref();
 
 // ── Background heartbeat ──────────────────────────────────────────────────
 void syncEnabledNodes();
@@ -903,6 +966,12 @@ app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
 app.addHook("preHandler", async (req, reply) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
   const pathname = req.url.split("?")[0];
+  // A standby shares the database with the active instance: it serves reads
+  // and sign-in only. Checked first so no route (node join, Desktop API…)
+  // slips through.
+  if (!IS_ACTIVE && !standbyAllowsRequest(req.method, pathname)) {
+    return reply.status(503).send({ error: "VDM standby instance is read-only", role: INSTANCE_ROLE });
+  }
   if (pathname === "/api/vdm/join") return;
   // The Desktop Client authenticates with a bearer token instead of the
   // browser's session cookie, so CSRF does not apply to it — and a native app
@@ -917,7 +986,6 @@ app.addHook("preHandler", async (req, reply) => {
     await app.csrfProtection(req, reply, () => {});
     return;
   }
-  if (INSTANCE_ROLE !== "active") return reply.status(503).send({ error: "VDM standby instance is read-only", role: INSTANCE_ROLE });
   if (isDesktopBearerRoute) return;
   if (req.session.mustChangePassword && !pathname.startsWith("/api/vdm/auth/")) return reply.status(403).send({ error: "Password change required" });
   const resourceMatch = pathname.match(/^\/api\/vdm\/(vms|lxc|docker)\/([^/]+)\/([^/]+)(?:\/(.*))?$/);
@@ -930,10 +998,25 @@ app.addHook("preHandler", async (req, reply) => {
   await app.csrfProtection(req, reply, () => {});
 });
 
+// Anyone can send unauthenticated POSTs: bound the audit rows they produce so
+// the table (and the disk) cannot be flooded without an account.
+const anonymousAudit = new AnonymousAuditLimiter();
+const insertAudit = db.prepare("INSERT INTO vdm_audit_log (username, method, path, status_code, remote_address) VALUES (?, ?, ?, ?, ?)");
+
 app.addHook("onResponse", async (req, reply) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
-  db.prepare("INSERT INTO vdm_audit_log (username, method, path, status_code, remote_address) VALUES (?, ?, ?, ?, ?)")
-    .run(req.session.username ?? null, req.method, req.url.split("?")[0], reply.statusCode, req.ip);
+  if (!IS_ACTIVE) return; // standby: read-only database
+  const username = req.session?.username ?? null;
+  try {
+    if (!username) {
+      const { allowed, flushSuppressed } = anonymousAudit.allow(req.ip);
+      if (flushSuppressed > 0) insertAudit.run(null, "-", `(${flushSuppressed} unauthenticated requests not recorded: rate limit)`, 429, null);
+      if (!allowed) return;
+    }
+    insertAudit.run(username, req.method, req.url.split("?")[0].slice(0, 512), reply.statusCode, req.ip);
+  } catch (error) {
+    req.log.warn({ err: error }, "audit log write failed");
+  }
 });
 
 app.get("/api/vdm/health", async (_req, reply) => {
@@ -965,19 +1048,47 @@ app.get("/api/vdm/auth/csrf", async (req, reply) => {
   return { token: await reply.generateCsrf() };
 });
 
+// Failed sign-ins (web panel and Desktop Client) lock one address out of one
+// account for a while — the node API's model.
+const loginGuard = new LoginGuard();
+function recordLoginFailure(username: string, address: string, channel: "web" | "desktop"): void {
+  if (loginGuard.recordFailure(username, address)) {
+    recordVdmLog(db, "warn", "vdm", "system", `Too many failed ${channel} sign-ins for "${username.slice(0, 64)}" from ${address}: that address is locked out of that account for 15 minutes`);
+  }
+}
+
+// Login page hint on a fresh install: where the generated first password is
+// (a path only — the password itself never leaves the server).
+app.get("/api/vdm/auth/first-login", async () => {
+  const pending = fs.existsSync(INITIAL_ADMIN_PASSWORD_FILE);
+  return { initialPasswordFile: pending ? INITIAL_ADMIN_PASSWORD_FILE : null, username: pending ? "admin" : null };
+});
+
 app.post("/api/vdm/auth/login", {
   config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
 }, async (req, reply) => {
-  const { username, password } = req.body as { username: string; password: string };
-  if (!username || !password) return reply.status(400).send({ error: "Missing credentials" });
+  const { username, password } = (req.body ?? {}) as { username?: unknown; password?: unknown };
+  if (typeof username !== "string" || typeof password !== "string" || !username || !password) return reply.status(400).send({ error: "Missing credentials" });
+
+  // Per (account, address) lockout: never the account as a whole.
+  const retryAfterSec = loginGuard.lockedFor(username, req.ip);
+  if (retryAfterSec > 0) {
+    reply.header("Retry-After", String(retryAfterSec));
+    return reply.status(423).send({ error: "Too many failed attempts from your address. Try again later.", retryAfterSec });
+  }
 
   const row = db.prepare("SELECT * FROM vdm_users WHERE username = ?").get(username) as { id: number; username: string; password_hash: string; role: string; display_name: string | null; must_change_password: number } | undefined;
   if (!row) {
     await argon2.hash("dummy"); // timing safety
+    recordLoginFailure(username, req.ip, "web");
     return reply.status(401).send({ error: "Invalid credentials" });
   }
-  const valid = await argon2.verify(row.password_hash, password);
-  if (!valid) return reply.status(401).send({ error: "Invalid credentials" });
+  const valid = await argon2.verify(row.password_hash, password).catch(() => false);
+  if (!valid) {
+    recordLoginFailure(username, req.ip, "web");
+    return reply.status(401).send({ error: "Invalid credentials" });
+  }
+  loginGuard.recordSuccess(username, req.ip);
 
   req.session.userId = row.id;
   req.session.username = row.username;
@@ -1006,11 +1117,13 @@ app.post("/api/vdm/auth/change-password", async (req, reply) => {
   const { currentPassword, newPassword } = req.body as { currentPassword: string; newPassword: string };
   const pwCheck = validatePassword(newPassword);
   if (!pwCheck.ok) return reply.status(400).send({ error: pwCheck.error });
-  const row = db.prepare("SELECT password_hash FROM vdm_users WHERE id = ?").get(req.session.userId!) as { password_hash: string } | undefined;
+  const row = db.prepare("SELECT password_hash, role, must_change_password FROM vdm_users WHERE id = ?").get(req.session.userId!) as { password_hash: string; role: string; must_change_password: number } | undefined;
   if (!row) return reply.status(404).send({ error: "User not found" });
-  if (!await argon2.verify(row.password_hash, currentPassword)) return reply.status(401).send({ error: "Wrong current password" });
+  if (typeof currentPassword !== "string" || !await argon2.verify(row.password_hash, currentPassword).catch(() => false)) return reply.status(401).send({ error: "Wrong current password" });
   db.prepare("UPDATE vdm_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?").run(await argon2.hash(newPassword), new Date().toISOString(), req.session.userId!);
   req.session.mustChangePassword = false;
+  // The first admin chose their own password: the generated one is useless now.
+  if (row.role === "admin" && row.must_change_password) removeInitialAdminPasswordFile(DATA_DIR);
   return { ok: true };
 });
 
@@ -1020,8 +1133,8 @@ app.post("/api/vdm/auth/change-password", async (req, reply) => {
 
 app.get("/api/vdm/join-tokens", async (req, reply) => {
   requireAdmin(req, reply);
-  const rows = db.prepare("SELECT * FROM vdm_join_tokens WHERE expires_at >= datetime('now') ORDER BY created_at DESC").all() as VdmJoinTokenRow[];
-  return rows.map(mapJoinTokenRow);
+  const rows = db.prepare("SELECT * FROM vdm_join_tokens ORDER BY created_at DESC").all() as VdmJoinTokenRow[];
+  return rows.filter((row) => isJoinTokenUsable(row.expires_at)).map(mapJoinTokenRow);
 });
 
 app.post("/api/vdm/join-tokens", async (req, reply) => {
@@ -1070,11 +1183,24 @@ app.post("/api/vdm/join", {
     return reply.status(400).send({ error: "Invalid node name" });
   }
 
-  const joinToken = db.prepare("SELECT * FROM vdm_join_tokens WHERE token = ? AND expires_at >= datetime('now')").get(token) as VdmJoinTokenRow | undefined;
-  if (!joinToken) {
+  // Expiry checked on the parsed instant (the stored ISO string used to be
+  // compared, as text, with SQLite's differently formatted datetime('now')).
+  const joinToken = db.prepare("SELECT * FROM vdm_join_tokens WHERE token = ?").get(token) as VdmJoinTokenRow | undefined;
+  if (!joinToken || !isJoinTokenUsable(joinToken.expires_at)) {
     return reply.status(403).send({ error: "Invalid or expired join token" });
   }
   const existingNode = getNode(name);
+  if (existingNode) {
+    // Re-joining an already registered name is only allowed for that same
+    // node, proven by the node token the VDM already holds for it — a join
+    // token alone must never repoint an existing node at another machine.
+    let currentToken: string;
+    try { currentToken = decryptSecret(existingNode.auth_token); } catch { currentToken = ""; }
+    if (classifyJoin(currentToken, authToken) !== "rejoin") {
+      recordVdmLog(db, "warn", name, "nodes", `Join refused: node name "${name}" is already registered and the request did not present its current node token (from ${req.ip})`);
+      return reply.status(409).send({ error: `A node named "${name}" is already registered. Remove it from the VDM first, or re-join with its current node token.` });
+    }
+  }
 
   const testNode: VdmNodeRow = {
     id: 0,
@@ -1088,6 +1214,8 @@ app.post("/api/vdm/join", {
     notes: null,
     created_at: "",
     updated_at: "",
+    // Same URL: the pin we hold still applies. New URL: pinned on this probe.
+    tls_fingerprint: existingNode && existingNode.api_url === apiUrl ? existingNode.tls_fingerprint ?? null : null,
   };
 
   let remoteDisplayName = displayNameInput;
@@ -1095,13 +1223,14 @@ app.post("/api/vdm/join", {
     const summary = await fetchNode<Record<string, unknown>>(testNode, "/api/internal/node/summary");
     const summaryNode = (summary.node ?? {}) as Record<string, unknown>;
     remoteDisplayName = `${summaryNode.displayName ?? ""}`.trim() || `${summaryNode.name ?? ""}`.trim() || displayNameInput;
-  } catch {
+  } catch (error) {
+    if (error instanceof NodeRequestError && error.failure === "tls") return reply.status(400).send({ error: error.message });
     return reply.status(400).send({ error: "Unable to reach node internal API with provided URL/token" });
   }
 
   db.prepare(`
-    INSERT INTO vdm_nodes (name, display_name, api_url, auth_token, enabled, status, last_seen_at, notes, updated_at)
-    VALUES (?, ?, ?, ?, 1, 'online', ?, ?, ?)
+    INSERT INTO vdm_nodes (name, display_name, api_url, auth_token, enabled, status, last_seen_at, notes, updated_at, tls_fingerprint)
+    VALUES (?, ?, ?, ?, 1, 'online', ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       display_name = excluded.display_name,
       api_url = excluded.api_url,
@@ -1110,7 +1239,8 @@ app.post("/api/vdm/join", {
       status = 'online',
       last_seen_at = excluded.last_seen_at,
       notes = excluded.notes,
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at,
+      tls_fingerprint = excluded.tls_fingerprint
   `).run(
     name,
     remoteDisplayName,
@@ -1119,13 +1249,15 @@ app.post("/api/vdm/join", {
     new Date().toISOString(),
     "Joined from Node settings",
     new Date().toISOString(),
+    testNode.tls_fingerprint ?? null,
   );
+  if (testNode.tls_fingerprint) recordVdmLog(db, "info", name, "nodes", `Node TLS certificate pinned at join: SHA-256 ${testNode.tls_fingerprint}`);
 
   const saved = getNode(name);
   if (saved) await syncNodeState(saved);
   db.prepare("DELETE FROM vdm_join_tokens WHERE id = ?").run(joinToken.id);
   // Enrolment repoints a node's API URL and token, so it must be traceable.
-  recordVdmLog(db, "warn", name, "nodes", `Node enrolled via join token (${apiUrl})${existingNode ? " — replaced an existing registration" : ""}`);
+  recordVdmLog(db, "warn", name, "nodes", `Node enrolled via join token (${apiUrl})${existingNode ? " — re-join of the registered node (same node token)" : ""}`);
   warnIfInsecureNodeUrl(name, apiUrl);
   return { ok: true, node: saved ? mapNodeRow(saved) : null };
 });
@@ -1197,10 +1329,11 @@ app.post("/api/vdm/nodes", async (req, reply) => {
   const alive = await pingNode(testNode);
 
   try {
+    // The probe above pinned the node certificate (https) on testNode.
     db.prepare(`
-      INSERT INTO vdm_nodes (name, display_name, api_url, auth_token, status, last_seen_at, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(name, displayName ?? null, apiUrl, encryptSecret(authToken), alive ? "online" : "offline", alive ? new Date().toISOString() : null, notes ?? null);
+      INSERT INTO vdm_nodes (name, display_name, api_url, auth_token, status, last_seen_at, notes, tls_fingerprint)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(name, displayName ?? null, apiUrl, encryptSecret(authToken), alive ? "online" : "offline", alive ? new Date().toISOString() : null, notes ?? null, testNode.tls_fingerprint ?? null);
   } catch {
     return reply.status(409).send({ error: "Node name already registered" });
   }
@@ -1228,7 +1361,34 @@ app.put("/api/vdm/nodes/:name", async (req, reply) => {
   if (apiUrl) { assertNodeApiUrl(apiUrl); warnIfInsecureNodeUrl(name, apiUrl); }
   db.prepare("UPDATE vdm_nodes SET display_name = COALESCE(?, display_name), api_url = COALESCE(?, api_url), auth_token = COALESCE(?, auth_token), enabled = COALESCE(?, enabled), notes = COALESCE(?, notes), updated_at = ? WHERE name = ?")
     .run(displayName ?? null, apiUrl ?? null, authToken ? encryptSecret(authToken) : null, enabled !== undefined ? (enabled ? 1 : 0) : null, notes ?? null, new Date().toISOString(), name);
+  if (apiUrl && apiUrl !== node.api_url && node.tls_fingerprint) {
+    // Another address is another certificate: pinned again on next contact.
+    db.prepare("UPDATE vdm_nodes SET tls_fingerprint = NULL WHERE name = ?").run(name);
+    recordVdmLog(db, "warn", name, "nodes", `Node API URL changed by ${req.session.username ?? "admin"}: TLS pin cleared, the certificate is pinned again on next contact`);
+  }
   return { ok: true };
+});
+
+// Trust the certificate a node presents now (after a legitimate certificate
+// change): drop the pin and pin again on an immediate contact.
+app.post("/api/vdm/nodes/:name/trust-certificate", async (req, reply) => {
+  requireAdmin(req, reply);
+  const { name } = req.params as { name: string };
+  const node = getNode(name);
+  if (!node) return reply.status(404).send({ error: "Node not found" });
+  if (!node.api_url.toLowerCase().startsWith("https:")) return reply.status(400).send({ error: "This node is reached over http: there is no certificate to trust" });
+  const previous = node.tls_fingerprint ?? null;
+  const probe: VdmNodeRow = { ...node, id: 0, tls_fingerprint: null }; // id 0: saved below, not by the TLS hook
+  try {
+    await fetchNode(probe, "/api/internal/node/summary", { retries: 0 });
+  } catch (error) {
+    if (!probe.tls_fingerprint) return reply.status(502).send({ error: error instanceof Error ? error.message : "Node unreachable" });
+  }
+  db.prepare("UPDATE vdm_nodes SET tls_fingerprint = ?, updated_at = ? WHERE id = ?").run(probe.tls_fingerprint, new Date().toISOString(), node.id);
+  recordVdmLog(db, "warn", name, "nodes", `Node TLS certificate trusted by ${req.session.username ?? "admin"}: SHA-256 ${probe.tls_fingerprint}${previous ? ` (replaces ${previous})` : ""}`);
+  const saved = getNode(name);
+  if (saved) await syncNodeState(saved);
+  return mapNodeRow(getNode(name)!);
 });
 
 app.delete("/api/vdm/nodes/:name", async (req, reply) => {
@@ -1343,10 +1503,7 @@ app.post("/api/vdm/isos/copy", async (req, reply) => {
       }
 
       updateTask(task.id, "running", 30, "Downloading ISO from source node...");
-      const base = sourceNode.api_url.replace(/\/+$/, "");
-      const url = `${base}/api/internal/storage/isos/${encodeURIComponent(filename)}/download${mediaTypeQuery ? `?${mediaTypeQuery}` : ""}`;
-      const res = await fetch(url, {
-        headers: { "x-auxinux-node-token": decryptSecret(sourceNode.auth_token) },
+      const res = await nodeHttp(sourceNode, `/api/internal/storage/isos/${encodeURIComponent(filename)}/download${mediaTypeQuery ? `?${mediaTypeQuery}` : ""}`, {
         signal: controller.signal,
       });
       if (!res.ok || !res.body) {
@@ -1356,18 +1513,12 @@ app.post("/api/vdm/isos/copy", async (req, reply) => {
       const expectedSize = Number(res.headers.get("content-length") ?? 0);
 
       updateTask(task.id, "running", 60, `Uploading ISO to ${targetPool} on ${targetNodeName}...`);
-      const targetBase = targetNode.api_url.replace(/\/+$/, "");
-      const uploadUrl = `${targetBase}/api/internal/storage/isos/upload?filename=${encodeURIComponent(filename)}&storagePool=${encodeURIComponent(targetPool)}${mediaTypeQuery ? `&${mediaTypeQuery}` : ""}`;
-      const uploadRes = await fetch(uploadUrl, {
+      const uploadPath = `/api/internal/storage/isos/upload?filename=${encodeURIComponent(filename)}&storagePool=${encodeURIComponent(targetPool)}${mediaTypeQuery ? `&${mediaTypeQuery}` : ""}`;
+      const uploadRes = await nodeHttp(targetNode, uploadPath, {
         method: "POST",
-        headers: {
-          "x-auxinux-node-token": decryptSecret(targetNode.auth_token),
-          "content-type": "application/octet-stream",
-        },
-        body: res.body as unknown as BodyInit,
+        headers: { "content-type": "application/octet-stream" },
+        body: res.body,
         signal: controller.signal,
-        // @ts-expect-error duplex is required for streaming request bodies in undici
-        duplex: "half",
       });
       if (!uploadRes.ok) {
         const err = await uploadRes.json().catch(() => ({ error: uploadRes.statusText })) as { error?: string };
@@ -1393,9 +1544,7 @@ app.delete("/api/vdm/nodes/:name/storage/isos/:filename", async (req, reply) => 
   const { name, filename } = req.params as { name: string; filename: string };
   const { type } = req.query as { type?: string };
   const node = getEnabledNode(name);
-  const base = node.api_url.replace(/\/+$/, "");
-  const url = `${base}/api/internal/storage/isos/${encodeURIComponent(filename)}${type ? `?type=${encodeURIComponent(type)}` : ""}`;
-  const res = await fetch(url, { method: "DELETE", headers: { "x-auxinux-node-token": decryptSecret(node.auth_token) } });
+  const res = await nodeHttp(node, `/api/internal/storage/isos/${encodeURIComponent(filename)}${type ? `?type=${encodeURIComponent(type)}` : ""}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string };
     return reply.status(res.status).send({ error: err.error ?? res.statusText });
@@ -1409,9 +1558,7 @@ app.get("/api/vdm/nodes/:name/isos/:filename/download", async (req, reply) => {
   const { name, filename } = req.params as { name: string; filename: string };
   const { type } = req.query as { type?: string };
   const node = getEnabledNode(name);
-  const base = node.api_url.replace(/\/+$/, "");
-  const url = `${base}/api/internal/storage/isos/${encodeURIComponent(filename)}/download${type === "floppy" ? "?type=floppy" : ""}`;
-  const res = await fetch(url, { headers: { "x-auxinux-node-token": decryptSecret(node.auth_token) } });
+  const res = await nodeHttp(node, `/api/internal/storage/isos/${encodeURIComponent(filename)}/download${type === "floppy" ? "?type=floppy" : ""}`);
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string };
     return reply.status(res.status).send({ error: err.error ?? res.statusText });
@@ -1458,18 +1605,12 @@ app.post("/api/vdm/nodes/:name/storage/isos/upload", async (req, reply) => {
   void (async () => {
     try {
       updateTask(task.id, "running", 20, "Uploading file to node...");
-      const base = node.api_url.replace(/\/+$/, "");
       // The node enforces the floppy size limit (2.88 MB) while streaming.
-      const uploadUrl = `${base}/api/internal/storage/isos/upload?filename=${encodeURIComponent(filename)}${storagePool ? `&storagePool=${encodeURIComponent(storagePool)}` : ""}${fileType === "floppy" ? "&type=floppy" : ""}`;
-      const uploadRes = await fetch(uploadUrl, {
+      const uploadPath = `/api/internal/storage/isos/upload?filename=${encodeURIComponent(filename)}${storagePool ? `&storagePool=${encodeURIComponent(storagePool)}` : ""}${fileType === "floppy" ? "&type=floppy" : ""}`;
+      const uploadRes = await nodeHttp(node, uploadPath, {
         method: "POST",
-        headers: {
-          "x-auxinux-node-token": decryptSecret(node.auth_token),
-          "content-type": "application/octet-stream",
-        },
-        body: data.file as unknown as BodyInit,
-        // @ts-expect-error duplex is required for streaming request bodies in undici
-        duplex: "half",
+        headers: { "content-type": "application/octet-stream" },
+        body: data.file,
       });
       if (!uploadRes.ok) {
         const err = await uploadRes.json().catch(() => ({ error: uploadRes.statusText })) as { error?: string };
@@ -1495,10 +1636,9 @@ app.post("/api/vdm/nodes/:name/storage/isos/from-url", async (req, reply) => {
   void (async () => {
     try {
       updateTask(task.id, "running", 20, "Downloading from URL on node...");
-      const base = node.api_url.replace(/\/+$/, "");
-      const res = await fetch(`${base}/api/internal/storage/isos/from-url`, {
+      const res = await nodeHttp(node, "/api/internal/storage/isos/from-url", {
         method: "POST",
-        headers: { "x-auxinux-node-token": decryptSecret(node.auth_token), "content-type": "application/json" },
+        headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
       if (!res.ok) {
@@ -1541,10 +1681,9 @@ app.post("/api/vdm/templates/depot/import", async (req, reply) => {
   void (async () => {
     try {
       updateTask(task.id, "running", 20, "Importing from depot on node...");
-      const base = node.api_url.replace(/\/+$/, "");
-      const res = await fetch(`${base}/api/internal/templates/depot/import`, {
+      const res = await nodeHttp(node, "/api/internal/templates/depot/import", {
         method: "POST",
-        headers: { "x-auxinux-node-token": decryptSecret(node.auth_token), "content-type": "application/json" },
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({ id, storagePool, visibility }),
       });
       if (!res.ok) {
@@ -1961,7 +2100,10 @@ app.post("/api/vdm/vms/:node/:name/migrate", async (req, reply) => {
 app.delete("/api/vdm/vms/:node/:name", async (req, reply) => {
   requireAdmin(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
-  const { deleteDisks = true } = req.query as { deleteDisks?: boolean };
+  // The query string carries text: "false" must mean false (it used to be truthy).
+  const rawDeleteDisks = (req.query as { deleteDisks?: unknown }).deleteDisks;
+  // Absent: historical default (delete). Unrecognised value: keep the disks.
+  const deleteDisks = rawDeleteDisks === undefined ? true : parseBooleanQuery(rawDeleteDisks, false);
   const node = getEnabledNode(nodeName);
   return fetchNode(node, `/api/internal/vms/${encodeURIComponent(name)}?deleteDisks=${deleteDisks}`, { method: "DELETE" });
 });
@@ -2078,26 +2220,26 @@ app.post("/api/vdm/vms/:node/:name/repair-disk", async (req, reply) => {
 
 // Console relay tickets (text serial + graphical VNC for VMs)
 app.post("/api/vdm/vms/:node/:name/console-ticket", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   const node = getEnabledNode(nodeName);
   return relayConsoleTicket(node, `/api/internal/vms/${encodeURIComponent(name)}/console-ticket`, "term");
 });
 app.post("/api/vdm/vms/:node/:name/vnc-ticket", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   const node = getEnabledNode(nodeName);
   return relayConsoleTicket(node, `/api/internal/vms/${encodeURIComponent(name)}/vnc-ticket`, "vnc");
 });
 app.post("/api/vdm/vms/:node/:name/spice-ticket", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   const node = getEnabledNode(nodeName);
   return relayConsoleTicket(node, `/api/internal/vms/${encodeURIComponent(name)}/spice-ticket`, "spice");
 });
 
 app.get("/api/vdm/vms/:node/:name/rdp-info", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   return fetchNode(getEnabledNode(nodeName), `/api/internal/vms/${encodeURIComponent(name)}/rdp-info`);
 });
@@ -2107,7 +2249,7 @@ app.post("/api/vdm/vms/:node/:name/rdp-prepare", async (req, reply) => {
   return fetchNode(getEnabledNode(nodeName), `/api/internal/vms/${encodeURIComponent(name)}/rdp-prepare`, { method: "POST", body: JSON.stringify({}) });
 });
 app.get("/api/vdm/vms/:node/:name/rdp-file", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   const node = getEnabledNode(nodeName);
   const info = await fetchNode<{ ready?: boolean; xrdpPort?: number; consoleWidth?: number; consoleHeight?: number; warnings?: string[] }>(node, `/api/internal/vms/${encodeURIComponent(name)}/rdp-info`);
@@ -2415,7 +2557,7 @@ app.delete("/api/vdm/lxc/:node/:name/networks/:index", async (req, reply) => {
 });
 
 app.post("/api/vdm/lxc/:node/:name/console-ticket", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
   const node = getEnabledNode(nodeName);
   return relayConsoleTicket(node, `/api/internal/lxc/${encodeURIComponent(name)}/console-ticket`, "term");
@@ -2603,7 +2745,7 @@ app.delete("/api/vdm/docker/:node/:id/networks/:network", async (req, reply) => 
 });
 
 app.post("/api/vdm/docker/:node/:id/console-ticket", async (req, reply) => {
-  requireAuth(req, reply);
+  requireConsoleAccess(req, reply);
   const { node: nodeName, id } = req.params as { node: string; id: string };
   const node = getEnabledNode(nodeName);
   return relayConsoleTicket(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/console-ticket`, "term");
@@ -3625,7 +3767,7 @@ app.post("/api/vdm/pbs/jobs/:id/run", async (req, reply) => {
 });
 
 // A job cut short by a VDM restart must not stay "running" forever.
-db.prepare("UPDATE vdm_pbs_jobs SET last_status = 'failed', last_message = 'Interrupted (VDM restarted)' WHERE last_status = 'running'").run();
+if (IS_ACTIVE) db.prepare("UPDATE vdm_pbs_jobs SET last_status = 'failed', last_message = 'Interrupted (VDM restarted)' WHERE last_status = 'running'").run();
 
 // Scheduler tick (VDM-local time). A slot missed while VDM was down runs once
 // when it comes back the same day.
@@ -3772,7 +3914,7 @@ async function pollNodeLogs(): Promise<void> {
 }
 let nodeLogPollRunning = false;
 setInterval(() => {
-  if (nodeLogPollRunning) return;
+  if (nodeLogPollRunning || !IS_ACTIVE) return;
   nodeLogPollRunning = true;
   pollNodeLogs().catch(() => {}).finally(() => { nodeLogPollRunning = false; });
 }, NODE_LOG_POLL_MS).unref();
@@ -3780,7 +3922,7 @@ setInterval(() => {
 // Retention purge (hourly) — uses the configured retentionDays.
 setInterval(() => {
   const settings = parseLogSettings(getSetting(db, LOG_SETTINGS_KEY));
-  purgeOldLogs(db, settings.retentionDays);
+  if (IS_ACTIVE) purgeOldLogs(db, settings.retentionDays);
 }, 60 * 60_000).unref();
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3915,6 +4057,9 @@ registerVdmDesktopApi({
   getSetting: (key) => getSetting(db, key),
   setSetting: (key, value) => setSetting(db, key, value),
   log: (level, message) => recordVdmLog(db, level, "vdm", "system", message),
+  loginLockedFor: (username, address) => loginGuard.lockedFor(username, address),
+  onLoginFailed: (username, address) => recordLoginFailure(username, address, "desktop"),
+  onLoginSucceeded: (username, address) => loginGuard.recordSuccess(username, address),
 });
 
 // ── SPA Fallback ──────────────────────────────────────────────────────────
@@ -3929,13 +4074,27 @@ app.setNotFoundHandler(async (req, reply) => {
 // ── Console WebSocket relay (browser ↔ VDM ↔ node) ─────────────────────────
 const consoleWss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
+/**
+ * Upstream console socket. wss:// goes through the same pinned TLS connection
+ * as the API calls (the certificate is checked before the ticket is sent);
+ * it used to be opened with certificate verification disabled.
+ */
+async function openUpstreamConsole(node: VdmNodeRow, upstreamUrl: string): Promise<WebSocket> {
+  const target = new URL(upstreamUrl);
+  if (target.protocol !== "wss:") return new WebSocket(upstreamUrl, { perMessageDeflate: false });
+  const socket = await connectNodeTls(node, target, AbortSignal.timeout(15_000));
+  return new WebSocket(upstreamUrl, {
+    perMessageDeflate: false,
+    createConnection: (() => socket) as unknown as typeof import("net").createConnection,
+  });
+}
+
 function bridgeConsole(clientWs: WebSocket, node: VdmNodeRow, ticket: VdmConsoleTicket) {
   const base = node.api_url.replace(/^http/i, "ws").replace(/\/+$/, "");
   const wsPath = ticket.kind === "vnc" ? "/api/ws/vnc" : ticket.kind === "spice" ? "/api/ws/spice" : "/api/ws/term";
   const upstreamUrl = `${base}${wsPath}?ticket=${encodeURIComponent(ticket.nodeTicket)}`;
-  // Nodes are explicitly registered/trusted (token-authenticated); accept their
-  // TLS cert even if self-signed. The WS itself is gated by the one-time ticket.
-  const upstream = new WebSocket(upstreamUrl, { rejectUnauthorized: false, perMessageDeflate: false });
+  let upstream: WebSocket | null = null;
+  let closed = false;
 
   // A client can start sending before the upstream socket is ready. Buffer a
   // bounded amount and drop the connection past it, so a peer that floods a
@@ -3945,20 +4104,14 @@ function bridgeConsole(clientWs: WebSocket, node: VdmNodeRow, ticket: VdmConsole
   const pending: Array<{ data: WebSocket.RawData; binary: boolean }> = [];
   let pendingBytes = 0;
   let upstreamOpen = false;
-  const closeBoth = () => { try { clientWs.close(); } catch { /* */ } try { upstream.close(); } catch { /* */ } };
-
-  upstream.on("open", () => {
-    upstreamOpen = true;
-    for (const m of pending) { try { upstream.send(m.data, { binary: m.binary }); } catch { /* */ } }
-    pending.length = 0;
-    pendingBytes = 0;
-  });
-  upstream.on("message", (data, isBinary) => { if (clientWs.readyState === WebSocket.OPEN) clientWs.send(data, { binary: isBinary }); });
-  upstream.on("close", closeBoth);
-  upstream.on("error", (err) => { app.log.warn({ err: err.message, node: node.name }, "console upstream error"); closeBoth(); });
+  const closeBoth = () => {
+    closed = true;
+    try { clientWs.close(); } catch { /* */ }
+    try { upstream?.close(); } catch { /* */ }
+  };
 
   clientWs.on("message", (data, isBinary) => {
-    if (upstreamOpen && upstream.readyState === WebSocket.OPEN) { upstream.send(data, { binary: isBinary }); return; }
+    if (upstreamOpen && upstream?.readyState === WebSocket.OPEN) { upstream.send(data, { binary: isBinary }); return; }
     const size = Buffer.isBuffer(data) ? data.length : Array.isArray(data) ? data.reduce((n, c) => n + c.length, 0) : (data as ArrayBuffer).byteLength;
     pendingBytes += size;
     if (pending.length >= MAX_PENDING_FRAMES || pendingBytes > MAX_PENDING_BYTES) {
@@ -3970,6 +4123,25 @@ function bridgeConsole(clientWs: WebSocket, node: VdmNodeRow, ticket: VdmConsole
   });
   clientWs.on("close", closeBoth);
   clientWs.on("error", closeBoth);
+
+  openUpstreamConsole(node, upstreamUrl).then((ws) => {
+    upstream = ws;
+    if (closed) { try { ws.close(); } catch { /* */ } return; }
+    ws.on("open", () => {
+      upstreamOpen = true;
+      for (const m of pending) { try { ws.send(m.data, { binary: m.binary }); } catch { /* */ } }
+      pending.length = 0;
+      pendingBytes = 0;
+    });
+    ws.on("message", (data, isBinary) => { if (clientWs.readyState === WebSocket.OPEN) clientWs.send(data, { binary: isBinary }); });
+    ws.on("close", closeBoth);
+    ws.on("error", (err) => { app.log.warn({ err: err.message, node: node.name }, "console upstream error"); closeBoth(); });
+  }).catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    app.log.warn({ err: message, node: node.name }, "console upstream refused");
+    if (err instanceof NodeRequestError && err.failure === "tls") recordVdmLog(db, "error", node.name, "nodes", `Console refused: ${message}`);
+    closeBoth();
+  });
 }
 
 app.server.on("upgrade", (req: IncomingMessage, socket: Socket, head: Buffer) => {

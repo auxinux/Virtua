@@ -8,7 +8,7 @@
 //
 //  Differences from the node implementation, all deliberate:
 //   - Identity comes from `vdm_users` (argon2), and the VDM has no per-resource
-//     ACL: an `admin` may do everything, a `viewer` may look and open consoles.
+//     ACL: an `admin` may do everything (consoles included), a `viewer` may look.
 //     The desktop therefore never grants more than the VDM web panel does.
 //   - Resources are aggregated from every enabled node through the node client.
 //   - Console tickets wrap the node's ticket in a VDM ticket, exactly like the
@@ -70,6 +70,10 @@ export interface VdmDesktopDeps {
   setSetting: (key: string, value: string) => void;
   /** VDM operational log, so desktop activity is visible on the LOGS page. */
   log: (level: "info" | "warn" | "error", message: string) => void;
+  /** Per-(account, address) lockout shared with the web login (seconds left, 0 = allowed). */
+  loginLockedFor?: (username: string, address: string) => number;
+  onLoginFailed?: (username: string, address: string) => void;
+  onLoginSucceeded?: (username: string, address: string) => void;
 }
 
 const ACCESS_TTL_SEC = Math.max(60, Number.parseInt(process.env.AUXINUX_DESKTOP_ACCESS_TTL ?? "900", 10) || 900);
@@ -127,14 +131,14 @@ export function vdmRoleToDesktopRole(role: string): Role {
 
 /**
  * The VDM has no per-resource ACL, so the desktop mirrors the web panel: an
- * admin may act, a viewer may view and open a console (`requireAuth` is all
- * the web console-ticket routes ask for).
+ * admin may act, a viewer may only look. A console is not a viewer capability
+ * (it is a root shell in any container), as on the web console-ticket routes.
  */
 export function permissionsForRole(role: Role): DesktopResourcePermissions {
   const admin = role === "ADMIN";
   return {
     canView: true,
-    canConsole: true,
+    canConsole: admin,
     canPower: admin,
     canSnapshot: admin,
     canModify: admin,
@@ -636,6 +640,12 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     const parsed = DesktopLoginSchema.safeParse(req.body);
     if (!parsed.success) fail(400, "Invalid request");
     const { username, password, deviceName, deviceFingerprint, installationId } = parsed.data;
+    const clientIp = deps.getClientIp(req);
+    const retryAfterSec = deps.loginLockedFor?.(username, clientIp) ?? 0;
+    if (retryAfterSec > 0) {
+      reply.header("Retry-After", String(retryAfterSec));
+      fail(423, "Too many failed attempts from your address. Try again later.");
+    }
     const user = getUserByName.get(username) as VdmUserRow | undefined;
     // Always run a hash/verify so a missing username and a wrong password cost
     // the same time.
@@ -643,9 +653,11 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
       ? await argon2.verify(user.password_hash, password).catch(() => false)
       : await argon2.hash("dummy").then(() => false);
     if (!user || !ok) {
-      deps.log("warn", `Desktop login refused for "${username}" from ${deps.getClientIp(req)}`);
+      deps.log("warn", `Desktop login refused for "${username}" from ${clientIp}`);
+      deps.onLoginFailed?.(username, clientIp);
       fail(401, "Invalid credentials");
     }
+    deps.onLoginSucceeded?.(username, clientIp);
     if (user.must_change_password) {
       fail(403, "Change this account's password in the VDM web panel before connecting a Desktop client");
     }

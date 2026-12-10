@@ -71,7 +71,9 @@ AUTO_INSTALL_HOST_REQS="${AUTO_INSTALL_HOST_REQS:-}"
 # Bootstrap wizard values (collected on host, applied in-container)
 BOOTSTRAP_DATACENTER_NAME="${BOOTSTRAP_DATACENTER_NAME:-AuxiNux Datacenter}"
 BOOTSTRAP_ADMIN_USERNAME="${BOOTSTRAP_ADMIN_USERNAME:-admin}"
-BOOTSTRAP_ADMIN_PASSWORD="${BOOTSTRAP_ADMIN_PASSWORD:-admin123}"
+# Empty = random password generated in the container (root-only file, must be
+# changed at first login). An explicit value of 8+ characters is used as is.
+BOOTSTRAP_ADMIN_PASSWORD="${BOOTSTRAP_ADMIN_PASSWORD:-}"
 BOOTSTRAP_NODE_NAME="${BOOTSTRAP_NODE_NAME:-node1}"
 BOOTSTRAP_NODE_DISPLAY_NAME="${BOOTSTRAP_NODE_DISPLAY_NAME:-Node 1}"
 BOOTSTRAP_NODE_API_URL="${BOOTSTRAP_NODE_API_URL:-}"
@@ -121,7 +123,9 @@ Internal option (do not use directly from host unless needed):
 
 Environment variables (optional):
   LXC_NAME, LXC_BRIDGE, LXC_IPV4, LXC_GATEWAY, VDM_PORT,
-    AUXINUX_VDM_SESSION_SECRET, VDM_FIREWALL_ENABLED, AUTO_INSTALL_HOST_REQS
+    AUXINUX_VDM_SESSION_SECRET, VDM_FIREWALL_ENABLED, AUTO_INSTALL_HOST_REQS,
+    BOOTSTRAP_ADMIN_PASSWORD (8+ chars; default: random, stored root-only in
+    the container at /var/lib/auxinux-vdm/initial-admin-password)
 
 Wizard behavior:
     During host installation, the script asks for:
@@ -330,6 +334,17 @@ cluster_mode() {
     sqlite3 "$db_path" "SELECT COALESCE((SELECT value FROM settings WHERE key='datacenter.mode'),'standalone');" 2>/dev/null || echo standalone
 }
 
+# curl against a node API with the node token passed on stdin (curl --config),
+# so it never appears in the process list. Usage: node_api_curl <token> <curl args…>
+# -k: node certificates are usually self-signed; the VDM itself pins them.
+node_api_curl() {
+    local token="$1"
+    shift
+    token="${token//\\/\\\\}"
+    token="${token//\"/\\\"}"
+    printf 'header = "x-auxinux-node-token: %s"\n' "$token" | curl -k --config - "$@"
+}
+
 cluster_remote_nodes() {
     local db_path
     db_path="$(virtua_db_path)"
@@ -365,8 +380,8 @@ check_cluster_has_single_vdm() {
     while IFS='|' read -r name api_url token; do
         [[ -n "$name" ]] || continue
         response_file="$(mktemp)"
-        code="$(curl -k -sS --connect-timeout 4 --max-time 10 -o "$response_file" -w '%{http_code}' \
-            -H "x-auxinux-node-token: ${token}" "${api_url}/api/internal/vdm-host-status" || true)"
+        code="$(node_api_curl "$token" -sS --connect-timeout 4 --max-time 10 -o "$response_file" -w '%{http_code}' \
+            "${api_url}/api/internal/vdm-host-status" || true)"
         if [[ "$code" != "200" ]]; then
             rm -f "$response_file"
             error "Cannot verify VDM placement on cluster node '${name}' (${api_url}, HTTP ${code:-unreachable}). Installation is blocked to prevent a second VDM."
@@ -393,8 +408,9 @@ acquire_cluster_install_lock() {
     db_path="$(virtua_db_path)"
     expires="$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)"
     payload="{\"holder\":\"${CLUSTER_LOCK_HOLDER}\",\"expiresAt\":\"${expires}\"}"
-    CLUSTER_LOCKED_REMOTES="/tmp/vdm-locked-remotes.$$"
-    : > "$CLUSTER_LOCKED_REMOTES"
+    # Holds node tokens: private mktemp file (0600), never a predictable name.
+    CLUSTER_LOCKED_REMOTES="$(mktemp "${TMPDIR:-/tmp}/vdm-locked-remotes.XXXXXXXX")" || error "Cannot create a private temporary file"
+    chmod 600 "$CLUSTER_LOCKED_REMOTES"
 
     if [[ -f "$db_path" ]]; then
         local stored_holder
@@ -406,8 +422,8 @@ acquire_cluster_install_lock() {
     while IFS='|' read -r name api_url token; do
         [[ -n "$name" ]] || continue
         response_file="$(mktemp)"
-        code="$(curl -k -sS --connect-timeout 4 --max-time 10 -o "$response_file" -w '%{http_code}' \
-            -X POST -H "x-auxinux-node-token: ${token}" -H 'content-type: application/json' \
+        code="$(node_api_curl "$token" -sS --connect-timeout 4 --max-time 10 -o "$response_file" -w '%{http_code}' \
+            -X POST -H 'content-type: application/json' \
             --data "{\"action\":\"acquire\",\"holder\":\"${CLUSTER_LOCK_HOLDER}\",\"ttlSeconds\":7200}" \
             "${api_url}/api/internal/vdm-install-lock" || true)"
         if [[ "$code" != "200" ]]; then
@@ -431,8 +447,8 @@ release_cluster_install_lock() {
     fi
     if [[ -n "$CLUSTER_LOCKED_REMOTES" && -f "$CLUSTER_LOCKED_REMOTES" ]]; then
         while IFS='|' read -r name api_url token; do
-            curl -k -fsS --connect-timeout 2 --max-time 5 -X POST \
-                -H "x-auxinux-node-token: ${token}" -H 'content-type: application/json' \
+            node_api_curl "$token" -fsS --connect-timeout 2 --max-time 5 -X POST \
+                -H 'content-type: application/json' \
                 --data "{\"action\":\"release\",\"holder\":\"${CLUSTER_LOCK_HOLDER}\"}" \
                 "${api_url}/api/internal/vdm-install-lock" >/dev/null 2>&1 || true
         done < "$CLUSTER_LOCKED_REMOTES"
@@ -554,7 +570,11 @@ collect_bootstrap_wizard() {
     # ---- prompts requis : datacenter name only ----
     BOOTSTRAP_DATACENTER_NAME="$(prompt_value "Datacenter name" "$BOOTSTRAP_DATACENTER_NAME")"
     BOOTSTRAP_ADMIN_USERNAME="admin"
-    BOOTSTRAP_ADMIN_PASSWORD="admin123"
+    # Never a well-known password: the panel may be reachable from anywhere.
+    if [[ -n "$BOOTSTRAP_ADMIN_PASSWORD" && ${#BOOTSTRAP_ADMIN_PASSWORD} -lt 8 ]]; then
+        warn "BOOTSTRAP_ADMIN_PASSWORD is shorter than 8 characters — a random password will be generated instead."
+        BOOTSTRAP_ADMIN_PASSWORD=""
+    fi
 
     # ---- auto-détection du Node local (même host) ----
     local auto_hostname
@@ -578,7 +598,11 @@ collect_bootstrap_wizard() {
     info "Wizard summary:"
     echo "  Datacenter : $BOOTSTRAP_DATACENTER_NAME"
     echo "  Admin user : $BOOTSTRAP_ADMIN_USERNAME"
-    echo "  Admin pass : admin123"
+    if [[ -n "$BOOTSTRAP_ADMIN_PASSWORD" ]]; then
+        echo "  Admin pass : (from BOOTSTRAP_ADMIN_PASSWORD)"
+    else
+        echo "  Admin pass : random, generated in the container (shown at the end)"
+    fi
     echo "  Node 1     : $BOOTSTRAP_NODE_NAME ($BOOTSTRAP_NODE_DISPLAY_NAME)  [auto-detected]"
     echo "  Node URL   : $BOOTSTRAP_NODE_API_URL  [auto-detected]"
     echo "  Node state : $enabled_node"
@@ -1043,10 +1067,15 @@ show_host_completion_info() {
     info "VDM URL: http://${lxc_ip}:${VDM_PORT}"
 
     echo ""
-    if [[ "$BOOTSTRAP_APPLY" == "1" ]]; then
-        info "Admin credentials: admin / admin123"
+    # The password itself is never printed (install logs are kept and shared).
+    if lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- test -f "${VDM_DATA_DIR}/initial-admin-password" 2>/dev/null; then
+        info "Admin user: admin — the initial password is random. Read it as root on this host:"
+        echo "  lxc-attach -n ${LXC_NAME} -- cat ${VDM_DATA_DIR}/initial-admin-password"
+        info "You will be asked to choose a new password at first sign-in (the file is then deleted)."
+    elif [[ "$BOOTSTRAP_APPLY" == "1" && -n "$BOOTSTRAP_ADMIN_PASSWORD" ]]; then
+        info "Admin user: ${BOOTSTRAP_ADMIN_USERNAME} — password from BOOTSTRAP_ADMIN_PASSWORD"
     else
-        info "Default credentials: admin / admin123"
+        info "Admin accounts are unchanged (existing VDM database)."
     fi
     info "Host commands:"
     echo "  lxc-info -n ${LXC_NAME}"
@@ -1080,7 +1109,7 @@ show_vdm_status() {
     local name api_url token response
     while IFS='|' read -r name api_url token; do
         [[ -n "$name" ]] || continue
-        response="$(curl -k -fsS --connect-timeout 3 --max-time 8 -H "x-auxinux-node-token: ${token}" "${api_url}/api/internal/vdm-host-status" 2>/dev/null || true)"
+        response="$(node_api_curl "$token" -fsS --connect-timeout 3 --max-time 8 "${api_url}/api/internal/vdm-host-status" 2>/dev/null || true)"
         echo "Node ${name} : ${response:-unreachable}"
     done < <(cluster_remote_nodes)
     show_ha_status
@@ -1101,8 +1130,8 @@ clear_cluster_vdm_registration() {
     fi
     while IFS='|' read -r name api_url token; do
         [[ -n "$name" ]] || continue
-        curl -k -fsS --connect-timeout 3 --max-time 8 -X DELETE \
-            -H "x-auxinux-node-token: ${token}" "${api_url}/api/internal/vdm-placement" >/dev/null \
+        node_api_curl "$token" -fsS --connect-timeout 3 --max-time 8 -X DELETE \
+            "${api_url}/api/internal/vdm-placement" >/dev/null \
             || warn "Could not clear VDM registration on node ${name}; retry when it is online"
     done < <(cluster_remote_nodes)
 }
@@ -1239,6 +1268,24 @@ write_ha_config() {
     mv -f "$tmp" "$HA_CONFIG_FILE"
 }
 
+# Stop the VDM container under <lxc path> and wait until it is really STOPPED.
+stop_vdm_container_verified() {
+    local lxc_path="$1" i state
+    state="$(lxc-info -P "$lxc_path" -n "$LXC_NAME" -sH 2>/dev/null || echo UNKNOWN)"
+    [[ "$state" == "STOPPED" ]] && return 0
+    lxc-stop -P "$lxc_path" -n "$LXC_NAME" -t 60 >/dev/null 2>&1 || true
+    for i in $(seq 1 15); do
+        [[ "$(lxc-info -P "$lxc_path" -n "$LXC_NAME" -sH 2>/dev/null || echo UNKNOWN)" == "STOPPED" ]] && return 0
+        sleep 1
+    done
+    lxc-stop -P "$lxc_path" -n "$LXC_NAME" -k >/dev/null 2>&1 || true
+    for i in $(seq 1 15); do
+        [[ "$(lxc-info -P "$lxc_path" -n "$LXC_NAME" -sH 2>/dev/null || echo UNKNOWN)" == "STOPPED" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
 enable_vdm_ha() {
     require_root
     validate_ha_prerequisites
@@ -1251,14 +1298,27 @@ enable_vdm_ha() {
     ip link show "$VDM_HA_BRIDGE" >/dev/null 2>&1 || error "Bridge ${VDM_HA_BRIDGE} is missing on this node"
     install_ha_agent_on_cluster
 
-    if [[ "$source_path" != "$target_path" && ! -f "$target_path/config" ]]; then
+    local source_is_local=0
+    [[ "$source_path" != "$target_path" && -f "$source_path/config" ]] && source_is_local=1
+    if [[ "$source_is_local" == "1" ]]; then
+        # The local copy is the live one. If an HA copy already exists too (an
+        # earlier attempt), refuse while Pacemaker may be running it: syncing
+        # over a running VDM or starting a stale copy would mean two VDMs.
+        if [[ -f "$target_path/config" ]] && pcs resource status "$VDM_HA_RESOURCE" 2>/dev/null | grep -Eq 'Started|Promoted'; then
+            error "Both ${source_path} and ${target_path} exist and the HA resource is running. Stop one copy manually before enabling HA."
+        fi
         step "Move VDM onto fenced cluster storage"
-        lxc-stop -P "$LXC_PATH_BASE" -n "$LXC_NAME" -t 60 >/dev/null 2>&1 || true
+        stop_vdm_container_verified "$LXC_PATH_BASE" \
+            || error "VDM container at ${source_path} did not stop; nothing was moved"
         mkdir -p "$target_path"
         rsync -aHAX --numeric-ids --delete "${source_path}/" "${target_path}/" || {
             lxc-start -P "$LXC_PATH_BASE" -n "$LXC_NAME" >/dev/null 2>&1 || true
             error "Could not move VDM to cluster storage"
         }
+        # The local copy must never come back on its own (host reboot) next to
+        # the Pacemaker-managed one.
+        sed -i '/^lxc\.start\.auto[[:space:]]*=/d' "$source_path/config"
+        printf '\nlxc.start.auto = 0\n' >> "$source_path/config"
     fi
     sed -i '/^lxc\.start\.auto[[:space:]]*=/d' "$target_path/config"
     printf '\nlxc.start.auto = 0\n' >> "$target_path/config"
@@ -1291,12 +1351,28 @@ enable_vdm_ha() {
     pcs resource cleanup "$VDM_HA_RESOURCE" >/dev/null 2>&1 || true
     local tries=0
     until pcs resource status "$VDM_HA_RESOURCE" 2>/dev/null | grep -Eq 'Started|Promoted'; do
-        tries=$((tries + 1)); [[ "$tries" -le 30 ]] || error "Pacemaker did not start VDM; source data was preserved at ${source_path}"
+        tries=$((tries + 1))
+        if [[ "$tries" -gt 30 ]]; then
+            # Keep the manager reachable: once Pacemaker has confirmed the HA
+            # copy is down, bring the untouched local copy back.
+            if [[ "$source_is_local" == "1" ]] && pcs resource disable "$VDM_HA_RESOURCE" --wait=120 >/dev/null 2>&1; then
+                lxc-start -P "$LXC_PATH_BASE" -n "$LXC_NAME" >/dev/null 2>&1 || true
+                error "Pacemaker did not start VDM; HA resource disabled and the local VDM restarted from ${source_path}"
+            fi
+            error "Pacemaker did not start VDM; source data was preserved at ${source_path}"
+        fi
         sleep 2
     done
 
-    if [[ "$source_path" != "$target_path" && -d "$source_path" ]]; then
-        rm -rf "$source_path"
+    # Delete the old local copy only when it is provably not the rootfs in use:
+    # its container is STOPPED and it is not the path Pacemaker runs from.
+    if [[ "$source_is_local" == "1" && -d "$source_path" ]]; then
+        if [[ "$(lxc-info -P "$LXC_PATH_BASE" -n "$LXC_NAME" -sH 2>/dev/null || echo UNKNOWN)" == "STOPPED" ]] \
+            && [[ "$(readlink -f "$source_path")" != "$(readlink -f "$target_path")" ]]; then
+            rm -rf "$source_path"
+        else
+            warn "Old local VDM copy kept at ${source_path} (its container is not verifiably stopped); remove it manually once stopped"
+        fi
     fi
     VDM_HA_LXC_PATH="${VDM_HA_LXC_PATH}"
     LXC_PATH_BASE="$VDM_HA_LXC_PATH"
@@ -1454,6 +1530,7 @@ apply_bootstrap_configuration_in_container() {
         # Use node runtime to hash password with argon2 and update SQLite atomically.
         NODE_PATH="${INSTALL_DIR}/node_modules" \
         VDM_DB_PATH="$db_path" \
+        VDM_INITIAL_PASSWORD_FILE="${VDM_DATA_DIR}/initial-admin-password" \
         BOOTSTRAP_DATACENTER_NAME="$BOOTSTRAP_DATACENTER_NAME" \
         BOOTSTRAP_ADMIN_USERNAME="$BOOTSTRAP_ADMIN_USERNAME" \
         BOOTSTRAP_ADMIN_PASSWORD="$BOOTSTRAP_ADMIN_PASSWORD" \
@@ -1465,13 +1542,34 @@ apply_bootstrap_configuration_in_container() {
         node --input-type=module <<'NODE'
 import Database from "better-sqlite3";
 import * as argon2 from "argon2";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 
 const dbPath = process.env.VDM_DB_PATH;
 if (!dbPath) throw new Error("VDM_DB_PATH missing");
 
 const datacenterName = (process.env.BOOTSTRAP_DATACENTER_NAME ?? "AuxiNux Datacenter").trim();
 const adminUsername = (process.env.BOOTSTRAP_ADMIN_USERNAME ?? "admin").trim();
-const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD ?? "admin123";
+const explicitPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD ?? "";
+const initialPasswordFile = process.env.VDM_INITIAL_PASSWORD_FILE;
+if (!initialPasswordFile) throw new Error("VDM_INITIAL_PASSWORD_FILE missing");
+// Random unless an explicit 8+ character password was provided. The random one
+// is written to a root-only file and must be changed at first login.
+const generated = explicitPassword.length < 8;
+const randomPassword = () => {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+    let out = "";
+    while (out.length < 20) {
+        for (const b of crypto.randomBytes(40)) {
+            if (b >= 224) continue;
+            out += alphabet[b % alphabet.length];
+            if (out.length === 20) break;
+        }
+    }
+    return out;
+};
+const adminPassword = generated ? randomPassword() : explicitPassword;
+const mustChange = generated ? 1 : 0;
 const nodeName = (process.env.BOOTSTRAP_NODE_NAME ?? "node1").trim();
 const nodeDisplayName = (process.env.BOOTSTRAP_NODE_DISPLAY_NAME ?? "Node 1").trim();
 const nodeApiUrl = (process.env.BOOTSTRAP_NODE_API_URL ?? "http://127.0.0.1:8441").trim();
@@ -1532,11 +1630,11 @@ const tx = db.transaction(() => {
         .get(adminUsername);
 
     if (existingAdmin) {
-        db.prepare("UPDATE vdm_users SET password_hash = ?, role = 'admin', must_change_password = 1, updated_at = datetime('now') WHERE username = ?")
-            .run(hash, adminUsername);
+        db.prepare("UPDATE vdm_users SET password_hash = ?, role = 'admin', must_change_password = ?, updated_at = datetime('now') WHERE username = ?")
+            .run(hash, mustChange, adminUsername);
     } else {
-        db.prepare("INSERT INTO vdm_users (username, password_hash, role, display_name, must_change_password) VALUES (?, ?, 'admin', ?, 1)")
-            .run(adminUsername, hash, "Administrator");
+        db.prepare("INSERT INTO vdm_users (username, password_hash, role, display_name, must_change_password) VALUES (?, ?, 'admin', ?, ?)")
+            .run(adminUsername, hash, "Administrator", mustChange);
     }
 
     if (adminUsername !== "admin") {
@@ -1557,6 +1655,13 @@ const tx = db.transaction(() => {
 
 tx();
 db.close();
+
+if (generated) {
+    fs.writeFileSync(initialPasswordFile, `${adminPassword}\n`, { mode: 0o600 });
+    fs.chmodSync(initialPasswordFile, 0o600);
+} else {
+    fs.rmSync(initialPasswordFile, { force: true });
+}
 NODE
 
         success "Bootstrap configuration applied"

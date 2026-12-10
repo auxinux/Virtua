@@ -322,6 +322,8 @@ function migrateColumns(db: Database.Database) {
   add("vdm_nodes", "last_error", "TEXT");
   add("vdm_nodes", "failure_count", "INTEGER NOT NULL DEFAULT 0");
   add("vdm_nodes", "latency_ms", "INTEGER");
+  // SHA-256 of the node TLS certificate, pinned on first contact (TOFU).
+  add("vdm_nodes", "tls_fingerprint", "TEXT");
   add("vdm_users", "must_change_password", "INTEGER NOT NULL DEFAULT 0");
   add("vdm_tasks", "operation_key", "TEXT");
   add("vdm_tasks", "attempt", "INTEGER NOT NULL DEFAULT 1");

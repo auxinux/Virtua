@@ -8,7 +8,7 @@ VDM is a **vSphere-like centralized management interface** for AuxiNux nodes. It
 - **Type**: Systemd service in LXC container
 - **Database**: SQLite3 (`/var/lib/auxinux-vdm/vdm.sqlite`)
 - **Auth**: Session-based with CSRF protection (web) + bearer tokens (Desktop Client)
-- **Default Credentials**: `admin` / `admin123` (password change is required on first login)
+- **First sign-in**: user `admin`, random password generated at install and stored root-only in the container: `lxc-attach -n auxinux-vdm -- cat /var/lib/auxinux-vdm/initial-admin-password` (a new password is required at first login; the file is then deleted). Set `BOOTSTRAP_ADMIN_PASSWORD` (8+ characters) before installing to choose it yourself.
 - **Compatible Virtua version**: `0.7.32` or newer
 - **Network policy**: Host and nodes must use stable IPs (static IP or DHCP reservation)
 
@@ -46,7 +46,7 @@ npm run dev:vdm-ui
 
 ### Access in Development
 - Open browser: `http://localhost:5174`
-- Login: `admin` / `admin123`
+- Login: `admin`, password in `$AUXINUX_VDM_DATA_DIR/initial-admin-password` (generated on first start; or set `BOOTSTRAP_ADMIN_PASSWORD`, 8+ characters, before the first start)
 
 ---
 
@@ -159,7 +159,7 @@ revokes any of them instantly (access and refresh tokens die with the device).
 | VDM role | From the Desktop Client |
 | --- | --- |
 | `admin` | Everything: power, snapshot, create, modify, delete, consoles |
-| `viewer` | Inventory and consoles, read-only |
+| `viewer` | Inventory only, read-only — no consoles (a console is a root shell in the guest) |
 
 Consoles (terminal, VNC, SPICE) are relayed by the VDM to the owning node, so
 the client never needs a route to the nodes themselves — only to port 8440.
@@ -246,13 +246,13 @@ Node 1 is pre-added during installation by the wizard.
 To add additional nodes:
 
 1. **Open VDM web interface** → `http://node-ip:8440`
-2. **Log in** with `admin` / `admin123`, then choose a new password
+2. **Log in** as `admin` with the initial password (`lxc-attach -n auxinux-vdm -- cat /var/lib/auxinux-vdm/initial-admin-password` on the host), then choose a new password
 3. **Navigate to Nodes** section
 4. **Click "+ Add Node"**
 5. **Enter node details:**
    - **Name**: Unique identifier (e.g., `prod-node-1`)
    - **Display Name**: User-friendly name (e.g., `Production Node 1`)
-   - **API URL**: Node's API endpoint (e.g., `http://192.168.1.10:8441`)
+   - **API URL**: Node's API endpoint (e.g., `https://192.168.1.10:8441`). Prefer https: the node certificate is pinned (SHA-256) on first contact and checked on every request and console. Over plain http the node token crosses the network in clear (the Nodes page flags it).
    - **Auth Token**: Node's authentication token (from node admin panel)
    - **Notes**: Optional description
 

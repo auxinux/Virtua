@@ -1,10 +1,25 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+
+/** Fresh install: where the generated first password is (never the password). */
+function useFirstLoginHint(): string | null {
+  const [file, setFile] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/vdm/auth/first-login")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { initialPasswordFile?: string | null } | null) => { if (!cancelled) setFile(data?.initialPasswordFile ?? null); })
+      .catch(() => { /* hint only */ });
+    return () => { cancelled = true; };
+  }, []);
+  return file;
+}
 
 export default function Login() {
   const { login, loginError, isLoggingIn } = useVdmAuth();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const initialPasswordFile = useFirstLoginHint();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,6 +44,15 @@ export default function Login() {
 
         <form onSubmit={handleSubmit} className="vdm-card p-6 space-y-4">
           <h2 className="text-lg font-semibold text-vdm-text mb-4">Sign in to your account</h2>
+
+          {initialPasswordFile && (
+            <div className="px-3 py-2.5 bg-vdm-accent/10 border border-vdm-accent/30 rounded text-sm text-vdm-text">
+              First sign-in: user <strong>admin</strong>. The initial password was generated at
+              install time; read it over SSH, as root on the Virtua host running the VDM container
+              (<code className="font-mono text-xs break-all">lxc-attach -n auxinux-vdm -- cat {initialPasswordFile}</code>).
+              You will choose a new one right after signing in.
+            </div>
+          )}
 
           {loginError && (
             <div className="px-3 py-2.5 bg-vdm-danger/10 border border-vdm-danger/30 rounded text-sm text-vdm-danger">

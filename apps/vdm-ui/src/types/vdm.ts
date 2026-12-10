@@ -30,6 +30,10 @@ export interface VdmNode {
   lastError?: string | null;
   failureCount?: number;
   latencyMs?: number | null;
+  /** http:// to a remote host: the node token crosses the network in clear. */
+  insecureTransport?: boolean;
+  /** SHA-256 of the pinned node TLS certificate (https nodes). */
+  tlsFingerprint?: string | null;
 }
 
 export interface VdmJoinToken {

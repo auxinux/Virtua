@@ -22,10 +22,10 @@ describe("VDM ↔ Desktop role mapping", () => {
     expect(vdmRoleToDesktopRole("anything-else")).toBe("USER");
   });
 
-  it("a viewer may look and open a console, nothing more", () => {
+  it("a viewer may look, nothing more (no console: it is a root shell)", () => {
     const viewer = permissionsForRole("USER");
     expect(viewer.canView).toBe(true);
-    expect(viewer.canConsole).toBe(true);
+    expect(viewer.canConsole).toBe(false);
     expect(viewer.canPower).toBe(false);
     expect(viewer.canSnapshot).toBe(false);
     expect(viewer.canModify).toBe(false);
@@ -251,6 +251,10 @@ describe("desktop API served by the VDM", () => {
     }
     const del = await app.inject({ method: "DELETE", url: `/api/desktop/resources/${vmId}`, headers: { authorization: `Bearer ${viewerToken}` } });
     expect(del.statusCode).toBe(403);
+    for (const kind of ["text-ticket", "graphical-ticket", "spice-ticket"]) {
+      const consoleRes = await app.inject({ method: "POST", url: `/api/desktop/resources/${vmId}/console/${kind}`, headers: { authorization: `Bearer ${viewerToken}` } });
+      expect(consoleRes.statusCode).toBe(403);
+    }
     const options = await app.inject({ method: "GET", url: "/api/desktop/resources/create-options?type=vm", headers: { authorization: `Bearer ${viewerToken}` } });
     expect(options.statusCode).toBe(403);
   });
