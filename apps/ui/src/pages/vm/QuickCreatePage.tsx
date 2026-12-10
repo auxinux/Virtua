@@ -25,7 +25,7 @@ const PROFILES: Record<QuickOs, { label: string; icon: string; specs: string; me
 
 /**
  * One click for a ready VM: unattended Windows 11 or Debian 13, account
- * virtua / virtua. Runs on this node; follow the task, the VM appears at once
+ * virtua + random password (VM notes). Runs on this node; follow the task, the VM appears at once
  * and installs itself.
  */
 export default function QuickCreatePage() {
@@ -68,7 +68,7 @@ export default function QuickCreatePage() {
         <div>
           <h1 className="text-xl font-bold text-text-100">⚡ {t("quickCreate.title", "Création rapide")}</h1>
           <p className="text-xs text-text-500 mt-1">
-            {t("quickCreate.intro", "Une VM prête à l'emploi, installée sans intervention. Compte : virtua / virtua (à changer après l'installation).")}
+            {t("quickCreate.intro", "Une VM prête à l'emploi, installée sans intervention. Compte : virtua, avec un mot de passe aléatoire affiché dans les notes de la VM (à changer après l'installation).")}
           </p>
         </div>
         <Link to="/vms/create" className="btn-secondary">{t("quickCreate.advanced", "Création avancée")}</Link>

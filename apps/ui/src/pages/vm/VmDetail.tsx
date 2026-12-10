@@ -327,7 +327,7 @@ export default function VmDetail() {
 
       {vm.autoInstall && (
         <div className="card p-4 border border-accent-blue/40 text-sm text-text-300">
-          ⚡ {t("quickCreate.installing", "Installation automatique de {{os}} en cours (compte virtua / virtua).", { os: vm.autoInstall.os === "windows11" ? "Windows 11" : "Debian 13" })}{" "}
+          ⚡ {t("quickCreate.installing", "Installation automatique de {{os}} en cours (compte virtua, mot de passe dans les notes de la VM).", { os: vm.autoInstall.os === "windows11" ? "Windows 11" : "Debian 13" })}{" "}
           <span className="text-text-500 text-xs">
             {vm.autoInstall.makeBase
               ? t("quickCreate.installingBase", "Une fois terminée, le système deviendra une base jetable et cette VM sera supprimée.")

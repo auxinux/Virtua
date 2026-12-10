@@ -3793,9 +3793,10 @@ async function createLocalStoragePool(input: {
 }
 
 async function deleteLocalStoragePool(name: string) {
-  const pool = db.prepare("SELECT path FROM storage_pools WHERE name = ?").get(name) as { path: string } | undefined;
+  const pool = db.prepare("SELECT path, type, mount_source FROM storage_pools WHERE name = ?").get(name) as { path: string; type: string; mount_source: string | null } | undefined;
   if (!pool) throw new Error("Pool not found");
-  await callRunner("storage_pool_umount", { path: pool.path, name });
+  // The runner only unmounts / edits fstab for mounts Virtua itself created.
+  await callRunner("storage_pool_umount", { path: pool.path, name, type: pool.type, mountSource: pool.mount_source ?? undefined });
   db.prepare("DELETE FROM storage_pools WHERE name = ?").run(name);
   return { ok: true };
 }
@@ -5994,7 +5995,7 @@ app.post("/api/internal/docker/containers", async (req, reply) => {
   const parsed = RunDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const dockerPayload = await prepareDockerRunPayload(parsed.data);
-  const result = await callRunner<{ ok: boolean; id: string }>("docker_run", dockerPayload, LONG_RUNNER_TIMEOUT_MS);
+  const result = await callRunner<{ ok: boolean; id: string }>("docker_run", { ...dockerPayload, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
   db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, NULL, ?)")
     .run(result.id, parsed.data.name, parsed.data.image, getLocalNodeName());
   await syncFirewallState();
@@ -6682,7 +6683,7 @@ app.put("/api/internal/docker/containers/:id/recreate", async (req, reply) => {
   const { id } = req.params as { id: string };
   const parsed = RecreateDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  return callRunner("docker_recreate", { id, ...parsed.data }, LONG_RUNNER_TIMEOUT_MS);
+  return callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
 });
 
 app.get("/api/internal/docker/containers/:id/details", async (req, reply) => {
@@ -6710,7 +6711,7 @@ app.post("/api/internal/docker/migration-import", async (req, reply) => {
   const pool = db.prepare("SELECT path FROM storage_pools WHERE name = ?").get(storagePool) as { path: string } | undefined;
   if (!pool) return reply.status(404).send({ error: "Storage pool not found" });
   const archivePath = path.join(pool.path, "backups", sanitizeManagedFilename(filename));
-  const result = await callRunner<{ ok: boolean; id: string; name: string }>("docker_migration_import", { archivePath, imageRef, manifest }, BACKUP_TIMEOUT_MS);
+  const result = await callRunner<{ ok: boolean; id: string; name: string }>("docker_migration_import", { archivePath, imageRef, manifest, trustedCaller: true }, BACKUP_TIMEOUT_MS);
   db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, NULL, ?)")
     .run(result.id, result.name, imageRef, getLocalNodeName());
   await syncFirewallState();
@@ -9301,7 +9302,7 @@ app.post("/api/docker/containers", async (req, reply) => {
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "docker.create", label: `Create container ${parsed.data.name}`, resourceType: "docker", resourceName: parsed.data.name, message: `Image: ${parsed.data.image}` });
   return runInstantTask(task, ip, async () => {
     const result = localPayload
-      ? await callRunner<{ ok: boolean; id: string }>("docker_run", localPayload, LONG_RUNNER_TIMEOUT_MS)
+      ? await callRunner<{ ok: boolean; id: string }>("docker_run", { ...localPayload, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS)
       : await fetchRemoteNode<{ ok: boolean; id: string }>(targetNode, "/api/internal/docker/containers", { method: "POST", body: JSON.stringify(requested) });
     db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, ?, ?)")
       .run(result.id, parsed.data.name, parsed.data.image, req.session.userId!, targetNode.name);
@@ -9401,7 +9402,7 @@ app.put("/api/docker/containers/:id/recreate", async (req, reply) => {
           method: "PUT",
           body: JSON.stringify(parsed.data),
         })
-      : await callRunner("docker_recreate", { id, ...parsed.data }, LONG_RUNNER_TIMEOUT_MS);
+      : await callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS);
     // If the container was renamed, keep the DB metadata in sync.
     if (parsed.data.name && parsed.data.name !== id) {
       db.prepare("UPDATE docker_containers SET container_name = ? WHERE container_id = ?").run(parsed.data.name, id);
@@ -9986,12 +9987,12 @@ app.post("/api/storage/pools/:name/content/delete", async (req, reply) => {
 app.delete("/api/storage/pools/:name", async (req, reply) => {
   requireAdmin(req, reply);
   const { name } = req.params as { name: string };
-  const pool = db.prepare("SELECT path FROM storage_pools WHERE name = ?").get(name) as { path: string } | undefined;
+  const pool = db.prepare("SELECT path, type, mount_source FROM storage_pools WHERE name = ?").get(name) as { path: string; type: string; mount_source: string | null } | undefined;
   if (!pool) return reply.status(404).send({ error: "Pool not found" });
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "delete", action: "storage.pool.delete", label: `Delete storage pool ${name}`, resourceType: "storage", resourceName: name, message: `Path: ${pool.path}` });
   return runInstantTask(task, ip, async () => {
-    await callRunner("storage_pool_umount", { path: pool.path });
+    await callRunner("storage_pool_umount", { path: pool.path, name, type: pool.type, mountSource: pool.mount_source ?? undefined });
     db.prepare("DELETE FROM storage_pools WHERE name = ?").run(name);
     return { ok: true };
   });
@@ -10680,7 +10681,10 @@ app.delete("/api/network/bridges/:name", async (req, reply) => {
   const { name } = req.params as { name: string };
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "delete", action: "network.bridge.delete", label: `Delete bridge ${name}`, resourceType: "network", resourceName: name, message: "Deleting bridge" });
-  return runInstantTask(task, ip, () => callRunner("network_bridge_delete", { name }));
+  // Never delete the bridge carrying the address this admin is connected to
+  // (remote-only servers: that would cut the web UI and SSH).
+  const protectedAddresses = [req.socket?.localAddress?.replace(/^::ffff:/i, "")].filter((a): a is string => !!a && a !== "127.0.0.1" && a !== "::1");
+  return runInstantTask(task, ip, () => callRunner("network_bridge_delete", { name, protectedAddresses }));
 });
 
 app.get("/api/network/nat", async (req, reply) => {
@@ -13447,7 +13451,7 @@ registerDesktopApi({
     });
     await assertDockerSpecAllowed(ctx.role, payload).catch((err: Error) => desktopErr(err.message, 403));
     const result = targetNode.isLocal
-      ? await callRunner<{ ok: boolean; id: string }>("docker_run", await prepareDockerRunPayload(payload), LONG_RUNNER_TIMEOUT_MS)
+      ? await callRunner<{ ok: boolean; id: string }>("docker_run", { ...(await prepareDockerRunPayload(payload)), trustedCaller: ctx.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS)
       : await fetchRemoteNode<{ ok: boolean; id: string }>(targetNode, "/api/internal/docker/containers", { method: "POST", body: JSON.stringify(payload) });
     db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, ?, ?)")
       .run(result.id, payload.name, payload.image, ctx.userId, targetNode.name);

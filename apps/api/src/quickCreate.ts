@@ -248,10 +248,18 @@ export function createQuickCreateService(deps: Omit<QuickCreateDeps, "requireAut
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...media,
       }, 10 * 60_000);
+      // The runner generates a random guest password per VM. It goes in the VM
+      // notes (visible to the owner and admins, editable) — never in the task
+      // message, which is copied into the audit log.
+      const created = (result ?? {}) as { username?: unknown; password?: unknown };
+      const guestUser = typeof created.username === "string" && created.username ? created.username : "virtua";
+      const guestPassword = typeof created.password === "string" ? created.password : "";
+      const credentials = guestPassword ? `compte ${guestUser}, mot de passe initial : ${guestPassword} — à changer` : `compte ${guestUser}`;
       deps.db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-        .run(name, userId, `Création rapide · ${profile.label} (virtua / virtua)`, JSON.stringify(input.makeBase ? ["quick-create", "base-builder"] : ["quick-create"]), deps.localNodeName());
-      update({ message: "Unattended installation running (account virtua / virtua)" });
-      return result;
+        .run(name, userId, `Création rapide · ${profile.label} (${credentials})`, JSON.stringify(input.makeBase ? ["quick-create", "base-builder"] : ["quick-create"]), deps.localNodeName());
+      update({ message: `Unattended installation running (account ${guestUser}; initial password in the VM notes)` });
+      const { password: _hidden, ...publicResult } = (result ?? {}) as Record<string, unknown>;
+      return publicResult;
     });
     return { status: 202, body: { ...(deps.publicTask(task) as object), id: task.id, name } };
   }
