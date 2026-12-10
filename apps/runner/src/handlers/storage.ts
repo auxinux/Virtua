@@ -2,6 +2,7 @@ import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as path from "path";
+import { rclonePkillPattern, removeVirtuaEntries, upsertVirtuaEntry } from "./storageFstab.js";
 import { probePoolAlive } from "./storageLiveness";
 import { assertOutsideLxcRootfs, isProtectedHostDir } from "./lxcRootfsGuard";
 
@@ -73,8 +74,10 @@ async function clearStaleFuseMount(poolPath: string): Promise<void> {
  * daemon that half-died (endpoint down, stuck reconnecting) can hold the FUSE
  * connection open and make the new `rclone mount` hang; SIGTERM it before
  * remounting so the fresh daemon owns the mountpoint cleanly. */
-async function killStaleRcloneDaemon(remoteName: string): Promise<void> {
-  await execWithTimeout("pkill", ["-f", `rclone.*${remoteName}`], 5_000).catch(() => {});
+async function killStaleRcloneDaemon(configPath: string): Promise<void> {
+  // B12: anchored on this pool's own config file — `rclone.*virtua-data` also
+  // killed the daemon of pool "data2".
+  await execWithTimeout("pkill", ["-f", rclonePkillPattern(configPath)], 5_000).catch(() => {});
   // Give the daemon a moment to tear down its FUSE connection.
   await new Promise((resolve) => setTimeout(resolve, 500));
 }
@@ -789,14 +792,6 @@ async function isPoolAlive(poolPath: string): Promise<{ alive: boolean }> {
   });
 }
 
-function fstabEscape(value: string): string {
-  // fstab uses octal \0xx for tab, space, backslash, and special chars.
-  return value
-    .replace(/\\/g, "\\134")
-    .replace(/ /g, "\\040")
-    .replace(/\t/g, "\\011");
-}
-
 function dedupeOptions(options: string): string {
   const seen = new Set<string>();
   return options.split(",")
@@ -915,31 +910,41 @@ async function mountPoolLocked(p: Record<string, unknown>, mountPath: string) {
     options = options ? `${options},credentials=${credentialsPath}` : `credentials=${credentialsPath}`;
   }
   options = dedupeOptions(sanitizeMountOptions(options));
-  await execFileAsync("mount", ["-t", mountType, "-o", options, mountSource, mountPath]);
 
-  // Build the fstab line with octal escapes for whitespace/tabs/backslashes so line format stays intact.
-  const fstabFields = [
-    fstabEscape(mountSource),
-    fstabEscape(mountPath),
-    mountType,
-    options,
-    "0",
-    "2",
-  ].join(" ");
+  // B12: compute the new fstab BEFORE mounting — it refuses a mountpoint that a
+  // foreign (non-Virtua) fstab entry already owns — and reference a local
+  // block device by UUID with `nofail`, so a missing disk never sends the boot
+  // into emergency mode (= no SSH, no web UI on a remote server).
+  const isNetwork = ["nfs", "nfs4", "cifs", "smbfs", "glusterfs"].includes(mountType);
+  const uuid = !isNetwork && mountSource.startsWith("/dev/") ? await blockDeviceUuid(mountSource) : undefined;
   const existing = await fs.readFile("/etc/fstab", "utf8").catch(() => "");
-  const escapedMountPath = fstabEscape(mountPath);
-  const filtered = existing
-    .split("\n")
-    .filter((line) => {
-      if (!line.trim()) return false;
-      // Match existing entries for this mountpoint (field separated by whitespace).
-      const parts = line.split(/\s+/);
-      return parts[1] !== mountPath && parts[1] !== escapedMountPath;
-    });
-  filtered.push(fstabFields);
-  await fs.writeFile("/etc/fstab", `${filtered.join("\n")}\n`);
+  const nextFstab = upsertVirtuaEntry(existing, { source: mountSource, uuid, mountPath, type: mountType, options, poolName: name });
+
+  await execFileAsync("mount", ["-t", mountType, "-o", options, mountSource, mountPath]);
+  await writeFstabAtomically(nextFstab);
   await ensureLibvirtPoolAccess(mountPath);
   return { ok: true };
+}
+
+async function blockDeviceUuid(device: string): Promise<string | undefined> {
+  const { stdout } = await execWithTimeout("blkid", ["-s", "UUID", "-o", "value", device], 10_000).catch(() => ({ stdout: "" }));
+  const uuid = stdout.trim();
+  return /^[0-9A-Fa-f-]{4,64}$/.test(uuid) ? uuid : undefined;
+}
+
+/** Write /etc/fstab via a temp file + rename (a torn fstab breaks the boot). */
+async function writeFstabAtomically(content: string): Promise<void> {
+  const tmp = `/etc/.fstab.virtua-${process.pid}-${Date.now()}`;
+  const mode = await fs.stat("/etc/fstab").then((st) => st.mode & 0o777, () => 0o644);
+  await fs.writeFile(tmp, content, { mode });
+  await fs.rename(tmp, "/etc/fstab");
+}
+
+/** Current mount at a path: source + fstype (bounded — FUSE can hang). */
+async function currentMount(mountPath: string): Promise<{ source: string; fstype: string } | undefined> {
+  const { stdout } = await execWithTimeout("findmnt", ["-n", "-o", "SOURCE,FSTYPE", "--mountpoint", mountPath], 5_000).catch(() => ({ stdout: "" }));
+  const [source, fstype] = stdout.trim().split(/\s+/);
+  return source && fstype ? { source, fstype } : undefined;
 }
 
 // ── S3 / object storage pool via rclone mount (FUSE) ─────────────────────
@@ -1009,7 +1014,7 @@ async function mountS3Pool(args: { name?: string; mountPath: string; p: Record<s
 
   // A half-dead daemon from a previous attempt holds the FUSE connection open
   // and makes the new mount hang — kill it so the fresh daemon owns the path.
-  await killStaleRcloneDaemon(remoteName);
+  await killStaleRcloneDaemon(configPath);
 
   // Pre-flight: verify the S3 backend actually answers BEFORE attempting the
   // mount. `rclone mount --daemon` can hang the whole runner call when the
@@ -1068,28 +1073,53 @@ async function umountPool(p: Record<string, unknown>) {
 
 async function umountPoolLocked(p: Record<string, unknown>, poolPath: string) {
   const poolName = p.name as string | undefined;
-  // S3 / rclone mounts also expose a FUSE mountpoint; unmount it with fusermount/rclone.
-  // A DEAD FUSE mount (rclone daemon crashed) reports ENOTCONN and refuses a normal
-  // unmount — use lazy unmount (-l / -uz) so the stale mountpoint is released and a
-  // later remount can succeed instead of looping on a zombie FUSE entry.
-  // Every unmount attempt is bounded: a stuck kernel FUSE connection can hang
-  // even a lazy unmount, and we must not pin the runner for the 120s call timeout.
-  await execWithTimeout("umount", [poolPath], 10_000).catch(() => {});
-  await execWithTimeout("umount", ["-l", poolPath], 10_000).catch(() => {});
-  await execWithTimeout("fusermount3", ["-u", poolPath], 10_000).catch(() => {});
-  await execWithTimeout("fusermount3", ["-uz", poolPath], 10_000).catch(() => {});
-  await execWithTimeout("fusermount", ["-u", poolPath], 10_000).catch(() => {});
-  await execWithTimeout("fusermount", ["-uz", poolPath], 10_000).catch(() => {});
+  // Optional hints from the API's pool record (B12): type + mount source.
+  const poolType = typeof p.type === "string" ? p.type : undefined;
+  const hintSource = typeof p.mountSource === "string" && p.mountSource.trim() ? p.mountSource.trim() : undefined;
+  const safeName = poolName ? poolName.replace(/[^a-zA-Z0-9._-]/g, "_") : undefined;
+  const rcloneConf = safeName ? path.join("/etc/auxinuxvirtual/credentials", `virtua-${safeName}.conf`) : undefined;
+
+  // B12: only unmount what Virtua mounted. A plain "folder" pool on a path the
+  // admin mounted himself (/srv, a data disk...) used to be lazily unmounted
+  // and its fstab line deleted.
   const fstab = await fs.readFile("/etc/fstab", "utf8").catch(() => "");
-  const escapedMountPath = fstabEscape(poolPath);
-  const filtered = fstab.split("\n").filter((line) => {
-    if (!line.trim()) return true;
-    const parts = line.split(/\s+/);
-    return parts[1] !== poolPath && parts[1] !== escapedMountPath;
-  }).join("\n");
-  await fs.writeFile("/etc/fstab", filtered);
-  if (poolName) {
-    const safeName = poolName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const hintUuid = hintSource?.startsWith("/dev/") ? await blockDeviceUuid(hintSource) : undefined;
+  const fstabResult = removeVirtuaEntries(fstab, poolPath, { mountSource: hintSource, uuid: hintUuid });
+  const mounted = await currentMount(poolPath);
+  const isFuse = !!mounted && mounted.fstype.startsWith("fuse");
+  // rclone reports its remote as the mount source: "virtua-<pool>:<bucket>".
+  const ourRclone = isFuse && /rclone/.test(mounted!.fstype)
+    && (mounted!.source.startsWith("virtua-") || (!!rcloneConf && await fs.access(rcloneConf).then(() => true, () => false)));
+  const pureFolderPool = poolType === "directory" && !hintSource;
+  const ours = !pureFolderPool && (
+    fstabResult.removed > 0
+    || ourRclone
+    || (!!mounted && !!hintSource && (mounted.source === hintSource || (!!hintUuid && mounted.source === `UUID=${hintUuid}`)))
+  );
+
+  if (mounted && ours) {
+    if (isFuse) {
+      // A DEAD FUSE mount (rclone daemon crashed) refuses a normal unmount:
+      // the lazy variants release the zombie entry. Every attempt is bounded.
+      await execWithTimeout("fusermount3", ["-u", poolPath], 10_000).catch(() => {});
+      await execWithTimeout("fusermount3", ["-uz", poolPath], 10_000).catch(() => {});
+      await execWithTimeout("fusermount", ["-u", poolPath], 10_000).catch(() => {});
+      await execWithTimeout("fusermount", ["-uz", poolPath], 10_000).catch(() => {});
+      await execWithTimeout("umount", ["-l", poolPath], 10_000).catch(() => {});
+    } else {
+      // Never a lazy unmount of a disk/network share: it would hide a busy
+      // filesystem that guests keep writing to. Busy = refuse the deletion.
+      try {
+        await execWithTimeout("umount", [poolPath], 30_000);
+      } catch (error) {
+        throw Object.assign(new Error(`Cannot unmount ${poolPath} (still in use?): ${error instanceof Error ? error.message : String(error)}`), { code: "POOL_BUSY" });
+      }
+    }
+  } else if (mounted && !ours) {
+    console.warn(`[storage] pool ${poolName ?? poolPath}: ${poolPath} is mounted (${mounted.source}) but not by Virtua — left mounted`);
+  }
+  if (fstabResult.removed > 0) await writeFstabAtomically(fstabResult.content);
+  if (poolName && safeName) {
     const credentialsPath = path.join("/etc/auxinuxvirtual/credentials", `${safeName}.cifs`);
     await fs.unlink(credentialsPath).catch(() => {});
     // Remove the rclone S3 credentials file if present

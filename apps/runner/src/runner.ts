@@ -9,6 +9,7 @@ import { startFirewallWatchdog } from "./handlers/firewall";
 import { handleSystem } from "./handlers/system";
 import { handleVirtuaOs } from "./handlers/virtuaos";
 import { handlePbs } from "./handlers/pbs";
+import { MAX_PENDING_BYTES, parseRunnerRequestLine } from "./runnerProtocol";
 
 // A stray error must not take the panel down (on a remote-only server it is
 // the way in). A burst of them means a corrupted state: exit so that systemd
@@ -31,14 +32,8 @@ import { handlePbs } from "./handlers/pbs";
 
 const SOCK_PATH = process.env.AUXINUX_RUNNER_SOCK ?? "/run/auxinuxvirtual.sock";
 
-interface RunnerRequest {
-  id: string;
-  action: string;
-  params?: unknown;
-}
-
 interface RunnerResponse {
-  id: string;
+  id: string | number;
   ok: boolean;
   result?: unknown;
   error?: string;
@@ -70,32 +65,53 @@ function startServer() {
 
   const server = net.createServer((socket) => {
     let buffer = "";
+    const send = (payload: unknown): boolean => {
+      if (!socket.writable) return false;
+      try {
+        socket.write(JSON.stringify(payload) + "\n");
+        return true;
+      } catch (err) {
+        console.error("[runner] Failed to write a response:", err instanceof Error ? err.message : err);
+        return false;
+      }
+    };
 
     socket.on("data", (chunk) => {
       buffer += chunk.toString();
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
+      if (buffer.length > MAX_PENDING_BYTES) {
+        console.error("[runner] Dropping a connection: request line too large");
+        buffer = "";
+        socket.destroy();
+        return;
+      }
 
       for (const line of lines) {
         if (!line.trim()) continue;
-        let req: RunnerRequest;
-        try {
-          req = JSON.parse(line) as RunnerRequest;
-        } catch {
+        // B19: `null`, a number, an array or an object without id/action used
+        // to throw inside this handler. Reject them with an error response.
+        const parsed = parseRunnerRequestLine(line);
+        if (!parsed.ok) {
+          if (parsed.id !== undefined) send({ id: parsed.id, ok: false, error: parsed.error } satisfies RunnerResponse);
+          else console.error(`[runner] Ignoring malformed request line: ${parsed.error}`);
           continue;
         }
+        const req = parsed.request;
 
         // Stream progress updates on the same socket with the same id; the API
         // client treats lines carrying `progress` as non-final updates.
-        const emit: ProgressEmitter = (update) => {
-          if (socket.writable) {
-            socket.write(JSON.stringify({ id: req.id, progress: update }) + "\n");
-          }
-        };
-        dispatch(req.action, req.params ?? {}, emit)
+        const emit: ProgressEmitter = (update) => send({ id: req.id, progress: update });
+        let pending: Promise<unknown>;
+        try {
+          pending = dispatch(req.action, req.params, emit);
+        } catch (err) {
+          pending = Promise.reject(err);
+        }
+        pending
           .then((result) => {
             const resp: RunnerResponse = { id: req.id, ok: true, result };
-            socket.write(JSON.stringify(resp) + "\n");
+            if (!send(resp) && socket.writable) send({ id: req.id, ok: false, error: "Result could not be serialized" } satisfies RunnerResponse);
           })
           .catch((err) => {
             const resp: RunnerResponse = {
@@ -103,7 +119,7 @@ function startServer() {
               ok: false,
               error: err instanceof Error ? err.message : String(err),
             };
-            socket.write(JSON.stringify(resp) + "\n");
+            send(resp);
           });
       }
     });

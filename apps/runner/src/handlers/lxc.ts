@@ -9,10 +9,12 @@ import * as path from "path";
 import { resolveCompressor, resolveCompressorForFilename, retargetArchiveExt, decompressorFor, runTarPipeline } from "./compression.js";
 import type { ProgressEmitter } from "../runner.js";
 import { isExternalRootfs, buildBackupTarArgs, checkSnapshotRestorable } from "./lxcLayout.js";
-import { auditLxcRootfsPermissions } from "./lxcRootfsGuard.js";
+import { auditLxcRootfsPermissions, isProtectedHostDir } from "./lxcRootfsGuard.js";
 import { buildPveCtConf, buildPveLxcConfig, ctNicIpv4, lxcIncludeCandidates, parsePveCtConfig, parseSnapshotRef, pveOstypeFromOsRelease, validatePbsConnection, type PruneKeep } from "./pbsConfig.js";
 import { backupToPbs, prunePbsGroup, readPbsBlob, restorePbsArchive } from "./pbsClient.js";
 import { IDMAP_SIZE, applyUnprivilegedConfig, ensureRootSubIds, listFileCaps, parseIdmap, restoreFileCaps, shiftOwnership, usernsExecPrefix, usernsIncludeFor } from "./lxcUserns.js";
+import { buildUsbConfigBlock, parseUsbMarkers, removeUsbBlocks, rewriteUsbBlocks } from "./lxcUsb.js";
+import { sanitizeRestoredLxcConfig } from "./lxcRestoreConfig.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -182,8 +184,18 @@ export async function handleLxc(action: string, params: unknown, emit?: Progress
   }
 }
 
+/**
+ * B16: `lxc-attach` runs a command inside a tenant-controlled container that
+ * can hang forever (a guest `dhclient`/`systemctl` that never returns, a
+ * shell waiting on input...). Every attach gets a hard timeout.
+ */
+const LXC_ATTACH_TIMEOUT_MS = 60_000;
+
 async function lxcCmd(cmd: string, ...args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync(cmd, args, { maxBuffer: 5 * 1024 * 1024 });
+  const { stdout } = await execFileAsync(cmd, args, {
+    maxBuffer: 5 * 1024 * 1024,
+    ...(cmd === "lxc-attach" ? { timeout: LXC_ATTACH_TIMEOUT_MS, killSignal: "SIGKILL" as const } : {}),
+  });
   return stdout;
 }
 
@@ -265,7 +277,7 @@ function parseLxcUsbDevices(cfg: string) {
       label: `${vendorId}:${productId}`,
       bus,
       device,
-      devPath: persistent ? "/dev/bus/usb" : `/dev/bus/usb/${bus}/${device}`,
+      devPath: bus && device ? `/dev/bus/usb/${bus}/${device}` : "/dev/bus/usb",
       persistent,
     };
   });
@@ -685,15 +697,32 @@ async function writeRootfsFile(dir: string, fileName: string, content: string, m
 }
 
 async function readRootfsFile(dir: string, fileName: string): Promise<string | null> {
+  return readGuestRegularFile(path.join(dir, fileName));
+}
+
+/** Largest guest file the runner reads (os-release, hosts, interfaces...). */
+const GUEST_FILE_MAX_BYTES = 1024 * 1024;
+
+/**
+ * B16 — read a small file from a tenant-controlled rootfs without letting the
+ * tenant block the runner: O_NOFOLLOW (no symlink), O_NONBLOCK (a FIFO in
+ * place of /etc/os-release used to block the open forever), then fstat on the
+ * opened descriptor (no TOCTOU) and refuse anything that is not a regular file
+ * or is too large. Returns null on any refusal.
+ */
+export async function readGuestRegularFile(fullPath: string): Promise<string | null> {
+  let handle: fs.FileHandle | undefined;
   try {
-    const handle = await fs.open(path.join(dir, fileName), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try {
-      return await handle.readFile({ encoding: "utf8" });
-    } finally {
-      await handle.close();
-    }
+    handle = await fs.open(fullPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > GUEST_FILE_MAX_BYTES) return null;
+    const buf = Buffer.alloc(Math.min(st.size, GUEST_FILE_MAX_BYTES));
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
   } catch {
     return null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
@@ -1040,11 +1069,16 @@ async function cleanupContainerArtifacts(name: string) {
     const raw = getCfgValue(cfg, "lxc.rootfs.path");
     // Only a `dir:` rootfs is a real host path we relocated; other backings
     // (zfs:, btrfs:, …) are managed by LXC itself and must not be rm'd here.
-    const rootfs = raw?.startsWith("dir:") ? raw.slice("dir:".length).trim() : undefined;
-    if (rootfs && !rootfs.startsWith(`${LXC_DIR}${path.sep}`)) {
+    const rootfs = raw?.startsWith("dir:") ? path.resolve(raw.slice("dir:".length).trim()) : undefined;
+    // Only a Virtua-relocated rootfs (<pool>/<name>/rootfs) is removed here —
+    // the parent is removed only when empty (it used to be rm -rf'd) —
+    // never a system directory a tampered config could point at.
+    if (rootfs && !rootfs.startsWith(`${LXC_DIR}${path.sep}`)
+      && path.basename(rootfs) === "rootfs"
+      && !isProtectedHostDir(rootfs) && !isProtectedHostDir(path.dirname(rootfs))) {
       await fs.rm(rootfs, { recursive: true, force: true }).catch(() => {});
-      // Also remove the now-empty pool container dir (e.g. <pool>/<name>).
-      await fs.rm(path.dirname(rootfs), { recursive: true, force: true }).catch(() => {});
+      // Also remove the pool container dir (<pool>/<name>) — only if now empty.
+      await fs.rmdir(path.dirname(rootfs)).catch(() => {});
     }
   } catch {}
   await fs.rm(path.join(LXC_DIR, name), { recursive: true, force: true }).catch(() => {});
@@ -1718,20 +1752,19 @@ async function createContainer(p: Record<string, unknown>) {
     createArgs.push("--variant", variant);
   }
 
-  try {
-    await fs.access(containerDir);
-    if (await hasUsableContainer(name)) {
-      throw new Error(`Container ${name} already exists`);
-    }
-    await cleanupContainerArtifacts(name);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT" && !(error instanceof Error && error.message === `Container ${name} already exists`)) {
-      throw error;
-    }
-    if (error instanceof Error && error.message === `Container ${name} already exists`) {
-      throw error;
-    }
+  // B10: the existence of /var/lib/lxc/<name> means "exists" — even when its
+  // config can no longer be read (lxc-info fails). It used to be treated as
+  // free and wiped, destroying a container whose config was merely damaged.
+  const dirExists = await fs.lstat(containerDir).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (dirExists || await hasUsableContainer(name)) {
+    throw Object.assign(new Error(`Container ${name} already exists (${containerDir} is present; delete the container first)`), { code: "EXISTS" });
   }
+  // Orphaned snapshots of a previously deleted container with this name
+  // (pre-B9 deletions) must not be inherited by the new tenant.
+  await removeContainerSnapshots(name);
 
   // Unprivileged from the start: lxc-create runs the download template inside
   // the user namespace, so the rootfs is unpacked with the shifted ids.
@@ -1947,6 +1980,10 @@ async function deleteContainer(name: string) {
 
   // Force-clean any leftover artifacts (config dir, ZFS dataset, snapshots).
   await cleanupContainerArtifacts(name);
+  // B9: snapshots live outside /var/lib/lxc/<name> (manual snapshots under the
+  // Virtua data dir, lxc-snapshot's lxcsnaps): delete them too, or the next
+  // container created with the same name inherits the old tenant's data.
+  await removeContainerSnapshots(name);
 
   // CRITICAL: verify the container is really gone before reporting success.
   const stillRegistered = await hasUsableContainer(name);
@@ -1958,6 +1995,15 @@ async function deleteContainer(name: string) {
   return { ok: true };
 }
 
+/** B9: every snapshot store of a container (manual + native lxcsnaps). */
+async function removeContainerSnapshots(name: string): Promise<void> {
+  validateSafePart(name, "name");
+  for (const dir of [path.join(LXC_MANUAL_SNAPSHOT_DIR, name), path.join(LXC_SNAPSHOT_DIR, name)]) {
+    if (path.dirname(dir) !== LXC_MANUAL_SNAPSHOT_DIR && path.dirname(dir) !== LXC_SNAPSHOT_DIR) continue;
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function containerAction(name: string, action: string) {
   if (action === "start" || action === "restart" || action === "reboot") {
     const cfg = await readConfig(name).catch(() => "");
@@ -1965,6 +2011,7 @@ async function containerAction(name: string, action: string) {
     const bridge = parsed.bridge ?? "lxcbr0";
     await ensureHostBridgeReady(bridge);
     await configureContainerNetwork(name, parsed.ipAddress, parsed.gateway);
+    await refreshUsbPassthrough(name);
   }
   switch (action) {
     case "start": await lxcCmd("lxc-start", "-n", name, "-d"); break;
@@ -2342,35 +2389,53 @@ async function attachUsbDevice(p: Record<string, unknown>) {
   const requestedBus = normalizeUsbAddress(p.bus, "bus");
   const requestedDevice = normalizeUsbAddress(p.device, "device");
   const persistent = p.persistent !== false;
-  const { bus, device, currentHostPath, stablePath } = persistent
-    ? await ensureStableUsbLink(vendorId, productId, requestedBus, requestedDevice)
-    : { ...(await resolveUsbBusDevice(vendorId, productId, requestedBus, requestedDevice)), currentHostPath: "", stablePath: "" };
-  const hostPath = persistent ? "/dev/bus/usb" : `/dev/bus/usb/${bus}/${device}`;
-  await fs.access(persistent ? currentHostPath : hostPath);
+  const { bus, device } = await resolveUsbBusDevice(vendorId, productId, requestedBus, requestedDevice);
+  const hostPath = `/dev/bus/usb/${bus}/${device}`;
+  await fs.access(hostPath);
+  const stablePath = persistent ? (await ensureStableUsbLink(vendorId, productId, bus, device)).stablePath : "";
 
+  // Audit §6: only the selected device is exposed — one device node and one
+  // cgroup rule for its exact minor — in both modes. "Persistent" re-resolves
+  // the device by vendor:product before each start (refreshUsbPassthrough).
   const cfgPath = path.join(LXC_DIR, name, "config");
   let cfg = await fs.readFile(cfgPath, "utf8");
-  const marker = persistent
-    ? `# auxinux.usb ${vendorId}:${productId} persistent=true`
-    : `# auxinux.usb ${vendorId}:${productId} bus=${bus} device=${device} persistent=false`;
-  if (!cfg.includes(marker)) {
-    cfg = cfg.replace(new RegExp(`^#\\s*auxinux\\.usb\\s+${vendorId}:${productId}.*\\n(?:lxc\\.cgroup2\\.devices\\.allow\\s*=\\s*c\\s+189:\\*\\s+rwm\\n)?(?:lxc\\.mount\\.entry\\s*=.*\\n)?`, "gim"), "");
-    const entry = [
-      marker,
-      `lxc.cgroup2.devices.allow = c 189:* rwm`,
-      persistent
-        ? `lxc.mount.entry = ${hostPath} dev/bus/usb none bind,optional,create=dir 0 0`
-        : `lxc.mount.entry = ${hostPath} dev/bus/usb/${bus}/${device} none bind,optional,create=file 0 0`,
-    ].join("\n");
-    await fs.writeFile(cfgPath, `${cfg.trim()}\n${entry}\n`);
-  }
+  cfg = removeUsbBlocks(cfg, vendorId, productId);
+  cfg = `${cfg.trim()}\n${buildUsbConfigBlock({ vendorId, productId, bus, device, persistent })}\n`;
+  // Converts any legacy whole-bus block of other devices too.
+  cfg = rewriteUsbBlocks(cfg, () => undefined);
+  await fs.writeFile(cfgPath, cfg);
 
   const state = normalizeState((await lxcCmd("lxc-info", "-n", name, "-sH").catch(() => "")).trim());
   if (state === "running") {
     await lxcCmd("lxc-stop", "-n", name);
     await lxcCmd("lxc-start", "-n", name, "-d");
   }
-  return { ok: true, devPath: hostPath, currentDevPath: `/dev/bus/usb/${bus}/${device}`, stablePath, persistent };
+  return { ok: true, devPath: hostPath, currentDevPath: hostPath, stablePath, persistent };
+}
+
+/**
+ * Before a start: re-resolve "persistent" USB devices (new bus/device number
+ * after a replug) and migrate legacy whole-bus entries to per-device ones.
+ * Best effort — never blocks the start.
+ */
+async function refreshUsbPassthrough(name: string): Promise<void> {
+  try {
+    const cfgPath = path.join(LXC_DIR, name, "config");
+    const cfg = await fs.readFile(cfgPath, "utf8");
+    const markers = parseUsbMarkers(cfg);
+    if (markers.length === 0) return;
+    const resolved = new Map<string, { bus: string; device: string }>();
+    for (const m of markers.filter((x) => x.persistent)) {
+      const key = `${m.vendorId}:${m.productId}`;
+      if (resolved.has(key)) continue;
+      const found = await resolveUsbBusDevice(m.vendorId, m.productId).catch(() => undefined);
+      if (found) resolved.set(key, found);
+    }
+    const next = rewriteUsbBlocks(cfg, (v, pr) => resolved.get(`${v}:${pr}`));
+    if (next !== cfg) await fs.writeFile(cfgPath, next);
+  } catch {
+    /* best effort */
+  }
 }
 
 async function detachUsbDevice(p: Record<string, unknown>) {
@@ -2383,9 +2448,7 @@ async function detachUsbDevice(p: Record<string, unknown>) {
   const cfgPath = path.join(LXC_DIR, name, "config");
   let cfg = await fs.readFile(cfgPath, "utf8");
   const before = cfg;
-  const busDeviceRe = bus && device ? `\\s+bus=${bus}\\s+device=${device}` : `(?:\\s+bus=\\d{3}\\s+device=\\d{3})?`;
-  const markerRe = new RegExp(`^#\\s*auxinux\\.usb\\s+${vendorId}:${productId}${busDeviceRe}(?:\\s+persistent=(?:true|false))?\\n(?:lxc\\.cgroup2\\.devices\\.allow\\s*=\\s*c\\s+189:\\*\\s+rwm\\n)?lxc\\.mount\\.entry\\s*=\\s+\\S+\\s+dev/bus/usb(?:/\\d{3}/\\d{3})?\\s+none\\s+bind,optional,create=(?:file|dir)\\s+0\\s+0\\n?`, "gim");
-  cfg = cfg.replace(markerRe, "");
+  cfg = removeUsbBlocks(cfg, vendorId, productId, bus, device);
   if (cfg === before) throw new Error(`USB device ${vendorId}:${productId} is not attached to LXC ${name}`);
   if (!new RegExp(`^#\\s*auxinux\\.usb\\s+${vendorId}:${productId}\\b`, "im").test(cfg)) {
     await fs.rm(stableUsbHostPath(vendorId, productId), { force: true }).catch(() => {});
@@ -2972,15 +3035,23 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
 
   await ensureHostBridgeReady(bridge);
 
-  if (await hasUsableContainer(name)) {
-    throw new Error(`LXC container ${name} already exists`);
+  const destDir = path.join(LXC_DIR, name);
+  // B10: an existing /var/lib/lxc/<name> (even with an unreadable config) is
+  // an existing container — never wipe it to make room for a restore.
+  const destExists = await fs.lstat(destDir).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (destExists || await hasUsableContainer(name)) {
+    throw Object.assign(new Error(`LXC container ${name} already exists`), { code: "EXISTS" });
   }
+  // Orphaned snapshots of an earlier container with this name (B9).
+  await removeContainerSnapshots(name);
 
   // Extract under LXC_DIR (same filesystem as the destination) rather than
   // /tmp, so full container rootfs images don't hit a small tmpfs limit.
   const tempDir = await fs.mkdtemp(path.join(LXC_DIR, ".auxinux-lxc-restore-"));
-  const destDir = path.join(LXC_DIR, name);
-  await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+  let restored = false;
 
   try {
     // Decompress by extension so both legacy .tar.gz and new .tar.zst restore.
@@ -3021,7 +3092,21 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
       await execFileAsync("cp", ["-a", archivedRootfs, restoredRootfs]);
     }
 
-    let cfg = await fs.readFile(path.join(destDir, "config"), "utf8");
+    // H2: the archive is untrusted. Its rootfs must be a real directory (a
+    // `rootfs -> /` symlink would make the host's / the container's root) and
+    // its config is rebuilt from an allow-list (no hooks, host mounts,
+    // unconfined AppArmor, capability or device grants, phys NICs...).
+    const rootfsStat = await fs.lstat(path.join(destDir, "rootfs")).catch(() => null);
+    if (!rootfsStat || rootfsStat.isSymbolicLink() || !rootfsStat.isDirectory()) {
+      throw new Error("Invalid LXC backup: the container rootfs is missing or is not a real directory");
+    }
+    const cfgStat = await fs.lstat(path.join(destDir, "config")).catch(() => null);
+    if (!cfgStat || !cfgStat.isFile()) throw new Error("Invalid LXC backup: config is not a regular file");
+    const sanitized = sanitizeRestoredLxcConfig(await fs.readFile(path.join(destDir, "config"), "utf8"), LXC_TEMPLATE_CONFIG_DIR);
+    if (sanitized.dropped.length > 0) {
+      console.warn(`[lxc] restore ${name}: dropped ${sanitized.dropped.length} unsafe config line(s): ${sanitized.dropped.join(" | ").slice(0, 2000)}`);
+    }
+    let cfg = sanitized.config;
     const originalName = path.basename(sourceDir);
 
     cfg = cfg.replace(new RegExp(`/var/lib/lxc/${escapeRegExp(originalName)}/rootfs`, "g"), `/var/lib/lxc/${name}/rootfs`);
@@ -3066,9 +3151,13 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
     await ensureUnprivileged(name);
     await configureContainerNetwork(name, ipv4, ipv4Gateway);
     await writeContainerDns(name, dnsServers);
-    return { ok: true, name };
+    restored = true;
+    return { ok: true, name, droppedConfigLines: sanitized.dropped.length };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    // A failed restore must not leave a half-restored (and now "existing",
+    // per B10) container directory behind. destDir did not exist before.
+    if (!restored) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -3191,11 +3280,9 @@ async function backupContainerToPbs(p: Record<string, unknown>, emit?: ProgressE
   let osRelease = "";
   for (const rel of ["etc/os-release", "usr/lib/os-release"]) {
     const full = path.join(rootfs, rel);
-    // Never follow a guest-controlled symlink out of the rootfs.
-    if (await fs.lstat(full).then((st) => st.isFile(), () => false)) {
-      osRelease = await fs.readFile(full, "utf8").catch(() => "");
-      if (osRelease) break;
-    }
+    // Never follow a guest-controlled symlink nor block on a FIFO (B16).
+    osRelease = (await readGuestRegularFile(full)) ?? "";
+    if (osRelease) break;
   }
 
   // Proxmox allocates the rootfs from this size on restore: take the

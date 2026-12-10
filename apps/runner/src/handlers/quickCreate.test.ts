@@ -6,6 +6,7 @@ import {
   debianAppend,
   debianBasePreseed,
   debianPreseed,
+  generateGuestPassword,
   initrdWithPreseed,
   shortNameFor,
   stripDirectKernelBoot,
@@ -190,5 +191,30 @@ describe("after the installation", () => {
     expect(out).toContain(`<source file="/pool/windows-11.qcow2"/>`);
     // Even if the system disk lived under the work dir it would stay.
     expect(stripInstallMedia(win, [], "/pool")).toContain("/pool/windows-11.qcow2");
+  });
+});
+
+describe("per-guest password (audit §6)", () => {
+  it("is random, 16 chars, mixed case + digit", () => {
+    const a = generateGuestPassword();
+    const b = generateGuestPassword();
+    expect(a).not.toBe(b);
+    expect(a).toMatch(/^[A-Za-z0-9]{16}$/);
+    expect(a).toMatch(/[A-Z]/);
+    expect(a).toMatch(/[a-z]/);
+    expect(a).toMatch(/[0-9]/);
+  });
+  it("goes into the preseed and the answer file instead of virtua", () => {
+    const pw = generateGuestPassword();
+    const preseed = debianPreseed("deb", "UTC", pw);
+    expect(preseed).toContain(`d-i passwd/user-password password ${pw}`);
+    expect(preseed).not.toContain("user-password password virtua");
+    expect(debianBasePreseed("deb", "UTC", pw)).toContain(`user-password-again password ${pw}`);
+    const xml = windowsAnswerFile("amd64", "en-US", "W", pw);
+    expect(xml).toContain(`<Value>${pw}</Value>`);
+    expect(xml).not.toContain("<Value>virtua</Value>");
+  });
+  it("refuses a password that could break the preseed line", () => {
+    expect(() => debianPreseed("deb", "UTC", "a b\nd-i x")).toThrow();
   });
 });

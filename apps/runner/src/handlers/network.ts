@@ -1,6 +1,8 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
+import { runnerTmpFile } from "./privateTmp.js";
+import { bridgeDeletionBlocker, defaultRouteDevsFromIpJson, globalAddressesFromIpJson } from "./bridgeGuard.js";
 import * as path from "path";
 import { handleFirewall } from "./firewall";
 
@@ -53,7 +55,9 @@ export async function handleNetwork(action: string, params: unknown): Promise<un
   switch (action) {
     case "network_bridges_list": return listBridges();
     case "network_bridge_create": return createBridge(p);
-    case "network_bridge_delete": return deleteBridge(p.name as string);
+    // `protectedAddresses` (optional): addresses the API is reached on (e.g.
+    // the request socket's local address) — a bridge carrying one is never deleted.
+    case "network_bridge_delete": return deleteBridge(p.name as string, p.protectedAddresses);
     case "network_nat_list": return listVirtualNetworks();
     case "network_nat_create": return createVirtualNetwork(p);
     case "network_nat_delete": return deleteVirtualNetwork(p.name as string);
@@ -806,25 +810,43 @@ async function hostHasConnectivity(gateway: string | undefined, bridgeDev?: stri
   return (await getDefaultRouteInterface()) !== undefined;
 }
 
+interface UplinkSnapshot {
+  ipv4: string[];
+  gateway?: string;
+  ipv6: CapturedIpv6;
+  wasDhcp: boolean;
+}
+
 /**
- * Undo a freshly-created uplink bridge after a failed connectivity check:
- * detach + delete the bridge, restore the migrated IP(s) onto the uplink, and
- * re-add the default route through the uplink. Best-effort but ordered so the
- * host regains reachability.
+ * Put an uplink back as it was before createBridge touched it: detach it,
+ * delete the bridge, re-add every original IPv4/IPv6 address and the default
+ * routes, renew a DHCP lease if it had one, and re-announce the addresses.
  */
-async function revertUplinkBridge(bridgeName: string, uplinkInterface: string, migratedAddresses: string[], gateway?: string) {
-  await execFileAsync("ip", ["link", "set", "dev", uplinkInterface, "nomaster"]).catch(() => {});
+async function restoreUplink(bridgeName: string, uplink: string, original: UplinkSnapshot) {
+  await execFileAsync("ip", ["link", "set", "dev", uplink, "nomaster"]).catch(() => {});
   await execFileAsync("ip", ["link", "delete", bridgeName, "type", "bridge"]).catch(() => {});
-  await execFileAsync("ip", ["link", "set", "dev", uplinkInterface, "up"]).catch(() => {});
-  for (const address of migratedAddresses) {
-    await execFileAsync("ip", ["addr", "add", address, "dev", uplinkInterface]).catch(() => {});
+  await execFileAsync("ip", ["link", "set", "dev", uplink, "up"]).catch(() => {});
+  // Addresses first (immediate reachability), the DHCP renewal last.
+  for (const address of original.ipv4) {
+    await execFileAsync("ip", ["addr", "add", address, "dev", uplink]).catch(() => {});
   }
-  if (gateway) {
-    await execFileAsync("ip", ["route", "replace", "default", "via", gateway, "dev", uplinkInterface]).catch(() => {});
+  if (original.gateway) {
+    await execFileAsync("ip", ["route", "replace", "default", "via", original.gateway, "dev", uplink]).catch(() => {});
   }
-  // Re-announce the IPs on the original NIC so the upstream switch/gateway drops
-  // the bridge mapping immediately and the host comes back without waiting for ARP aging.
-  await announceGratuitousArp(uplinkInterface, ...migratedAddresses);
+  for (const a of original.ipv6.addresses) {
+    await execFileAsync("ip", ["-6", "addr", "add", a, "dev", uplink]).catch(() => {});
+  }
+  if (original.ipv6.gateway) {
+    if (original.ipv6.onLink) {
+      await execFileAsync("ip", ["-6", "route", "replace", original.ipv6.gateway, "dev", uplink]).catch(() => {});
+    }
+    await execFileAsync("ip", ["-6", "route", "replace", "default", "via", original.ipv6.gateway, "dev", uplink,
+      ...(original.ipv6.onLink ? ["onlink"] : [])]).catch(() => {});
+  }
+  await announceGratuitousArp(uplink, ...original.ipv4);
+  if (original.wasDhcp) {
+    await execFileAsync("dhclient", ["-4", uplink], { timeout: 30_000 }).catch(() => {});
+  }
 }
 
 async function createBridge(p: Record<string, unknown>) {
@@ -902,6 +924,25 @@ async function createBridge(p: Record<string, unknown>) {
     ? await captureUplinkIpv6(uplinkInterface)
     : { addresses: [], onLink: false, slaac: false };
 
+  // B11: snapshot the uplink's ORIGINAL addressing before anything touches it,
+  // so any failure below puts the host back exactly as it was (all IPv4
+  // addresses incl. failover /32s, default route, IPv6, DHCP lease).
+  const originalUplink = uplinkInterface
+    ? {
+        ipv4: await getInterfaceIPv4(uplinkInterface).catch(() => [] as string[]),
+        gateway: await getDefaultGateway(uplinkInterface),
+        ipv6: hostIpMode === "copy" ? capturedIpv6 : await captureUplinkIpv6(uplinkInterface),
+        wasDhcp: await interfaceIsDhcp(uplinkInterface).catch(() => false),
+      }
+    : undefined;
+  let uplinkTouched = false;
+  let rolledBack = false;
+  const rollbackUplink = async () => {
+    if (!uplinkInterface || !originalUplink || !uplinkTouched || rolledBack) return;
+    rolledBack = true;
+    await restoreUplink(name, uplinkInterface, originalUplink);
+  };
+
   await execFileAsync("ip", ["link", "add", name, "type", "bridge", "stp_state", stp ? "1" : "0"]);
   try {
     // Pin the bridge MAC to the uplink MAC BEFORE bringing it up, so the bridge
@@ -920,6 +961,7 @@ async function createBridge(p: Record<string, unknown>) {
     await execFileAsync("ip", ["link", "set", "dev", name, "up"]);
 
     if (uplinkInterface) {
+      uplinkTouched = true;
       if (hostIpMode === "dhcp") {
         await execFileAsync("dhclient", ["-r", uplinkInterface]).catch(() => {});
       }
@@ -976,7 +1018,7 @@ async function createBridge(p: Record<string, unknown>) {
     if (uplinkInterface && (hostIpMode === "copy" || hostIpMode === "static") && process.env.AUXINUX_SKIP_BRIDGE_VERIFY !== "1") {
       const reachable = await hostHasConnectivity(runtimeGateway, name);
       if (!reachable) {
-        await revertUplinkBridge(name, uplinkInterface, runtimeIpAddresses, runtimeGateway);
+        await rollbackUplink();
         throw new Error(
           `Bridge ${name} was rolled back automatically: the host lost connectivity after migrating ${uplinkInterface} ` +
           `onto the bridge. The previous network configuration has been restored. On OVH/cloud, verify the gateway is the block's ` +
@@ -1005,6 +1047,9 @@ async function createBridge(p: Record<string, unknown>) {
       });
     }
   } catch (error) {
+    // B11: any failure after the uplink was flushed/enslaved used to leave the
+    // host without its address (= no SSH, no web UI). Restore it first.
+    await rollbackUplink().catch(() => {});
     await execFileAsync("ip", ["link", "delete", name, "type", "bridge"]).catch(() => {});
     throw error;
   }
@@ -1032,9 +1077,39 @@ async function createBridge(p: Record<string, unknown>) {
   };
 }
 
-async function deleteBridge(rawName: string) {
+async function isUplinkInterface(dev: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9._:-]{1,64}$/.test(dev)) return false;
+  const exists = (p: string) => fs.access(p).then(() => true, () => false);
+  return (await exists(`/sys/class/net/${dev}/device`))
+    || (await exists(`/sys/class/net/${dev}/bonding`))
+    || (await exists(`/proc/net/vlan/${dev}`));
+}
+
+/** B11 / remote access rule: never delete the bridge the host is reached through. */
+async function assertBridgeDeletionKeepsRemoteAccess(name: string, members: string[], protectedRaw: unknown) {
+  const protectedAddresses = Array.isArray(protectedRaw)
+    ? protectedRaw.filter((a): a is string => typeof a === "string" && /^[0-9a-fA-F:.]{2,45}$/.test(a.trim())).map((a) => a.trim())
+    : [];
+  const addrJson = await execFileAsync("ip", ["-j", "addr", "show", "dev", name]).then((r) => r.stdout, () => "[]");
+  const v4 = await execFileAsync("ip", ["-j", "route", "show", "default"]).then((r) => r.stdout, () => "[]");
+  const v6 = await execFileAsync("ip", ["-6", "-j", "route", "show", "default"]).then((r) => r.stdout, () => "[]");
+  const uplinkMembers: string[] = [];
+  for (const m of members) if (await isUplinkInterface(m)) uplinkMembers.push(m);
+  const blocker = bridgeDeletionBlocker({
+    name,
+    addresses: globalAddressesFromIpJson(addrJson),
+    defaultRouteDevs: [...defaultRouteDevsFromIpJson(v4), ...defaultRouteDevsFromIpJson(v6)],
+    protectedAddresses,
+    members,
+    uplinkMembers,
+  });
+  if (blocker) throw Object.assign(new Error(blocker), { code: "REMOTE_ACCESS_PROTECTED" });
+}
+
+async function deleteBridge(rawName: string, protectedAddresses?: unknown) {
   const name = validateIfName(rawName, "bridge name");
   const bridge = (await listBridges()).find((entry) => entry.name === name) as { interfaces?: string[] } | undefined;
+  await assertBridgeDeletionKeepsRemoteAccess(name, bridge?.interfaces ?? [], protectedAddresses);
   for (const member of bridge?.interfaces ?? []) {
     await execFileAsync("ip", ["link", "set", "dev", member, "nomaster"]).catch(() => {});
   }
@@ -1170,8 +1245,8 @@ async function createVirtualNetwork(p: Record<string, unknown>) {
   </ip>
 </network>`;
 
-  const tmp = `/tmp/auxinux-net-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-net-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     await execFileAsync("virsh", ["net-define", tmp]);
     await execFileAsync("virsh", ["net-start", name]);
