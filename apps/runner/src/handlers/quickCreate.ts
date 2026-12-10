@@ -13,14 +13,43 @@
  *   any removable drive). UEFI + Secure Boot + TPM.
  */
 import { gzipSync } from "zlib";
+import { randomBytes } from "crypto";
 import { QUICK_CREATE_PASSWORD, QUICK_CREATE_USER } from "@auxinux/shared";
 
 const USER = QUICK_CREATE_USER;
+/** Legacy fixed password — only a default for the pure builders' tests. */
 const PASSWORD = QUICK_CREATE_PASSWORD;
+
+const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+
+/**
+ * Random per-guest password (audit §6: every quick-created guest used to get
+ * virtua/virtua with SSH/RDP enabled). 16 characters from an unambiguous
+ * alphabet (~92 bits), always with an upper, a lower and a digit so Windows
+ * complexity rules are met. Safe in a preseed line and in XML.
+ */
+export function generateGuestPassword(length = 16): string {
+  for (;;) {
+    const bytes = randomBytes(length * 2);
+    let out = "";
+    for (const b of bytes) {
+      if (b >= 224) continue; // 224 = 4 x 56: uniform draw
+      out += PASSWORD_ALPHABET[b % PASSWORD_ALPHABET.length];
+      if (out.length === length) break;
+    }
+    if (out.length === length && /[A-Z]/.test(out) && /[a-z]/.test(out) && /[0-9]/.test(out)) return out;
+  }
+}
+
+function assertPresseedSafe(password: string): string {
+  if (!/^[A-Za-z0-9]{8,64}$/.test(password)) throw new Error("Invalid guest password");
+  return password;
+}
 
 // ── Debian 13 ───────────────────────────────────────────────────────────────
 
-export function debianPreseed(hostname: string, timezone: string): string {
+export function debianPreseed(hostname: string, timezone: string, password: string = PASSWORD): string {
+  const pw = password === PASSWORD ? PASSWORD : assertPresseedSafe(password);
   return `# Virtua — installation automatique de Debian 13
 d-i debian-installer/locale string fr_CA.UTF-8
 d-i debian-installer/language string fr
@@ -38,8 +67,8 @@ d-i mirror/http/proxy string
 d-i passwd/root-login boolean false
 d-i passwd/user-fullname string Virtua
 d-i passwd/username string ${USER}
-d-i passwd/user-password password ${PASSWORD}
-d-i passwd/user-password-again password ${PASSWORD}
+d-i passwd/user-password password ${pw}
+d-i passwd/user-password-again password ${pw}
 d-i user-setup/allow-password-weak boolean true
 d-i clock-setup/utc boolean true
 d-i time/zone string ${timezone}
@@ -72,13 +101,13 @@ d-i debian-installer/exit/poweroff boolean true
  * Preseed of a disposable *base*: the same installation, generalized at the
  * end so every copy gets its own machine-id and SSH host keys on first boot.
  */
-export function debianBasePreseed(hostname: string, timezone: string): string {
+export function debianBasePreseed(hostname: string, timezone: string, password: string = PASSWORD): string {
   const unit = "[Unit]\\nDescription=Virtua: SSH host keys of this copy\\nBefore=ssh.service\\nConditionPathExists=!/etc/ssh/ssh_host_ed25519_key\\n[Service]\\nType=oneshot\\nExecStart=/usr/bin/ssh-keygen -A\\n[Install]\\nWantedBy=multi-user.target\\n";
   // log-output: whatever the commands print goes to the installer's log.
   // Printed straight to stdout, it lands on the debconf channel and corrupts
   // the installer (garbled main menu, "continue without boot loader") —
   // `systemctl enable` does print.
-  return `${debianPreseed(hostname, timezone)}d-i preseed/late_command string log-output -t virtua in-target sh -c 'truncate -s 0 /etc/machine-id; rm -f /etc/ssh/ssh_host_*; printf "${unit}" > /etc/systemd/system/virtua-ssh-keys.service; systemctl enable virtua-ssh-keys.service; apt-get clean; true'\n`;
+  return `${debianPreseed(hostname, timezone, password)}d-i preseed/late_command string log-output -t virtua in-target sh -c 'truncate -s 0 /etc/machine-id; rm -f /etc/ssh/ssh_host_*; printf "${unit}" > /etc/systemd/system/virtua-ssh-keys.service; systemctl enable virtua-ssh-keys.service; apt-get clean; true'\n`;
 }
 
 /**
@@ -136,7 +165,7 @@ function inputLocale(language: string): string {
 }
 
 /** Full answer file: nothing to click from the boot to the desktop. */
-export function windowsAnswerFile(architecture: "amd64" | "arm64", language: string, computerName: string): string {
+export function windowsAnswerFile(architecture: "amd64" | "arm64", language: string, computerName: string, guestPassword: string = PASSWORD): string {
   const arch = architecture === "arm64" ? "arm64" : "amd64";
   const driverArch = architecture === "arm64" ? "ARM64" : "amd64";
   const attrs = `processorArchitecture="${arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"`;
@@ -166,7 +195,8 @@ export function windowsAnswerFile(architecture: "amd64" | "arm64", language: str
   const input = inputLocale(language);
   const international = (name: string) =>
     `    <component name="${name}" ${attrs}>\n      <InputLocale>${input}</InputLocale>\n      <SystemLocale>${language}</SystemLocale>\n      <UILanguage>${language}</UILanguage>\n      <UserLocale>${language}</UserLocale>\n`;
-  const password = `<Password><Value>${PASSWORD}</Value><PlainText>true</PlainText></Password>`;
+  const pw = guestPassword === PASSWORD ? PASSWORD : assertPresseedSafe(guestPassword);
+  const password = `<Password><Value>${xmlEscape(pw)}</Value><PlainText>true</PlainText></Password>`;
   return `<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <settings pass="windowsPE">

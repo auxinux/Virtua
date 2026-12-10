@@ -53,11 +53,12 @@ import {
 import { BaseManifestSchema, baseDomainHardware, baseOsLabel, type BaseInfo, type BaseManifest } from "@auxinux/shared";
 import { createHash } from "crypto";
 import { cpus as hostCpus } from "os";
-import { QUICK_CREATE_PROFILES, effectiveVcpus, quickCreateHostName } from "@auxinux/shared";
+import { QUICK_CREATE_PROFILES, QUICK_CREATE_USER, effectiveVcpus, quickCreateHostName } from "@auxinux/shared";
 import {
   buildFat12Image,
   debianAppend,
   debianBasePreseed,
+  generateGuestPassword,
   debianPreseed,
   initrdWithPreseed,
   stripDirectKernelBoot,
@@ -4379,8 +4380,12 @@ async function quickCreateVm(p: Record<string, unknown>) {
 
   let state: AutoInstallState = { os, makeBase, phase: "installing", createdAt: new Date().toISOString(), arch: architecture };
   let xml: string;
+  // Audit §6: a random password per guest (was a fixed virtua/virtua with SSH/RDP on).
+  const guestPassword = generateGuestPassword();
+  // B2: reserve the disk name atomically — the catch below deletes diskPath.
+  await ensureLibvirtStorageDir(storagePool);
+  await reserveNewDiskPath(diskPath);
   try {
-    await ensureLibvirtStorageDir(storagePool);
     await execFileAsync("qemu-img", ["create", "-f", "qcow2", diskPath, `${profile.diskGb}G`]);
     await ensureLibvirtDiskAccess(diskPath);
 
@@ -4389,7 +4394,7 @@ async function quickCreateVm(p: Record<string, unknown>) {
       const initrdSrc = validatePath(p.initrdPath as string, "initrdPath");
       // A base's copies are all "debian-13"; the builder VM's name is not a host name.
       const hostname = makeBase ? "debian-13" : quickCreateHostName(name, 63).toLowerCase();
-      const preseed = makeBase ? debianBasePreseed(hostname, timezone) : debianPreseed(hostname, timezone);
+      const preseed = makeBase ? debianBasePreseed(hostname, timezone, guestPassword) : debianPreseed(hostname, timezone, guestPassword);
       const kernel = path.join(workDir, "linux");
       const initrd = path.join(workDir, "initrd-preseed.gz");
       await fs.copyFile(kernelSrc, kernel);
@@ -4412,7 +4417,7 @@ async function quickCreateVm(p: Record<string, unknown>) {
       const driverIsoPath = validatePath(p.driverIsoPath as string, "driverIsoPath");
       const language = ["fr-CA", "fr-FR", "en-US"].includes(p.language as string) ? (p.language as string) : "en-US";
       const floppy = path.join(workDir, "autounattend.img");
-      const answer = windowsAnswerFile(architecture, language, quickCreateHostName(name, 15).toUpperCase());
+      const answer = windowsAnswerFile(architecture, language, quickCreateHostName(name, 15).toUpperCase(), guestPassword);
       await fs.writeFile(floppy, buildFat12Image([{ name: "autounattend.xml", data: Buffer.from(answer, "utf8") }]));
       await ensureLibvirtIsoAccess(floppy);
       await ensureLibvirtIsoAccess(isoPath);
@@ -4442,7 +4447,8 @@ async function quickCreateVm(p: Record<string, unknown>) {
   }
   await vmAction(name, "start");
   if (os === "windows11") pressBootKeys(name);
-  return { ok: true, name, os, vcpus, memoryMb: profile.memoryMb, diskGb: profile.diskGb, makeBase };
+  // The guest account's credentials are returned once, to the caller only.
+  return { ok: true, name, os, vcpus, memoryMb: profile.memoryMb, diskGb: profile.diskGb, makeBase, username: QUICK_CREATE_USER, password: guestPassword };
 }
 
 async function redefineDomain(name: string, transform: (xml: string) => string) {
