@@ -3,6 +3,66 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.8.18 — 2026-12-10 — CORRECTIF DE SÉCURITÉ (audit) + accès distant garanti
+
+**Gravité : critique. Mettre à jour tous les hôtes : `apt update && apt upgrade`.**
+Détails : `docs/security/2026-12-10-audit-fixes-0.8.18.md`.
+
+### Accès distant toujours possible (serveur sans écran, SSH + web seulement)
+
+- **Protection anti-abus revue** : SSH et l'interface web ne sont plus jamais
+  limités en débit ni bannis sur simple volume de paquets (des paquets à
+  adresse source falsifiée pouvaient sinon bannir l'administrateur).
+  Les bannissements ne viennent plus que de **preuves** :
+  - échecs de connexion SSH lus dans le journal de sshd (5 en 10 min par
+    défaut) → bannissement **SSH seulement**, l'interface web reste joignable ;
+  - échecs de connexion web/Desktop (10 en 1 h par défaut) → bannissement
+    **web seulement**, SSH reste joignable ; jamais appliqué si SSH est fermé
+    dans le pare-feu ;
+  - bannissement manuel (tous les ports, SSH seul ou web seul).
+  RDP (3389-3489) et les autres ports ouverts gardent une limite par IP,
+  sans bannissement. Détection de balayage de ports supprimée.
+- **Port SSH personnalisé** : tous les ports de sshd sont détectés
+  (`sshd -T`, sockets à l'écoute, `ssh.socket`) et toujours ouverts ; un
+  changement de port est ouvert automatiquement en moins d'une minute.
+  L'API ne suppose plus « 22 » quand le runner ne répond pas.
+- **Verrouillage de compte** par (compte, adresse IP) au lieu de tout le
+  compte : un inconnu ne peut plus bloquer l'administrateur.
+- Exemption « connexion réussie » réservée aux administrateurs.
+- La mise à jour ne relance plus une installation complète à chaque
+  redémarrage, et l'API/le runner sont redémarrés si une mise à jour échoue.
+- `sudo virtua admin reset <user>` lève aussi la suspension et le verrouillage.
+
+### Nouvelle installation
+
+- Plus de compte `admin / admin123` : mot de passe initial aléatoire, lisible
+  en root via SSH (`sudo cat /var/lib/auxinuxvirtual/initial-admin-password`),
+  à changer à la première connexion. La page de connexion l'indique.
+- Le fichier `.env` de l'API garde les variables ajoutées à la main lors des
+  mises à jour.
+
+### Failles corrigées
+
+- Console root de l'hôte accessible à des non-administrateurs (route des nœuds).
+- Jeton de nœud (équivalent root) renvoyé à des non-administrateurs ; secrets
+  des réglages renvoyés au navigateur.
+- Docker Compose / prune / volumes / réseaux / images accessibles à tout compte connecté.
+- Injection de lignes dans la configuration LXC (IP, passerelle, pont, MAC).
+- Restauration de sauvegarde : nom et champs non validés, droits de création
+  et quota non vérifiés.
+- Création de VM avec un disque existant hors des pools de stockage.
+- Plantage de l'API ou du VDM par une requête WebSocket mal formée, sans
+  authentification ; une erreur isolée n'arrête plus le processus.
+- En-tête `X-Forwarded-For` accepté de n'importe quel client (contournement
+  des limites de connexion) ; sessions conservées en mémoire sans limite.
+
+### Bugs corrigés
+
+- `?deleteDisks=false` supprimait quand même les disques.
+- Une liste de VM/LXC/Docker en échec (runner redémarré) effaçait les
+  propriétaires, ACL et règles de pare-feu des machines.
+- `apt purge` supprimait les disques des VM du pool par défaut.
+
 ## 0.8.17 — 2026-12-10 — Protection anti-abus (bannissement automatique par IP)
 
 Complète le correctif 0.8.16. Activée par défaut dès que le pare-feu est actif.

@@ -2,6 +2,16 @@ import { z } from "zod";
 
 const lxcNameRegex = /^[a-zA-Z][a-zA-Z0-9_-]{0,62}$/;
 const macRegex = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
+const ipv4Re = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+// These values become lines of the LXC config file: strict formats only.
+const bridgeSchema = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/, "Invalid bridge name");
+const lxcIpv4Schema = z.string().trim().refine((v) => {
+  if (v === "" || v.toLowerCase() === "dhcp") return true;
+  const [ip, prefix, extra] = v.split("/");
+  return extra === undefined && ipv4Re.test(ip) && (prefix === undefined || (/^\d{1,2}$/.test(prefix) && Number(prefix) <= 32));
+}, "IPv4 must be a.b.c.d/nn, or dhcp");
+const lxcGatewaySchema = z.string().trim().refine((v) => v === "" || v === "auto" || ipv4Re.test(v), "Gateway must be an IPv4 address");
+const dnsServerSchema = z.string().trim().refine((v) => ipv4Re.test(v) || /^[0-9a-fA-F:]+$/.test(v), "DNS server must be an IP address");
 
 export const CreateLxcSchema = z.object({
   name: z.string().regex(lxcNameRegex),
@@ -12,11 +22,11 @@ export const CreateLxcSchema = z.object({
   cpuCores: z.number().int().min(1).max(128),
   memoryMb: z.number().int().min(64).max(524288),
   diskGb: z.number().int().min(1).max(65536),
-  bridge: z.string().default("lxcbr0"),
+  bridge: bridgeSchema.default("lxcbr0"),
   macAddress: z.string().regex(macRegex, "MAC address must use aa:bb:cc:dd:ee:ff format").optional(),
-  ipv4: z.string().optional(),
-  ipv4Gateway: z.string().optional(),
-  dnsServers: z.array(z.string()).default([]),
+  ipv4: lxcIpv4Schema.optional(),
+  ipv4Gateway: lxcGatewaySchema.optional(),
+  dnsServers: z.array(dnsServerSchema).max(8).default([]),
   password: z.string().min(6).max(128),
   autostart: z.boolean().default(false),
   description: z.string().max(500).optional(),
@@ -34,11 +44,11 @@ export const UpdateLxcConfigSchema = z.object({
   cpuCores: z.number().int().min(1).max(128).optional(),
   memoryMb: z.number().int().min(64).max(524288).optional(),
   diskGb: z.number().int().min(1).max(65536).optional(),
-  bridge: z.string().optional(),
+  bridge: bridgeSchema.optional(),
   macAddress: z.string().regex(macRegex, "MAC address must use aa:bb:cc:dd:ee:ff format").optional(),
-  ipv4: z.string().optional(),
-  ipv4Gateway: z.string().optional(),
-  dnsServers: z.array(z.string()).optional(),
+  ipv4: lxcIpv4Schema.optional(),
+  ipv4Gateway: lxcGatewaySchema.optional(),
+  dnsServers: z.array(dnsServerSchema).max(8).optional(),
   autostart: z.boolean().optional(),
   // null remet le conteneur sur le défaut global du nœud.
   restartOnCrash: z.boolean().nullable().optional(),
@@ -52,10 +62,10 @@ export const UpdateLxcConfigSchema = z.object({
 
 // A single LXC network interface (multi-NIC management).
 export const LxcNicSchema = z.object({
-  bridge: z.string().min(1).max(64),
+  bridge: bridgeSchema,
   macAddress: z.string().regex(macRegex, "MAC address must use aa:bb:cc:dd:ee:ff format").optional(),
-  ipv4: z.string().optional(),          // CIDR or "dhcp"/empty for DHCP
-  ipv4Gateway: z.string().optional(),
+  ipv4: lxcIpv4Schema.optional(),          // CIDR or "dhcp"/empty for DHCP
+  ipv4Gateway: lxcGatewaySchema.optional(),
 });
 export type LxcNicInput = z.infer<typeof LxcNicSchema>;
 

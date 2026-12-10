@@ -10,6 +10,25 @@ import { handleSystem } from "./handlers/system";
 import { handleVirtuaOs } from "./handlers/virtuaos";
 import { handlePbs } from "./handlers/pbs";
 
+// A stray error must not take the panel down (on a remote-only server it is
+// the way in). A burst of them means a corrupted state: exit so that systemd
+// (Restart=on-failure) starts a clean process.
+{
+  let recentErrors: number[] = [];
+  const onUncaught = (kind: string) => (err: unknown) => {
+    console.error(`[runner] ${kind}:`, err);
+    const now = Date.now();
+    recentErrors = recentErrors.filter((t) => now - t < 60_000);
+    recentErrors.push(now);
+    if (recentErrors.length > 20) {
+      console.error("[runner] too many uncaught errors in a minute — exiting for a clean restart");
+      process.exit(1);
+    }
+  };
+  process.on("uncaughtException", onUncaught("uncaught exception"));
+  process.on("unhandledRejection", onUncaught("unhandled rejection"));
+}
+
 const SOCK_PATH = process.env.AUXINUX_RUNNER_SOCK ?? "/run/auxinuxvirtual.sock";
 
 interface RunnerRequest {

@@ -98,8 +98,53 @@ interface ManualLxcSnapshotMetadata {
   externalRootfsPath?: string;
 }
 
+// Values below end up as `key = value` lines in /var/lib/lxc/<name>/config
+// (or as path components): one stray newline would add an arbitrary config
+// line such as lxc.hook.pre-start, run as root. Validated here, for every
+// caller (web API, VDM, CLI), whatever the API-side schema says.
+// Names created outside Virtua may contain dots: allowed, but never "/" or "..".
+const LXC_NAME_RE = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const LXC_BRIDGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/;
+const LXC_MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
+const LXC_IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+export function assertLxcParams(p: Record<string, unknown> | undefined): void {
+  if (!p || typeof p !== "object") return;
+  const bad = (field: string) => { throw new Error(`Invalid ${field}`); };
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : v === undefined || v === null ? "" : String(v));
+  for (const field of ["name", "newName"]) {
+    if (p[field] !== undefined && !LXC_NAME_RE.test(str(p[field]))) bad(`container ${field}`);
+  }
+  if (p.bridge !== undefined && p.bridge !== "" && !LXC_BRIDGE_RE.test(str(p.bridge))) bad("bridge name");
+  if (p.macAddress !== undefined && p.macAddress !== "" && !LXC_MAC_RE.test(str(p.macAddress))) bad("MAC address");
+  if (p.ipv4 !== undefined) {
+    const v = str(p.ipv4);
+    const [ip, prefix, extra] = v.split("/");
+    const ok = v === "" || v.toLowerCase() === "dhcp"
+      || (extra === undefined && LXC_IPV4_RE.test(ip) && (prefix === undefined || (/^\d{1,2}$/.test(prefix) && Number(prefix) <= 32)));
+    if (!ok) bad("IPv4 address (expected a.b.c.d/nn or dhcp)");
+  }
+  if (p.ipv4Gateway !== undefined) {
+    const v = str(p.ipv4Gateway);
+    if (v !== "" && v !== "auto" && !LXC_IPV4_RE.test(v)) bad("IPv4 gateway");
+  }
+  if (p.dnsServers !== undefined) {
+    if (!Array.isArray(p.dnsServers) || p.dnsServers.some((d) => net.isIP(str(d)) === 0)) bad("DNS server list");
+  }
+  // Belt and braces: no control character in any top-level string parameter.
+  for (const [key, value] of Object.entries(p)) {
+    if (typeof value === "string" && /[\r\n\0]/.test(value) && key !== "description") bad(key);
+  }
+}
+
+const LXC_VALIDATED_ACTIONS = new Set([
+  "lxc_create", "lxc_update_config", "lxc_net_add", "lxc_net_update", "lxc_rename",
+  "lxc_restore_backup", "lxc_restore_pbs", "lxc_delete", "lxc_action",
+]);
+
 export async function handleLxc(action: string, params: unknown, emit?: ProgressEmitter): Promise<unknown> {
   const p = params as Record<string, unknown>;
+  if (LXC_VALIDATED_ACTIONS.has(action)) assertLxcParams(p);
   switch (action) {
     case "lxc_containers": return listContainers();
     case "lxc_rootfs_permission_audit": return runLxcRootfsAudit(p?.poolPaths);

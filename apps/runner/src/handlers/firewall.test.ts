@@ -16,8 +16,14 @@ import {
   expectedChainComments,
   banKey,
   isLoopbackIp,
+  isLinkLocalIp,
   normalizeProtection,
+  normalizeSshPorts,
+  parseSsSshPorts,
+  mergePorts,
+  ipInSources,
 } from "./firewall";
+import { parseSshLogLine, SshFailureTracker } from "./sshGuard";
 
 const base = {
   enabled: true,
@@ -67,8 +73,29 @@ describe("host firewall — nftables deny layer", () => {
   });
 
   it("always keeps SSH and the web UI reachable", () => {
-    expect(script).toContain('tcp dport 22 accept comment "virtua:admin:ssh"');
+    expect(script).toContain('tcp dport 22 accept comment "virtua:admin:ssh:22"');
     expect(script).toContain('tcp dport 8441 accept comment "virtua:admin:webui"');
+  });
+
+  it("allows every SSH port (custom port, several Port lines)", () => {
+    const c = normalizeConfig({ ...base, sshPort: 2222, sshPorts: [22, 2222] });
+    expect(c.sshPorts).toEqual([22, 2222]);
+    const sc = buildNftScript(c);
+    expect(sc).toContain('tcp dport 22 accept comment "virtua:admin:ssh:22"');
+    expect(sc).toContain('tcp dport 2222 accept comment "virtua:admin:ssh:2222"');
+    expect(() => assertAdminAccess(c, sc)).not.toThrow();
+    expect(normalizeSshPorts(undefined, undefined)).toEqual([22]);
+    expect(() => normalizeSshPorts(["22; flush ruleset"], undefined)).toThrow();
+  });
+
+  it("finds the ports sshd really listens on", () => {
+    const ss = [
+      'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=903,fd=6))',
+      'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=903,fd=7))',
+      'LISTEN 0 511 0.0.0.0:8441 0.0.0.0:* users:(("node",pid=1,fd=24))',
+    ].join("\n");
+    expect(parseSsSshPorts(ss)).toEqual([2222, 2222]);
+    expect(mergePorts([22], parseSsSshPorts(ss))).toEqual([22, 2222]);
   });
 
   it("restricts sources per family", () => {
@@ -94,7 +121,7 @@ describe("host firewall — nftables deny layer", () => {
     for (const [name, want] of Object.entries(expectedChainComments(cfg))) {
       expect(chains[name].rules.map((r) => r.comment)).toEqual(want);
     }
-    expect(Object.keys(expectedChainComments(cfg)).sort()).toEqual(["input", "protect", "scan"]);
+    expect(Object.keys(expectedChainComments(cfg)).sort()).toEqual(["input", "protect"]);
   });
 
   it("only deletes its own table when disabled", () => {
@@ -124,7 +151,7 @@ describe("host firewall — safety invariants", () => {
     const script = buildNftScript(cfg);
     expect(() => assertAdminAccess(cfg, script)).not.toThrow();
     expect(() => assertAdminAccess(cfg, script.replace('tcp dport 8441 accept comment "virtua:admin:webui"', ""))).toThrow(/web UI/);
-    expect(() => assertAdminAccess(cfg, script.replace('tcp dport 22 accept comment "virtua:admin:ssh"', ""))).toThrow(/SSH/);
+    expect(() => assertAdminAccess(cfg, script.replace('tcp dport 22 accept comment "virtua:admin:ssh:22"', ""))).toThrow(/SSH/);
     expect(() => assertAdminAccess(cfg, script.replace("policy drop;", "policy accept;"))).toThrow(/default deny/);
   });
 
@@ -248,62 +275,97 @@ describe("host firewall — incident analysis and migration", () => {
   });
 });
 
-describe("host firewall — abuse protection (automatic bans)", () => {
+describe("host firewall — abuse protection never locks the admin out", () => {
   const cfg = normalizeConfig(base);
   const script = buildNftScript(cfg);
   const input = parseNftTable(script).input.rules.map((r) => r.comment);
+  const protect = parseNftTable(script).protect.rules;
+  const protectComments = protect.map((r) => r.comment);
 
   it("is on by default with conservative thresholds", () => {
-    expect(cfg.protection).toMatchObject({ enabled: true, bruteforcePerMinute: 15, floodPerMinute: 300, scanPortsPerMinute: 15, banSeconds: 3600 });
+    expect(cfg.protection).toMatchObject({ enabled: true, bruteforcePerMinute: 15, floodPerMinute: 300, sshFailuresBeforeBan: 5, banSeconds: 3600 });
+    expect(cfg.protection).not.toHaveProperty("scanPortsPerMinute");
   });
 
-  it("checks bans and rates right after loopback, before any accept", () => {
-    expect(input.slice(0, 4)).toEqual(["virtua:system:established", "virtua:system:invalid", "virtua:system:loopback", "virtua:protect:jump"]);
-    expect(input.slice(-2)).toEqual(["virtua:scan:jump", "virtua:system:default-deny"]);
+  it("lets loopback, ICMP / neighbour discovery and DHCP through before any ban or limit", () => {
+    const jump = input.indexOf("virtua:protect:jump");
+    for (const c of ["virtua:system:loopback", "virtua:system:icmp", "virtua:system:icmpv6", "virtua:system:dhcp-client", "virtua:system:dhcpv6-client"]) {
+      expect(input.indexOf(c)).toBeLessThan(jump);
+    }
+    expect(jump).toBeLessThan(input.indexOf("virtua:admin:ssh:22"));
+    expect(input.at(-1)).toBe("virtua:system:default-deny");
+    expect(input).not.toContain("virtua:scan:jump");
   });
 
-  it("never counts trusted sources, logged-in IPs, guest bridges or trusted interfaces", () => {
+  it("never counts trusted sources, link-local, guest bridges or trusted interfaces", () => {
     const c = normalizeConfig({ ...base, trustedInterfaces: ["wt0"], protection: { trustedSources: ["198.51.100.7", "2001:db8:1::/48"] } });
     const sc = buildNftScript(c);
-    const protect = parseNftTable(sc).protect.rules.map((r) => r.comment);
-    const firstBan = protect.indexOf("virtua:protect:banned4");
-    for (const exempt of ["virtua:protect:exempt-if:virbr*", "virtua:protect:exempt-if:wt0", "virtua:protect:exempt:trusted4", "virtua:protect:exempt:login4", "virtua:protect:exempt:login6"]) {
-      expect(protect.indexOf(exempt)).toBeGreaterThanOrEqual(0);
-      expect(protect.indexOf(exempt)).toBeLessThan(firstBan);
+    const pr = parseNftTable(sc).protect.rules.map((r) => r.comment);
+    const firstBan = pr.indexOf("virtua:protect:banned4");
+    for (const exempt of ["virtua:protect:exempt-if:virbr*", "virtua:protect:exempt-if:wt0", "virtua:protect:exempt:link-local", "virtua:protect:exempt:trusted4", "virtua:protect:exempt:trusted6"]) {
+      expect(pr.indexOf(exempt)).toBeGreaterThanOrEqual(0);
+      expect(pr.indexOf(exempt)).toBeLessThan(firstBan);
     }
-    expect(sc).toContain("set trust4 { type ipv4_addr; flags interval; elements = { 198.51.100.7 }; }");
-    expect(sc).toContain("set trust6 { type ipv6_addr; flags interval; elements = { 2001:db8:1::/48 }; }");
+    expect(sc).toContain("set trust4 { type ipv4_addr; flags interval; auto-merge; elements = { 198.51.100.7 }; }");
+    expect(sc).toContain("set trust6 { type ipv6_addr; flags interval; auto-merge; elements = { 2001:db8:1::/48 }; }");
   });
 
-  it("limits SSH + RDP harder, everything else loosely, bans per IPv4 and per IPv6 /64", () => {
-    expect(script).toContain("tcp dport { 22, 3389-3489 } add @brute4 { ip saddr limit rate over 15/minute burst 30 packets } add @banned4 { ip saddr } counter drop");
-    expect(script).toContain("add @flood6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 300/minute burst 300 packets } add @banned6 { ip6 saddr & ffff:ffff:ffff:ffff:: } counter drop");
-    expect(script).toContain("set banned4 { type ipv4_addr; flags dynamic, timeout; timeout 3600s; size 65535; }");
+  it("never rate-limits SSH or the web UI (spoofed packets must not close them)", () => {
+    const adminReturn = protectComments.indexOf("virtua:protect:admin-tcp");
+    expect(protect[adminReturn].expression).toBe("tcp dport { 22, 8441 } return");
+    for (const limit of ["virtua:protect:rdp4", "virtua:protect:rdp6", "virtua:protect:flood4", "virtua:protect:flood6"]) {
+      expect(protectComments.indexOf(limit)).toBeGreaterThan(adminReturn);
+    }
+    // No packet-count rule can add anyone to a ban set.
+    for (const r of protect) expect(r.expression).not.toMatch(/add @banned/);
+    expect(script).toContain("tcp dport { 3389-3489 } ct state new add @rdp4 { ip saddr limit rate over 15/minute burst 30 packets } counter drop");
+    expect(script).toContain("ct state new add @flood6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 300/minute burst 300 packets } counter drop");
   });
 
-  it("counts distinct closed ports for scans, not retransmits", () => {
-    expect(script).toContain("ip saddr . th dport != @scanp4 add @scanp4 { ip saddr . th dport } add @scan4");
+  it("scopes evidence bans to one door: SSH bans close SSH only, web bans the web UI only", () => {
+    expect(protect.find((r) => r.comment === "virtua:protect:bannedssh4")?.expression).toBe("tcp dport { 22 } ip saddr @bannedssh4 counter drop");
+    expect(protect.find((r) => r.comment === "virtua:protect:bannedweb4")?.expression).toBe("tcp dport { 8441 } ip saddr @bannedweb4 counter drop");
+    expect(protect.find((r) => r.comment === "virtua:protect:banned4")?.expression).toBe("ip saddr @banned4 counter drop");
+    const c = normalizeConfig({ ...base, sshPorts: [22, 2222], webPorts: [...base.webPorts, { key: "admin:https", port: 443, protocol: "tcp", label: "HTTPS" }] });
+    const sc = buildNftScript(c);
+    expect(sc).toContain("tcp dport { 22, 2222 } ip saddr @bannedssh4 counter drop");
+    expect(sc).toContain("tcp dport { 443, 8441 } ip saddr @bannedweb4 counter drop");
+  });
+
+  it("applies manual bans before the admin-login exemption", () => {
+    expect(protectComments.indexOf("virtua:protect:banned4")).toBeLessThan(protectComments.indexOf("virtua:protect:exempt:login4"));
   });
 
   it("carries existing bans and trusted logins over a re-apply", () => {
-    const sc = buildNftScript(cfg, { banned4: [{ val: "203.0.113.9", expires: 1200 }], login6: [{ val: "2001:db8:1:2::", expires: 600 }] });
+    const sc = buildNftScript(cfg, {
+      banned4: [{ val: "203.0.113.9", expires: 1200 }],
+      bannedssh4: [{ val: "203.0.113.10", expires: 300 }],
+      login6: [{ val: "2001:db8:1:2::", expires: 600 }],
+    });
     expect(sc).toContain("elements = { 203.0.113.9 timeout 3600s expires 1200s };");
+    expect(sc).toContain("set bannedssh4 { type ipv4_addr; flags dynamic, timeout; timeout 3600s; size 65535; elements = { 203.0.113.10 timeout 3600s expires 300s }; }");
     expect(sc).toContain("set login6 { type ipv6_addr; flags timeout; size 65535; elements = { 2001:db8:1:2:: timeout 600s expires 600s }; }");
   });
 
   it("keeps the blocked-attack counters over a re-apply", () => {
-    const sc = buildNftScript(cfg, { counters: { "virtua:protect:bruteforce4": { packets: 42, bytes: 2520 }, "virtua:system:default-deny": { packets: 7, bytes: 420 } } });
-    expect(sc).toContain("add @banned4 { ip saddr } counter packets 42 bytes 2520 drop comment \"virtua:protect:bruteforce4\"");
+    const sc = buildNftScript(cfg, { counters: { "virtua:protect:rdp4": { packets: 42, bytes: 2520 }, "virtua:system:default-deny": { packets: 7, bytes: 420 } } });
+    expect(sc).toContain("burst 30 packets } counter packets 42 bytes 2520 drop comment \"virtua:protect:rdp4\"");
     expect(sc).toContain("counter packets 7 bytes 420 drop comment \"virtua:system:default-deny\"");
     expect(() => assertAdminAccess(cfg, sc)).not.toThrow();
   });
 
-  it("can be turned off, or scan detection alone", () => {
+  it("can be turned off", () => {
     expect(buildNftScript(normalizeConfig({ ...base, protection: { enabled: false } }))).not.toContain("jump protect");
-    const noScan = buildNftScript(normalizeConfig({ ...base, protection: { scanPortsPerMinute: 0 } }));
-    expect(noScan).toContain("jump protect");
-    expect(noScan).not.toContain("jump scan");
     expect(buildNftScript(normalizeConfig({ ...base, enabled: false }))).not.toContain("protect");
+    // A 0.8.17 setting is accepted and ignored.
+    expect(() => normalizeConfig({ ...base, protection: { scanPortsPerMinute: 15 } })).not.toThrow();
+  });
+
+  it("loads a 0.8.16 state file (single sshPort, no protection)", () => {
+    const old = normalizeConfig({ enabled: true, protectSsh: true, sshPort: 2222, webPorts: base.webPorts, trustedInterfaces: [], rules: [] });
+    expect(old.sshPorts).toEqual([2222]);
+    expect(old.protection.enabled).toBe(true);
+    expect(buildNftScript(old)).toContain('tcp dport 2222 accept comment "virtua:admin:ssh:2222"');
   });
 
   it("validates thresholds and trusted sources", () => {
@@ -321,6 +383,14 @@ describe("host firewall — abuse protection (automatic bans)", () => {
     expect(isLoopbackIp("127.0.0.1")).toBe(true);
     expect(isLoopbackIp("::1")).toBe(true);
     expect(isLoopbackIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isLinkLocalIp("fe80::1")).toBe(true);
+    expect(isLinkLocalIp("2001:db8::1")).toBe(false);
+  });
+
+  it("matches trusted sources by CIDR", () => {
+    expect(ipInSources("198.51.100.20", ["198.51.100.0/24"])).toBe(true);
+    expect(ipInSources("2001:db8:1::5", ["2001:db8:1::/48"])).toBe(true);
+    expect(ipInSources("203.0.113.1", ["198.51.100.0/24", "2001:db8::/32"])).toBe(false);
   });
 
   it("reads set elements from nft -j", () => {
@@ -339,5 +409,36 @@ describe("host firewall — persistence unit", () => {
     expect(unit).toContain("ReloadPropagatedFrom=nftables.service");
     expect(unit).toMatch(/ExecStart=\/usr\/sbin\/nft -f \S+virtua\.nft/);
     expect(unit).toContain("WantedBy=sysinit.target");
+  });
+});
+
+describe("SSH guard — bans only on real failed logins", () => {
+  it("parses sshd / sshd-session journal lines", () => {
+    expect(parseSshLogLine("Failed password for root from 203.0.113.5 port 51234 ssh2")).toEqual({ kind: "fail", ip: "203.0.113.5", port: 51234 });
+    expect(parseSshLogLine("Failed password for invalid user admin from 2001:db8::7 port 40000 ssh2")).toEqual({ kind: "fail", ip: "2001:db8::7", port: 40000 });
+    expect(parseSshLogLine("Invalid user oracle from 203.0.113.5 port 51235")).toEqual({ kind: "fail", ip: "203.0.113.5", port: 51235 });
+    expect(parseSshLogLine("Connection closed by authenticating user root 203.0.113.5 port 51236 [preauth]")).toEqual({ kind: "fail", ip: "203.0.113.5", port: 51236 });
+    expect(parseSshLogLine("Accepted publickey for debian from 198.51.100.9 port 60000 ssh2: ED25519 SHA256:abc")).toEqual({ kind: "accept", ip: "198.51.100.9", port: 60000 });
+    expect(parseSshLogLine("Server listening on 0.0.0.0 port 22.")).toBeNull();
+    expect(parseSshLogLine("pam_unix(sshd:session): session opened for user debian")).toBeNull();
+  });
+
+  it("counts connections, not lines, and bans at the threshold", () => {
+    const t = new SshFailureTracker();
+    const now = 1_000_000;
+    // Same connection reported twice ("Invalid user" + "Failed password"): counted once.
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 1 }, 3, now)).toBeNull();
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 1 }, 3, now)).toBeNull();
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 2 }, 3, now)).toBeNull();
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 3 }, 3, now)).toBe("203.0.113.5");
+  });
+
+  it("forgets old failures and never counts an address that logged in", () => {
+    const t = new SshFailureTracker(60_000);
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 1 }, 2, 0)).toBeNull();
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 2 }, 2, 120_000)).toBeNull();
+    t.record({ kind: "accept", ip: "198.51.100.9", port: 9 }, 2, 0);
+    for (let i = 0; i < 10; i++) expect(t.record({ kind: "fail", ip: "198.51.100.9", port: 100 + i }, 2, 1000)).toBeNull();
+    expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 3 }, 0, 0)).toBeNull();
   });
 });

@@ -40,8 +40,22 @@ case "$1" in
       systemctl disable auxinuxvirtual-runner.service >/dev/null 2>&1 || true
     fi
     remove_units
-    # Purge panel data + env (VMs/containers on the host are NOT touched).
-    rm -rf /var/lib/auxinuxvirtual 2>/dev/null || true
+    # Purge panel data + env. Guest data under the data dir (VM disks in pools/
+    # and images/, snapshots, templates, compose projects) is KEPT: the former
+    # `rm -rf /var/lib/auxinuxvirtual` erased every VM disk of the default pool.
+    # Same list as VIRTUA_GUEST_DATA_ENTRIES in INSTALL/storage-permissions.sh
+    # (that file is already gone when purge runs).
+    if [ -d /var/lib/auxinuxvirtual ]; then
+      for entry in /var/lib/auxinuxvirtual/* /var/lib/auxinuxvirtual/.[!.]*; do
+        [ -e "$entry" ] || continue
+        case "${entry##*/}" in
+          pools|snapshots|images|templates|compose) echo "auxinux-virtua: kept guest data $entry" ;;
+          *) rm -rf -- "$entry" 2>/dev/null || true ;;
+        esac
+      done
+      rmdir /var/lib/auxinuxvirtual 2>/dev/null || true
+    fi
+    rm -f /var/lib/auxinux-virtua-setup.done 2>/dev/null || true
     rm -f /opt/auxinux-virtua/apps/api/.env 2>/dev/null || true
     # Remove the service user if present.
     if id auxinuxvirtual >/dev/null 2>&1; then

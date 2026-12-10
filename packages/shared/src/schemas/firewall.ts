@@ -42,15 +42,20 @@ export const FirewallSettingsSchema = z.object({
 const sourceSchema = z.string().trim()
   .refine((v) => ipv4CidrRegex.test(v) || ipv6CidrRegex.test(v), "Must be a valid IPv4 or IPv6 address/CIDR");
 
-/** Per-IP abuse protection (0.8.17): automatic bans, never for trusted sources. */
+/**
+ * Per-IP abuse protection. SSH and the web UI are never rate-limited: bans on
+ * them only come from evidence (failed logins) and only close that one door.
+ */
 export const FirewallProtectionSchema = z.object({
   enabled: z.boolean(),
-  /** New connections per minute per IP on SSH + RDP (3389-3489) before a ban. */
+  /** New connections per minute per IP on RDP (3389-3489); the excess is dropped, nobody is banned. */
   bruteforcePerMinute: z.number().int().min(3).max(600),
-  /** New connections per minute per IP on any open port before a ban. */
+  /** New connections per minute per IP on the other open ports (VM forwards…); the excess is dropped. */
   floodPerMinute: z.number().int().min(30).max(20000),
-  /** Distinct CLOSED ports probed per minute before a ban (0 = scan detection off). */
-  scanPortsPerMinute: z.number().int().min(0).max(1000),
+  /** Failed SSH logins (sshd journal) from one IP within 10 min before an SSH-only ban (0 = off). */
+  sshFailuresBeforeBan: z.number().int().min(0).max(100).default(5),
+  /** Failed web/Desktop logins from one IP within 1 h before a web-only ban (0 = off). */
+  webFailuresBeforeBan: z.number().int().min(0).max(100).default(10),
   banSeconds: z.number().int().min(60).max(30 * 86400),
   /** Never counted, never banned (your office, VPN range…). */
   trustedSources: z.array(sourceSchema).max(64),
@@ -64,6 +69,8 @@ export const FirewallProtectionSchema = z.object({
 export const FirewallBanSchema = z.object({
   ip: z.string().trim().refine((v) => ipv4Regex.test(v) || ipv6CidrRegex.test(v), "Must be an IPv4 or IPv6 address"),
   minutes: z.number().int().min(1).max(365 * 24 * 60).default(60),
+  /** Which doors the ban closes: every port (default), SSH only, or the web UI only. */
+  scope: z.enum(["all", "ssh", "web"]).default("all"),
 });
 
 export const FirewallConfirmSchema = z.object({

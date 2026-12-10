@@ -41,6 +41,8 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as path from "path";
+import * as net from "net";
+import { startSshGuard } from "./sshGuard";
 
 const execFileAsync = promisify(execFile);
 
@@ -95,7 +97,12 @@ export interface FwRule {
 
 export interface FirewallConfig {
   enabled: boolean;
-  sshPort: number;
+  /**
+   * Every port sshd listens on: the configured one(s) plus what the runner
+   * detects on the host (sshd -T, listening sockets, ssh.socket). All of them
+   * are always allowed while protectSsh is on — never lose remote access.
+   */
+  sshPorts: number[];
   protectSsh: boolean;
   /** Web UI endpoints (API port, HTTPS 443, HTTP redirect/ACME 80): always allowed. */
   webPorts: FwAdminPort[];
@@ -109,23 +116,34 @@ export interface FirewallConfig {
 }
 
 /**
- * Per-source abuse protection. Counted on NEW connections only (an established
- * session is never counted), per IPv4 address and per IPv6 /64:
- *  - bruteforce: new connections to SSH / RDP (3389-3489) per minute;
- *  - flood: new connections to any port per minute;
- *  - scan: DISTINCT closed ports probed per minute (TCP retransmits of the
- *    same attempt do not count, so a mistyped URL never bans anyone).
- * Exceeding a threshold bans the source on every port for `banSeconds`.
- * Never counted, never banned: loopback, guest bridges, trusted interfaces,
- * `trustedSources`, and IPs that logged in successfully (login sets, filled
- * by the API with a time limit).
+ * Per-source abuse protection (0.8.18 — "never lose remote access").
+ *
+ * Remote administration of a server in a datacenter relies on SSH and the web
+ * UI only, so the protection obeys three rules:
+ *  1. The admin ports (SSH, web UI) are NEVER rate-limited or banned by a
+ *     packet heuristic: SYN/UDP counts can be triggered with spoofed source
+ *     addresses, which would let anyone lock the admin out.
+ *  2. Bans come only from evidence that needs a completed TCP handshake
+ *     (failed SSH logins read from sshd's journal, failed web logins reported
+ *     by the API) or from an explicit manual ban.
+ *  3. Evidence bans are SCOPED: an SSH ban closes only the SSH ports, a web
+ *     ban only the web ports — one mistake can never close both doors.
+ *
+ * Other open ports keep a per-source rate limit on NEW connections (excess
+ * dropped, nobody banned): RDP range (host XRDP + per-VM gateways) and
+ * everything else ("flood").
+ *
+ * Never counted nor banned: loopback, IPv6 link-local, guest bridges, trusted
+ * interfaces, `trustedSources`, and admin login addresses (login sets).
  */
 export interface FwProtection {
   enabled: boolean;
+  /** New connections / minute / source to the RDP range (3389-3489) before excess is dropped. */
   bruteforcePerMinute: number;
+  /** New connections / minute / source to other non-admin open ports before excess is dropped. */
   floodPerMinute: number;
-  /** 0 disables scan detection. */
-  scanPortsPerMinute: number;
+  /** Failed SSH logins (distinct connections) within 10 minutes before an SSH-only ban. 0 = off. */
+  sshFailuresBeforeBan: number;
   banSeconds: number;
   trustedSources: string[];
 }
@@ -134,7 +152,7 @@ export const DEFAULT_PROTECTION: FwProtection = {
   enabled: true,
   bruteforcePerMinute: 15,
   floodPerMinute: 300,
-  scanPortsPerMinute: 15,
+  sshFailuresBeforeBan: 5,
   banSeconds: 3600,
   trustedSources: [],
 };
@@ -143,7 +161,17 @@ export const DEFAULT_PROTECTION: FwProtection = {
 export const RDP_RANGE = "3389-3489";
 const IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::";
 /** Sets whose content (bans, trusted logins) survives a re-apply of the table. */
-const PRESERVED_SETS = ["banned4", "banned6", "login4", "login6"] as const;
+const PRESERVED_SETS = ["banned4", "banned6", "bannedssh4", "bannedssh6", "bannedweb4", "bannedweb6", "login4", "login6"] as const;
+/**
+ * Ban scopes: "all" = manual ban (every port), "ssh" = SSH ports only (failed
+ * SSH logins), "web" = web UI ports only (failed web logins).
+ */
+export type BanScope = "all" | "ssh" | "web";
+export const BAN_SCOPES: BanScope[] = ["all", "ssh", "web"];
+function banSet(scope: BanScope, family: "ipv4" | "ipv6"): PreservedSet {
+  const f = family === "ipv4" ? "4" : "6";
+  return (scope === "all" ? `banned${f}` : `banned${scope}${f}`) as PreservedSet;
+}
 type PreservedSet = typeof PRESERVED_SETS[number];
 export type PreservedElements = Partial<Record<PreservedSet, Array<{ val: string; expires: number }>>> & {
   /** Rule counters by comment, so blocked-attack statistics survive a re-apply. */
@@ -282,7 +310,7 @@ export function normalizeConfig(raw: Record<string, unknown>): FirewallConfig {
 
   return {
     enabled: raw.enabled === true,
-    sshPort: raw.sshPort !== undefined ? toPort(raw.sshPort, "sshPort") : 22,
+    sshPorts: normalizeSshPorts(raw.sshPorts, raw.sshPort),
     protectSsh: raw.protectSsh !== false,
     webPorts,
     trustedInterfaces: [...new Set(trustedInterfaces)],
@@ -290,6 +318,14 @@ export function normalizeConfig(raw: Record<string, unknown>): FirewallConfig {
     rules,
     protection: normalizeProtection(raw.protection),
   };
+}
+
+/** Configured SSH port(s): `sshPorts` array and/or legacy single `sshPort`; 22 when none. */
+export function normalizeSshPorts(list: unknown, single: unknown): number[] {
+  const values = [...(Array.isArray(list) ? list : []), ...(single !== undefined && single !== null ? [single] : [])];
+  const ports = [...new Set(values.map((v) => toPort(v, "sshPort")))].sort((a, b) => a - b);
+  if (ports.length > 16) throw new Error("Invalid sshPorts: at most 16 ports");
+  return ports.length ? ports : [22];
 }
 
 function boundedInt(value: unknown, fallback: number, min: number, max: number, field: string): number {
@@ -311,7 +347,9 @@ export function normalizeProtection(raw: unknown): FwProtection {
     enabled: p.enabled !== false,
     bruteforcePerMinute: boundedInt(p.bruteforcePerMinute, DEFAULT_PROTECTION.bruteforcePerMinute, 3, 600, "bruteforcePerMinute"),
     floodPerMinute: boundedInt(p.floodPerMinute, DEFAULT_PROTECTION.floodPerMinute, 30, 60000, "floodPerMinute"),
-    scanPortsPerMinute: boundedInt(p.scanPortsPerMinute, DEFAULT_PROTECTION.scanPortsPerMinute, 0, 1000, "scanPortsPerMinute"),
+    // scanPortsPerMinute (0.8.17) is ignored: port-scan bans could be
+    // triggered with spoofed packets (see FwProtection).
+    sshFailuresBeforeBan: boundedInt(p.sshFailuresBeforeBan, DEFAULT_PROTECTION.sshFailuresBeforeBan, 0, 100, "sshFailuresBeforeBan"),
     banSeconds: boundedInt(p.banSeconds, DEFAULT_PROTECTION.banSeconds, 60, 30 * 86400, "banSeconds"),
     trustedSources: [...new Set(trustedSources)],
   };
@@ -351,6 +389,11 @@ export function isLoopbackIp(ip: string): boolean {
   return v === "::1" || /^127\./.test(v);
 }
 
+/** IPv6 link-local (fe80::/10): neighbour discovery must never be banned. */
+export function isLinkLocalIp(ip: string): boolean {
+  return /^fe[89ab][0-9a-f]:/i.test(ip.trim());
+}
+
 // ── Pure builders ───────────────────────────────────────────────────────────
 
 /** One accepted entry of the allowed set, rendered for both backends. */
@@ -383,7 +426,9 @@ function allowedSet(cfg: FirewallConfig): AllowEntry[] {
     add(`virtua:trusted:${iface}`, `iifname "${iface}"`, `-i ${ipt}`, `-i ${ipt}`);
   }
   if (cfg.protectSsh) {
-    add("virtua:admin:ssh", `tcp dport ${cfg.sshPort}`, `-p tcp --dport ${cfg.sshPort}`, `-p tcp --dport ${cfg.sshPort}`);
+    for (const port of cfg.sshPorts) {
+      add(`virtua:admin:ssh:${port}`, `tcp dport ${port}`, `-p tcp --dport ${port}`, `-p tcp --dport ${port}`);
+    }
   }
   for (const web of cfg.webPorts) {
     add(`virtua:${web.key}`, `${web.protocol} dport ${web.port}`, `-p ${web.protocol} --dport ${web.port}`, `-p ${web.protocol} --dport ${web.port}`);
@@ -404,47 +449,58 @@ function allowedSet(cfg: FirewallConfig): AllowEntry[] {
 
 interface ChainLine { comment: string; line: string }
 
-/** Rules shared by `protect` and `scan`: who is never counted nor banned. */
-function exemptLines(cfg: FirewallConfig, chain: string): ChainLine[] {
-  const out: ChainLine[] = [];
-  for (const iface of [...cfg.guestBridges, ...cfg.trustedInterfaces]) {
-    out.push({ comment: `virtua:${chain}:exempt-if:${iface}`, line: `iifname "${iface}" return` });
-  }
-  out.push({ comment: `virtua:${chain}:exempt:trusted4`, line: "ip saddr @trust4 return" });
-  out.push({ comment: `virtua:${chain}:exempt:trusted6`, line: "ip6 saddr @trust6 return" });
-  out.push({ comment: `virtua:${chain}:exempt:login4`, line: "ip saddr @login4 return" });
-  out.push({ comment: `virtua:${chain}:exempt:login6`, line: `ip6 saddr & ${IPV6_BAN_MASK} @login6 return` });
-  return out;
+/** Admin ports (SSH while protected, web UI) per protocol: never rate-limited. */
+function adminPorts(cfg: FirewallConfig): { tcp: number[]; udp: number[] } {
+  const tcp = new Set<number>(cfg.protectSsh ? cfg.sshPorts : []);
+  const udp = new Set<number>();
+  for (const w of cfg.webPorts) (w.protocol === "udp" ? udp : tcp).add(w.port);
+  const sorted = (x: Set<number>) => [...x].sort((a, b) => a - b);
+  return { tcp: sorted(tcp), udp: sorted(udp) };
 }
 
 function protectChain(cfg: FirewallConfig): ChainLine[] {
   const p = cfg.protection;
   const m6 = `ip6 saddr & ${IPV6_BAN_MASK}`;
-  const sensitive = [...new Set([String(cfg.sshPort), RDP_RANGE])].join(", ");
+  const admin = adminPorts(cfg);
+  const webTcp = [...new Set(cfg.webPorts.filter((w) => w.protocol === "tcp").map((w) => w.port))].sort((a, b) => a - b);
+  const webUdp = [...new Set(cfg.webPorts.filter((w) => w.protocol === "udp").map((w) => w.port))].sort((a, b) => a - b);
   const bf = `limit rate over ${p.bruteforcePerMinute}/minute burst ${p.bruteforcePerMinute * 2} packets`;
   const fl = `limit rate over ${p.floodPerMinute}/minute burst ${p.floodPerMinute} packets`;
-  return [
-    ...exemptLines(cfg, "protect"),
-    { comment: "virtua:protect:banned4", line: "ip saddr @banned4 counter drop" },
-    { comment: "virtua:protect:banned6", line: `${m6} @banned6 counter drop` },
-    { comment: "virtua:protect:bruteforce4", line: `tcp dport { ${sensitive} } add @brute4 { ip saddr ${bf} } add @banned4 { ip saddr } counter drop` },
-    { comment: "virtua:protect:bruteforce6", line: `tcp dport { ${sensitive} } add @brute6 { ${m6} ${bf} } add @banned6 { ${m6} } counter drop` },
-    { comment: "virtua:protect:flood4", line: `add @flood4 { ip saddr ${fl} } add @banned4 { ip saddr } counter drop` },
-    { comment: "virtua:protect:flood6", line: `add @flood6 { ${m6} ${fl} } add @banned6 { ${m6} } counter drop` },
-  ];
-}
-
-function scanChain(cfg: FirewallConfig): ChainLine[] {
-  const n = cfg.protection.scanPortsPerMinute;
-  const m6 = `ip6 saddr & ${IPV6_BAN_MASK}`;
-  const lim = `limit rate over ${n}/minute burst ${n} packets`;
-  return [
-    ...exemptLines(cfg, "scan"),
-    // Only the FIRST packet of each (source, port) pair counts: retransmits and
-    // repeated tries on the same closed port never add up to a ban.
-    { comment: "virtua:scan:ports4", line: `meta l4proto { tcp, udp } ip saddr . th dport != @scanp4 add @scanp4 { ip saddr . th dport } add @scan4 { ip saddr ${lim} } add @banned4 { ip saddr } counter` },
-    { comment: "virtua:scan:ports6", line: `meta l4proto { tcp, udp } ${m6} . th dport != @scanp6 add @scanp6 { ${m6} . th dport } add @scan6 { ${m6} ${lim} } add @banned6 { ${m6} } counter` },
-  ];
+  const out: ChainLine[] = [];
+  // 1. Never counted nor banned.
+  for (const iface of [...cfg.guestBridges, ...cfg.trustedInterfaces]) {
+    out.push({ comment: `virtua:protect:exempt-if:${iface}`, line: `iifname "${iface}" return` });
+  }
+  out.push({ comment: "virtua:protect:exempt:link-local", line: "ip6 saddr fe80::/10 return" });
+  out.push({ comment: "virtua:protect:exempt:trusted4", line: "ip saddr @trust4 return" });
+  out.push({ comment: "virtua:protect:exempt:trusted6", line: "ip6 saddr @trust6 return" });
+  // 2. Bans: manual (every port), then scoped evidence bans (one door only).
+  out.push({ comment: "virtua:protect:banned4", line: "ip saddr @banned4 counter drop" });
+  out.push({ comment: "virtua:protect:banned6", line: `${m6} @banned6 counter drop` });
+  const ssh = cfg.sshPorts.join(", ");
+  out.push({ comment: "virtua:protect:bannedssh4", line: `tcp dport { ${ssh} } ip saddr @bannedssh4 counter drop` });
+  out.push({ comment: "virtua:protect:bannedssh6", line: `tcp dport { ${ssh} } ${m6} @bannedssh6 counter drop` });
+  if (webTcp.length) {
+    out.push({ comment: "virtua:protect:bannedweb4", line: `tcp dport { ${webTcp.join(", ")} } ip saddr @bannedweb4 counter drop` });
+    out.push({ comment: "virtua:protect:bannedweb6", line: `tcp dport { ${webTcp.join(", ")} } ${m6} @bannedweb6 counter drop` });
+  }
+  if (webUdp.length) {
+    out.push({ comment: "virtua:protect:bannedweb4-udp", line: `udp dport { ${webUdp.join(", ")} } ip saddr @bannedweb4 counter drop` });
+    out.push({ comment: "virtua:protect:bannedweb6-udp", line: `udp dport { ${webUdp.join(", ")} } ${m6} @bannedweb6 counter drop` });
+  }
+  // 3. Admin logins: exempt from the rate limits below.
+  out.push({ comment: "virtua:protect:exempt:login4", line: "ip saddr @login4 return" });
+  out.push({ comment: "virtua:protect:exempt:login6", line: `${m6} @login6 return` });
+  // 4. Admin ports are never rate-limited (spoofable packet counts must not
+  //    be able to close SSH or the web UI).
+  if (admin.tcp.length) out.push({ comment: "virtua:protect:admin-tcp", line: `tcp dport { ${admin.tcp.join(", ")} } return` });
+  if (admin.udp.length) out.push({ comment: "virtua:protect:admin-udp", line: `udp dport { ${admin.udp.join(", ")} } return` });
+  // 5. Other open ports: drop the excess of new connections, ban nobody.
+  out.push({ comment: "virtua:protect:rdp4", line: `tcp dport { ${RDP_RANGE} } ct state new add @rdp4 { ip saddr ${bf} } counter drop` });
+  out.push({ comment: "virtua:protect:rdp6", line: `tcp dport { ${RDP_RANGE} } ct state new add @rdp6 { ${m6} ${bf} } counter drop` });
+  out.push({ comment: "virtua:protect:flood4", line: `ct state new add @flood4 { ip saddr ${fl} } counter drop` });
+  out.push({ comment: "virtua:protect:flood6", line: `ct state new add @flood6 { ${m6} ${fl} } counter drop` });
+  return out;
 }
 
 function protectionActive(cfg: FirewallConfig): boolean {
@@ -457,15 +513,13 @@ function inputChain(cfg: FirewallConfig): ChainLine[] {
   entries.forEach((entry, i) => {
     out.push({ comment: entry.comment, line: `${entry.nft} accept` });
     if (i === 0) out.push({ comment: "virtua:system:invalid", line: "ct state invalid drop" });
-    // Right after loopback: every new connection from outside is checked
-    // against the ban list and the per-source rate limits first.
-    if (entry.comment === "virtua:system:loopback" && protectionActive(cfg)) {
+    // After the host's own control traffic (loopback, ICMP / neighbour
+    // discovery, DHCP client): every other new packet goes through the bans
+    // and rate limits first.
+    if (entry.comment === "virtua:system:dhcpv6-client" && protectionActive(cfg)) {
       out.push({ comment: "virtua:protect:jump", line: "jump protect" });
     }
   });
-  if (protectionActive(cfg) && cfg.protection.scanPortsPerMinute > 0) {
-    out.push({ comment: "virtua:scan:jump", line: "ct state new jump scan" });
-  }
   out.push({ comment: "virtua:system:default-deny", line: "counter drop" });
   return out;
 }
@@ -474,10 +528,7 @@ function inputChain(cfg: FirewallConfig): ChainLine[] {
 export function expectedChainComments(cfg: FirewallConfig): Record<string, string[]> {
   if (!cfg.enabled) return {};
   const chains: Record<string, string[]> = { [NFT_INPUT_CHAIN]: inputChain(cfg).map((l) => l.comment) };
-  if (protectionActive(cfg)) {
-    chains.protect = protectChain(cfg).map((l) => l.comment);
-    if (cfg.protection.scanPortsPerMinute > 0) chains.scan = scanChain(cfg).map((l) => l.comment);
-  }
+  if (protectionActive(cfg)) chains.protect = protectChain(cfg).map((l) => l.comment);
   return chains;
 }
 
@@ -500,20 +551,16 @@ function setLines(cfg: FirewallConfig, preserved: PreservedElements): string[] {
   const dyn = (name: string, type: string, timeout: string, extra = "") =>
     `\tset ${name} { type ${type}; flags dynamic, timeout; timeout ${timeout}; size 65535;${extra} }`;
   return [
-    `\tset trust4 { type ipv4_addr; flags interval;${v4.length ? ` elements = { ${v4.join(", ")} };` : ""} }`,
-    `\tset trust6 { type ipv6_addr; flags interval;${v6.length ? ` elements = { ${v6.join(", ")} };` : ""} }`,
+    `\tset trust4 { type ipv4_addr; flags interval; auto-merge;${v4.length ? ` elements = { ${v4.join(", ")} };` : ""} }`,
+    `\tset trust6 { type ipv6_addr; flags interval; auto-merge;${v6.length ? ` elements = { ${v6.join(", ")} };` : ""} }`,
     `\tset login4 { type ipv4_addr; flags timeout; size 65535;${elementsClause(preserved.login4, 60)} }`,
     `\tset login6 { type ipv6_addr; flags timeout; size 65535;${elementsClause(preserved.login6, 60)} }`,
-    dyn("banned4", "ipv4_addr", `${p.banSeconds}s`, elementsClause(preserved.banned4, p.banSeconds)),
-    dyn("banned6", "ipv6_addr", `${p.banSeconds}s`, elementsClause(preserved.banned6, p.banSeconds)),
-    dyn("brute4", "ipv4_addr", "2m"),
-    dyn("brute6", "ipv6_addr", "2m"),
+    ...(["banned4", "banned6", "bannedssh4", "bannedssh6", "bannedweb4", "bannedweb6"] as const).map((name) =>
+      dyn(name, name.endsWith("4") ? "ipv4_addr" : "ipv6_addr", `${p.banSeconds}s`, elementsClause(preserved[name], p.banSeconds))),
+    dyn("rdp4", "ipv4_addr", "2m"),
+    dyn("rdp6", "ipv6_addr", "2m"),
     dyn("flood4", "ipv4_addr", "2m"),
     dyn("flood6", "ipv6_addr", "2m"),
-    dyn("scan4", "ipv4_addr", "2m"),
-    dyn("scan6", "ipv6_addr", "2m"),
-    dyn("scanp4", "ipv4_addr . inet_service", "1m"),
-    dyn("scanp6", "ipv6_addr . inet_service", "1m"),
   ];
 }
 
@@ -545,7 +592,6 @@ export function buildNftScript(cfg: FirewallConfig, preserved: PreservedElements
   if (protectionActive(cfg)) {
     lines.push(...setLines(cfg, preserved));
     lines.push(...chain("protect", protectChain(cfg)));
-    if (cfg.protection.scanPortsPerMinute > 0) lines.push(...chain("scan", scanChain(cfg)));
   }
   lines.push(...chain(NFT_INPUT_CHAIN, inputChain(cfg), "type filter hook input priority filter; policy drop;"));
   lines.push("}");
@@ -610,8 +656,13 @@ export function assertAdminAccess(cfg: FirewallConfig, script: string): void {
       throw new Error(`Refusing to apply: web UI port ${web.port}/${web.protocol} would not be allowed`);
     }
   }
-  if (cfg.protectSsh && !script.includes(`tcp dport ${cfg.sshPort} accept comment "virtua:admin:ssh"`)) {
-    throw new Error(`Refusing to apply: SSH port ${cfg.sshPort} would not be allowed`);
+  if (cfg.protectSsh) {
+    if (!cfg.sshPorts.length) throw new Error("Refusing to apply: no SSH port");
+    for (const port of cfg.sshPorts) {
+      if (!script.includes(`tcp dport ${port} accept comment "virtua:admin:ssh:${port}"`)) {
+        throw new Error(`Refusing to apply: SSH port ${port} would not be allowed`);
+      }
+    }
   }
   if (!/policy drop;/.test(script) || !script.includes('drop comment "virtua:system:default-deny"')) {
     throw new Error("Refusing to apply: generated ruleset has no default deny");
@@ -785,9 +836,13 @@ async function nftCurrentTable(): Promise<string | null> {
 
 /** Rollback script restoring exactly what the table looks like right now. */
 async function snapshotNft(): Promise<string> {
-  const current = await nftCurrentTable();
   const head = `table ${NFT_FAMILY} ${NFT_TABLE}\ndelete table ${NFT_FAMILY} ${NFT_TABLE}\n`;
-  return current ? head + current : head;
+  // "Table absent" and "listing failed" must not look alike: a failed listing
+  // would turn the rollback into "delete the table". Throwing here aborts the
+  // apply before anything is touched.
+  const tables = await run("nft", ["list", "tables"]);
+  if (!tables.split("\n").some((l) => l.trim() === `table ${NFT_FAMILY} ${NFT_TABLE}`)) return head;
+  return head + (await run("nft", ["list", "table", NFT_FAMILY, NFT_TABLE]));
 }
 
 function iptBins(family: 4 | 6) {
@@ -950,9 +1005,19 @@ function serialize<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 async function readCommitted(): Promise<FirewallConfig | null> {
+  let raw: unknown;
   try {
-    return JSON.parse(await fs.readFile(COMMITTED_STATE, "utf8")) as FirewallConfig;
+    raw = JSON.parse(await fs.readFile(COMMITTED_STATE, "utf8"));
   } catch {
+    return null;
+  }
+  // Normalised: a state written by an older version (0.8.16 had no
+  // `protection`, a single `sshPort`) must load, never crash the status or the
+  // watchdog — that crash once made the API fall back to SSH port 22.
+  try {
+    return normalizeConfig(raw as Record<string, unknown>);
+  } catch (err) {
+    console.error("[firewall] committed state unreadable:", err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -1027,6 +1092,9 @@ export interface ApplyResult {
 }
 
 async function applyConfig(cfg: FirewallConfig, opts: { changeId?: string; confirmTimeoutSec?: number }): Promise<ApplyResult> {
+  // Whatever port the caller believes SSH uses, every port sshd really
+  // listens on stays open: a wrong guess must never cut remote access.
+  if (cfg.protectSsh) cfg = { ...cfg, sshPorts: mergePorts(cfg.sshPorts, await detectSshPorts()) };
   if (!(await commandExists("nft"))) {
     if (cfg.enabled) throw new Error("nft (nftables) is not installed: the firewall cannot be enforced. Install the 'nftables' package.");
   }
@@ -1115,19 +1183,50 @@ async function confirmChange(changeId: string) {
 
 // ── Status (read back from the kernel) ──────────────────────────────────────
 
-async function readSshPort() {
-  const sshdT = await tryRun("sshd", ["-T"]);
-  const fromT = sshdT?.match(/^port (\d+)$/m)?.[1];
-  if (fromT) return parseInt(fromT, 10);
-  const sshdConfig = await fs.readFile("/etc/ssh/sshd_config", "utf8").catch(() => "");
-  const match = sshdConfig.match(/^\s*Port\s+(\d+)\s*$/m);
-  return match ? parseInt(match[1], 10) : 22;
+/** Ports from `ss -Hltnp` lines whose listener is sshd (pure, for tests). */
+export function parseSsSshPorts(ssOutput: string): number[] {
+  const ports: number[] = [];
+  for (const line of ssOutput.split("\n")) {
+    if (!/users:\(\("sshd"/.test(line)) continue;
+    const local = line.trim().split(/\s+/)[3] ?? "";
+    const port = Number(local.slice(local.lastIndexOf(":") + 1));
+    if (Number.isInteger(port) && port > 0 && port < 65536) ports.push(port);
+  }
+  return ports;
+}
+
+export function mergePorts(...lists: number[][]): number[] {
+  return [...new Set(lists.flat())].filter((p) => Number.isInteger(p) && p > 0 && p < 65536).sort((a, b) => a - b);
+}
+
+/**
+ * Every port SSH really accepts connections on: sshd -T (all Port lines,
+ * drop-ins included), the listening sshd sockets, and ssh.socket when socket
+ * activation is used. Empty when nothing can be determined.
+ */
+export async function detectSshPorts(): Promise<number[]> {
+  const found: number[] = [];
+  const sshdT = (await tryRun("sshd", ["-T"])) ?? (await tryRun("/usr/sbin/sshd", ["-T"]));
+  for (const m of sshdT?.matchAll(/^port (\d+)$/gm) ?? []) found.push(Number(m[1]));
+  if (!sshdT) {
+    const sshdConfig = await fs.readFile("/etc/ssh/sshd_config", "utf8").catch(() => "");
+    for (const m of sshdConfig.matchAll(/^\s*Port\s+(\d+)\s*$/gm)) found.push(Number(m[1]));
+  }
+  const ss = await tryRun("ss", ["-Hltnp"]);
+  if (ss) found.push(...parseSsSshPorts(ss));
+  if ((await tryRun("systemctl", ["is-active", "ssh.socket"]))?.trim() === "active") {
+    const listen = (await tryRun("systemctl", ["show", "ssh.socket", "-p", "Listen", "--value"])) ?? "";
+    for (const m of listen.matchAll(/(?:^|[:\s\]])(\d+) \(Stream\)/gm)) found.push(Number(m[1]));
+  }
+  return mergePorts(found);
 }
 
 async function getStatus() {
-  const sshPort = await readSshPort();
   const committed = await readCommitted();
   const desired = lastApplied ?? committed;
+  const detectedSsh = await detectSshPorts();
+  const sshPorts = mergePorts(desired?.protectSsh === false ? [] : desired?.sshPorts ?? [], detectedSsh);
+  const sshPort = (detectedSsh[0] ?? sshPorts[0]) || 22;
   const apiPort = desired?.webPorts.find((p) => p.key === "admin:webui")?.port ?? 8441;
   const hasNft = await commandExists("nft");
   // -t (terse): chains and counters without the (possibly large) set contents.
@@ -1135,7 +1234,7 @@ async function getStatus() {
   const chains = listing ? parseNftTable(listing) : {};
   const parsed = chains[NFT_INPUT_CHAIN] ?? { policy: null, rules: [] as EffectiveInputRule[] };
   const enforced = parsed.policy === "drop";
-  const protectionRules = [...(chains.protect?.rules ?? []), ...(chains.scan?.rules ?? [])];
+  const protectionRules = chains.protect?.rules ?? [];
   const counter = (comment: string) => protectionRules.find((r) => r.comment === comment)?.packets ?? 0;
   const setSize = async (name: string) => {
     const json = await tryRun("nft", ["-j", "list", "set", NFT_FAMILY, NFT_TABLE, name]);
@@ -1177,10 +1276,14 @@ async function getStatus() {
     desiredEnabled: desired?.enabled ?? false,
     inSync,
     sshPort,
+    sshPorts: sshPorts.length ? sshPorts : [sshPort],
+    detectedSshPorts: detectedSsh,
     protectSsh: desired?.protectSsh ?? true,
     protectedPorts: [
       ...(desired?.webPorts ?? [{ key: "admin:webui", port: apiPort, protocol: "tcp" as const, label: "Virtua web UI" }]),
-      ...((desired?.protectSsh ?? true) ? [{ key: "admin:ssh", port: sshPort, protocol: "tcp" as const, label: "SSH" }] : []),
+      ...((desired?.protectSsh ?? true)
+        ? (sshPorts.length ? sshPorts : [sshPort]).map((port) => ({ key: `admin:ssh:${port}`, port, protocol: "tcp" as const, label: "SSH" }))
+        : []),
     ],
     families: ["ipv4", "ipv6"],
     inputPolicy: { ipv4: third4?.policy ?? null, ipv6: third6?.policy ?? null },
@@ -1201,13 +1304,15 @@ async function getStatus() {
     protection: {
       ...(desired?.protection ?? DEFAULT_PROTECTION),
       active: protectionActiveNow,
-      sensitivePorts: `${desired?.sshPort ?? sshPort}, ${RDP_RANGE}`,
-      bannedCount: protectionActiveNow ? (await setSize("banned4")) + (await setSize("banned6")) : 0,
+      sensitivePorts: RDP_RANGE,
+      sshGuardActive: sshGuardStop !== null,
+      bannedCount: protectionActiveNow
+        ? (await Promise.all(PRESERVED_SETS.filter((n) => n.startsWith("banned")).map(setSize))).reduce((a, b) => a + b, 0)
+        : 0,
       loginTrustedCount: protectionActiveNow ? (await setSize("login4")) + (await setSize("login6")) : 0,
-      droppedBanned: counter("virtua:protect:banned4") + counter("virtua:protect:banned6"),
-      droppedBruteforce: counter("virtua:protect:bruteforce4") + counter("virtua:protect:bruteforce6"),
+      droppedBanned: protectionRules.filter((r) => /^virtua:protect:banned/.test(r.comment)).reduce((a, r) => a + (r.packets ?? 0), 0),
+      droppedBruteforce: counter("virtua:protect:rdp4") + counter("virtua:protect:rdp6"),
       droppedFlood: counter("virtua:protect:flood4") + counter("virtua:protect:flood6"),
-      scanBans: counter("virtua:scan:ports4") + counter("virtua:scan:ports6"),
     },
     warnings,
   };
@@ -1224,15 +1329,19 @@ async function listBans() {
     const json = await tryRun("nft", ["-j", "list", "set", NFT_FAMILY, NFT_TABLE, name]);
     return json ? parseNftSetElements(json) : [];
   };
-  const fmt = (family: "ipv4" | "ipv6") => (e: { val: string; expires: number }) => ({
+  const fmt = (family: "ipv4" | "ipv6", scope?: BanScope) => (e: { val: string; expires: number }) => ({
     ip: family === "ipv6" ? `${e.val}/64` : e.val,
     family,
+    ...(scope ? { scope } : {}),
     expiresInSec: e.expires,
   });
+  const banned: Array<{ ip: string; family: "ipv4" | "ipv6"; scope?: BanScope; expiresInSec: number }> = [];
+  for (const scope of BAN_SCOPES) {
+    for (const family of ["ipv4", "ipv6"] as const) banned.push(...(await read(banSet(scope, family))).map(fmt(family, scope)));
+  }
   return {
     active: await tableHasProtection(),
-    banned: [...(await read("banned4")).map(fmt("ipv4")), ...(await read("banned6")).map(fmt("ipv6"))]
-      .sort((a, b) => b.expiresInSec - a.expiresInSec),
+    banned: banned.sort((a, b) => b.expiresInSec - a.expiresInSec),
     loginTrusted: [...(await read("login4")).map(fmt("ipv4")), ...(await read("login6")).map(fmt("ipv6"))]
       .sort((a, b) => b.expiresInSec - a.expiresInSec),
   };
@@ -1242,37 +1351,94 @@ async function setElement(op: "add" | "delete", set: string, element: string) {
   return run("nft", [op, "element", NFT_FAMILY, NFT_TABLE, set, `{ ${element} }`]);
 }
 
-async function unbanIp(ip: string) {
-  const { family, key } = banKey(ip);
-  const set = family === "ipv4" ? "banned4" : "banned6";
-  const removed = (await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, set, `{ ${key} }`])) !== null;
-  return { ok: true, ip: key, removed };
+async function removeFromAllBans(family: "ipv4" | "ipv6", key: string): Promise<boolean> {
+  let removed = false;
+  for (const scope of BAN_SCOPES) {
+    if ((await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, banSet(scope, family), `{ ${key} }`])) !== null) removed = true;
+  }
+  return removed;
 }
 
-async function banIp(ip: string, seconds: number) {
+async function unbanIp(ip: string) {
+  const { family, key } = banKey(ip);
+  return { ok: true, ip: key, removed: await removeFromAllBans(family, key) };
+}
+
+function toBanScope(value: unknown): BanScope {
+  if (value === undefined || value === null || value === "") return "all";
+  if (value === "all" || value === "ssh" || value === "web") return value;
+  throw new Error(`Invalid ban scope: ${String(value)}`);
+}
+
+/** Manual ban (admin): `scope` defaults to every port. */
+async function banIp(ip: string, seconds: number, scope: BanScope = "all") {
   if (isLoopbackIp(ip)) throw new Error("Refusing to ban a loopback address");
+  if (isLinkLocalIp(ip)) throw new Error("Refusing to ban an IPv6 link-local address (neighbour discovery)");
   if (!(await tableHasProtection())) throw new Error("Abuse protection is not active (enable the firewall and the protection first)");
   const { family, key } = banKey(ip);
   const secs = boundedInt(seconds, 3600, 60, 365 * 86400, "seconds");
-  const set = family === "ipv4" ? "banned4" : "banned6";
+  const set = banSet(scope, family);
   await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, set, `{ ${key} }`]);
   await setElement("add", set, `${key} timeout ${secs}s`);
-  return { ok: true, ip: key, seconds: secs };
+  return { ok: true, ip: key, seconds: secs, scope };
+}
+
+/** Is `ip` inside one of `sources` (IPv4/IPv6 addresses or CIDRs)? */
+export function ipInSources(ip: string, sources: string[]): boolean {
+  const family = net.isIPv4(ip) ? "ipv4" : net.isIPv6(ip) ? "ipv6" : null;
+  if (!family) return false;
+  const list = new net.BlockList();
+  for (const src of sources) {
+    const [addr, len] = src.split("/");
+    const fam = net.isIPv4(addr) ? "ipv4" : net.isIPv6(addr) ? "ipv6" : null;
+    if (!fam) continue;
+    try {
+      if (len === undefined) list.addAddress(addr, fam);
+      else list.addSubnet(addr, Number(len), fam);
+    } catch { /* malformed entry */ }
+  }
+  return list.check(ip, family);
+}
+
+async function isLoginTrusted(family: "ipv4" | "ipv6", key: string): Promise<boolean> {
+  return (await tryRun("nft", ["get", "element", NFT_FAMILY, NFT_TABLE, family === "ipv4" ? "login4" : "login6", `{ ${key} }`])) !== null;
 }
 
 /**
- * A successful login proves who the client is: its address is exempted from
- * counting and banning for `seconds`, and an existing ban on it is lifted.
+ * Ban from evidence (failed SSH logins from sshd's journal, failed web logins
+ * reported by the API). Scoped to one door; never applied to exempt sources;
+ * a web ban is refused while SSH is closed in the firewall, because it would
+ * then cut every remote access.
+ */
+async function banFromEvidence(ip: string, scope: "ssh" | "web") {
+  if (isLoopbackIp(ip) || isLinkLocalIp(ip)) return { ok: true, skipped: "local address" };
+  const cfg = lastApplied ?? (await readCommitted());
+  if (!cfg || !protectionActive(cfg) || !(await tableHasProtection())) return { ok: true, skipped: "protection inactive" };
+  if (scope === "web" && !cfg.protectSsh) return { ok: true, skipped: "SSH is closed: a web ban could lock the admin out" };
+  if (scope === "ssh" && cfg.protection.sshFailuresBeforeBan === 0) return { ok: true, skipped: "SSH ban disabled" };
+  const { family, key } = banKey(ip);
+  if (ipInSources(ip.replace(/^::ffff:/i, ""), cfg.protection.trustedSources)) return { ok: true, skipped: "trusted source" };
+  if (await isLoginTrusted(family, key)) return { ok: true, skipped: "admin login address" };
+  const set = banSet(scope, family);
+  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, set, `{ ${key} }`]);
+  await setElement("add", set, `${key} timeout ${cfg.protection.banSeconds}s`);
+  console.warn(`[firewall] ${scope.toUpperCase()} ban for ${cfg.protection.banSeconds}s: ${key} (repeated failed ${scope === "ssh" ? "SSH" : "web"} logins)`);
+  return { ok: true, ip: key, scope, seconds: cfg.protection.banSeconds };
+}
+
+/**
+ * A successful ADMIN login proves who the client is: its address is exempted
+ * from rate limits and evidence bans for `seconds`, and any ban on it is lifted.
  */
 async function trustLoginIp(ip: string, seconds: number) {
-  if (isLoopbackIp(ip)) return { ok: true, skipped: "loopback" };
+  if (isLoopbackIp(ip) || isLinkLocalIp(ip)) return { ok: true, skipped: "local address" };
   if (!(await tableHasProtection())) return { ok: true, skipped: "protection inactive" };
   const { family, key } = banKey(ip);
   const secs = boundedInt(seconds, 7 * 86400, 60, 90 * 86400, "seconds");
   const login = family === "ipv4" ? "login4" : "login6";
   await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, login, `{ ${key} }`]);
   await setElement("add", login, `${key} timeout ${secs}s`);
-  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, family === "ipv4" ? "banned4" : "banned6", `{ ${key} }`]);
+  await removeFromAllBans(family, key);
   return { ok: true, ip: key, seconds: secs };
 }
 
@@ -1280,6 +1446,23 @@ async function untrustLoginIp(ip: string) {
   const { family, key } = banKey(ip);
   await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, family === "ipv4" ? "login4" : "login6", `{ ${key} }`]);
   return { ok: true, ip: key };
+}
+
+// ── SSH brute-force guard (sshd journal → SSH-only bans) ────────────────────
+
+let sshGuardStop: (() => void) | null = null;
+
+async function syncSshGuard(cfg: FirewallConfig | null): Promise<void> {
+  const want = !!cfg && protectionActive(cfg) && cfg.protection.sshFailuresBeforeBan > 0 && (await commandExists("journalctl"));
+  if (want && !sshGuardStop) {
+    sshGuardStop = startSshGuard({
+      threshold: () => (lastApplied ?? cfg)?.protection.sshFailuresBeforeBan ?? 0,
+      onBan: (ip) => serialize(() => banFromEvidence(ip, "ssh")),
+    });
+  } else if (!want && sshGuardStop) {
+    sshGuardStop();
+    sshGuardStop = null;
+  }
 }
 
 // ── Watchdog ────────────────────────────────────────────────────────────────
@@ -1292,13 +1475,16 @@ async function untrustLoginIp(ip: string) {
 async function watchdogTick() {
   if (pending) return;
   const committed = await readCommitted();
+  await syncSshGuard(committed);
   if (!committed?.enabled) return;
   if (!(await commandExists("nft"))) return;
   const listing = await tryRun("nft", ["list", "chain", NFT_FAMILY, NFT_TABLE, NFT_INPUT_CHAIN]);
   const parsed = listing ? parseNftInputChain(listing) : null;
   if (!parsed || parsed.policy !== "drop") {
     console.warn("[firewall] watchdog: default-deny table missing — reloading the persisted ruleset");
-    await nftLoad(buildNftScript(committed)).catch((err) => console.error("[firewall] watchdog reload failed:", err instanceof Error ? err.message : err));
+    // Never reload a ruleset that would close the port sshd listens on now.
+    const reload = committed.protectSsh ? { ...committed, sshPorts: mergePorts(committed.sshPorts, await detectSshPorts()) } : committed;
+    await nftLoad(buildNftScript(reload)).catch((err) => console.error("[firewall] watchdog reload failed:", err instanceof Error ? err.message : err));
   }
   for (const family of [4, 6] as const) {
     const { ipt } = iptBins(family);
@@ -1306,6 +1492,19 @@ async function watchdogTick() {
       await applyIptables(committed, family, false).catch(() => {});
     } else {
       await ensureJumpFirst(ipt, "filter", "INPUT", IPT_INPUT_CHAIN).catch(() => {});
+    }
+  }
+  // SSH moved to another port (sshd_config edited, ssh.socket…) without a
+  // Resync: open the new port within a minute, before the admin's current
+  // session ends. Only ever ADDS a port.
+  if (committed.protectSsh) {
+    const detected = await detectSshPorts();
+    const current = lastApplied ?? committed;
+    const missing = detected.filter((p) => !current.sshPorts.includes(p));
+    if (missing.length) {
+      console.warn(`[firewall] watchdog: sshd now listens on ${missing.join(", ")} — allowing it`);
+      await applyConfig({ ...current, sshPorts: mergePorts(current.sshPorts, detected) }, {})
+        .catch((err) => console.error("[firewall] watchdog could not open the new SSH port:", err instanceof Error ? err.message : err));
     }
   }
 }
@@ -1340,7 +1539,12 @@ export async function handleFirewall(action: string, params: Record<string, unkn
     case "network_firewall_bans":
       return listBans();
     case "network_firewall_ban":
-      return serialize(() => banIp(String(params.ip ?? ""), Number(params.seconds ?? 3600)));
+      return serialize(() => banIp(String(params.ip ?? ""), Number(params.seconds ?? 3600), toBanScope(params.scope)));
+    case "network_firewall_evidence_ban": {
+      const scope = toBanScope(params.scope);
+      if (scope === "all") throw new Error("Evidence bans are scoped (ssh or web)");
+      return serialize(() => banFromEvidence(String(params.ip ?? ""), scope));
+    }
     case "network_firewall_unban":
       return serialize(() => unbanIp(String(params.ip ?? "")));
     case "network_firewall_trust_login":

@@ -45,7 +45,15 @@ fi
 wrap systemctl "echo systemctl >> ${WORK}/systemd/calls; true"
 wrap systemd-run "echo systemd-run >> ${WORK}/systemd/calls; true"
 
+# sshd's journal: the SSH guard follows this file (the test appends sshd lines to it).
+: > "${WORK}/sshd.log"
+printf '#!/bin/sh\nexec tail -n 0 -F %s 2>/dev/null\n' "${WORK}/sshd.log" > "${BIN}/journalctl"
+chmod +x "${BIN}/journalctl"
+# A listener whose process name is "sshd" (custom SSH port detected through ss).
+mkdir -p "${WORK}/fake-sshd" && ln -s "$(command -v python3)" "${WORK}/fake-sshd/sshd"
+
 export PATH="${BIN}:${PATH}"
+export VIRTUA_TEST_WORK="${WORK}"
 export AUXINUX_FIREWALL_DIR="${WORK}/firewall"
 export AUXINUX_SYSTEMD_UNIT_DIR="${WORK}/systemd"
 export VIRTUA_REPO="${REPO}"

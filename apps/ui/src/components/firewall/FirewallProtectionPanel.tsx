@@ -7,7 +7,8 @@ type Draft = {
   enabled: boolean;
   bruteforcePerMinute: string;
   floodPerMinute: string;
-  scanPortsPerMinute: string;
+  sshFailuresBeforeBan: string;
+  webFailuresBeforeBan: string;
   banMinutes: string;
   trustedSources: string;
   autoTrustLoginDays: string;
@@ -21,7 +22,8 @@ function draftFrom(status: FirewallStatus): Draft {
     enabled: p.enabled,
     bruteforcePerMinute: String(p.bruteforcePerMinute),
     floodPerMinute: String(p.floodPerMinute),
-    scanPortsPerMinute: String(p.scanPortsPerMinute),
+    sshFailuresBeforeBan: String(p.sshFailuresBeforeBan ?? 5),
+    webFailuresBeforeBan: String(p.webFailuresBeforeBan ?? 10),
     banMinutes: String(Math.round(p.banSeconds / 60)),
     trustedSources: p.trustedSources.join(", "),
     autoTrustLoginDays: String(p.autoTrustLoginDays),
@@ -38,9 +40,10 @@ function formatDuration(sec: number): string {
 }
 
 /**
- * Per-IP abuse protection of the host firewall: automatic bans for brute
- * force / floods / port scans, ban list, and the exemptions that guarantee the
- * admin is never locked out (trusted sources + addresses that logged in).
+ * Per-IP abuse protection of the host firewall. SSH and the web UI are never
+ * rate-limited (spoofed packets could otherwise lock the admin out): bans come
+ * only from failed logins and close only the door that was abused. RDP and the
+ * other open ports get a per-IP rate limit, without bans.
  */
 export function FirewallProtectionPanel({
   status,
@@ -56,6 +59,7 @@ export function FirewallProtectionPanel({
   const [dirty, setDirty] = useState(false);
   const [banIp, setBanIp] = useState("");
   const [banMinutes, setBanMinutes] = useState("60");
+  const [banScope, setBanScope] = useState<"all" | "ssh" | "web">("all");
 
   useEffect(() => {
     if (!dirty) setDraft(draftFrom(status));
@@ -80,7 +84,8 @@ export function FirewallProtectionPanel({
       enabled: draft.enabled,
       bruteforcePerMinute: parseInt(draft.bruteforcePerMinute, 10),
       floodPerMinute: parseInt(draft.floodPerMinute, 10),
-      scanPortsPerMinute: parseInt(draft.scanPortsPerMinute, 10),
+      sshFailuresBeforeBan: parseInt(draft.sshFailuresBeforeBan, 10),
+      webFailuresBeforeBan: parseInt(draft.webFailuresBeforeBan, 10),
       banSeconds: parseInt(draft.banMinutes, 10) * 60,
       trustedSources: draft.trustedSources.split(/[\s,]+/).map((v) => v.trim()).filter(Boolean),
       autoTrustLoginDays: parseInt(draft.autoTrustLoginDays, 10),
@@ -106,7 +111,7 @@ export function FirewallProtectionPanel({
     onError: fail,
   });
   const ban = useMutation({
-    mutationFn: () => apiPost("/api/firewall/bans", { ip: banIp.trim(), minutes: parseInt(banMinutes, 10) || 60 }),
+    mutationFn: () => apiPost("/api/firewall/bans", { ip: banIp.trim(), minutes: parseInt(banMinutes, 10) || 60, scope: banScope }),
     onSuccess: () => {
       setBanIp("");
       setNotice({ tone: "ok", text: "Address banned." });
@@ -128,7 +133,7 @@ export function FirewallProtectionPanel({
     <div className="card p-4 space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-text-200">Abuse protection (automatic IP bans)</h3>
+          <h3 className="text-sm font-semibold text-text-200">Abuse protection (per-IP limits and bans)</h3>
           <div className="mt-2 flex flex-wrap gap-2">
             <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${p.active ? "bg-green-500/15 text-green-400" : "bg-surface-700 text-text-400"}`}>
               {p.active ? "Active in the kernel" : p.enabled ? "Inactive — the firewall is off" : "Disabled"}
@@ -151,9 +156,9 @@ export function FirewallProtectionPanel({
           {[
             ["Banned now", p.bannedCount],
             ["Packets dropped (banned)", p.droppedBanned],
-            ["Brute-force bans", p.droppedBruteforce],
-            ["Flood bans", p.droppedFlood],
-            ["Scan bans", p.scanBans],
+            ["RDP over limit (dropped)", p.droppedBruteforce],
+            ["Other ports over limit", p.droppedFlood],
+            ["SSH login watch", p.sshGuardActive ? "on" : "off"],
           ].map(([label, value]) => (
             <div key={label as string} className="rounded border border-surface-700 px-2 py-1.5">
               <div className="text-text-500">{label}</div>
@@ -164,11 +169,12 @@ export function FirewallProtectionPanel({
       )}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {numberField("Brute force: new connections / min / IP", "bruteforcePerMinute", `Sensitive ports: ${p.sensitivePorts || "SSH, 3389-3489"} (SSH, XRDP, per-VM RDP).`)}
-        {numberField("Flood: new connections / min / IP", "floodPerMinute", "Any open port (web UI included).")}
-        {numberField("Port scan: closed ports / min / IP", "scanPortsPerMinute", "Distinct closed ports probed. 0 = off.")}
+        {numberField("SSH: failed logins before an SSH ban", "sshFailuresBeforeBan", "Read from sshd's log, within 10 min. Closes SSH only — the web UI stays reachable. 0 = off.")}
+        {numberField("Web: failed logins before a web ban", "webFailuresBeforeBan", "Web + Desktop, within 1 h. Closes the web UI only — SSH stays reachable (never applied while SSH is closed). 0 = off.")}
         {numberField("Ban duration (minutes)", "banMinutes", "Bans survive reboots, updates and Resync.")}
-        {numberField("Trust login address (days)", "autoTrustLoginDays", "After a successful login (web or Desktop) that IP is never banned. 0 = off.")}
+        {numberField("RDP: new connections / min / IP", "bruteforcePerMinute", `Ports ${p.sensitivePorts || "3389-3489"} (XRDP, per-VM RDP). The excess is dropped, nobody is banned.`)}
+        {numberField("Other open ports: new connections / min / IP", "floodPerMinute", "VM forwards and your own rules. SSH and the web UI are never limited.")}
+        {numberField("Trust admin login address (days)", "autoTrustLoginDays", "After a successful ADMIN login (web or Desktop) that IP is never banned. 0 = off.")}
       </div>
 
       <div>
@@ -210,8 +216,9 @@ export function FirewallProtectionPanel({
               <table className="w-full text-xs">
                 <tbody>
                   {bans.banned.map((b) => (
-                    <tr key={b.ip} className="border-b border-surface-700">
+                    <tr key={`${b.ip}:${b.scope ?? "all"}`} className="border-b border-surface-700">
                       <td className="px-2 py-1 font-mono text-text-200">{b.ip}</td>
+                      <td className="px-2 py-1 text-text-400">{b.scope === "ssh" ? "SSH only" : b.scope === "web" ? "web UI only" : "all ports"}</td>
                       <td className="px-2 py-1 text-text-500">expires in {formatDuration(b.expiresInSec)}</td>
                       <td className="px-2 py-1 text-right">
                         <button className="text-blue-400 hover:underline" disabled={unban.isPending} onClick={() => unban.mutate(b.ip)}>Unban</button>
@@ -226,6 +233,11 @@ export function FirewallProtectionPanel({
             <div className="mt-2 flex flex-wrap gap-2">
               <input className="input font-mono max-w-xs" value={banIp} onChange={(e) => setBanIp(e.target.value)} placeholder="IP to ban manually" />
               <input className="input font-mono w-24" value={banMinutes} onChange={(e) => setBanMinutes(e.target.value)} title="Minutes" />
+              <select className="input w-36" value={banScope} onChange={(e) => setBanScope(e.target.value as "all" | "ssh" | "web")}>
+                <option value="all">All ports</option>
+                <option value="ssh">SSH only</option>
+                <option value="web">Web UI only</option>
+              </select>
               <button className="btn-secondary" disabled={!banIp.trim() || ban.isPending} onClick={() => ban.mutate()}>Ban</button>
             </div>
           </div>

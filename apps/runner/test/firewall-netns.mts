@@ -166,7 +166,7 @@ const st = await status();
 const comments: string[] = st.effectiveInputRules.map((r: { comment: string }) => r.comment);
 check("T3a", "status reads the kernel: enforced, in sync, IPv4+IPv6", st.enabled === true && st.inSync === true && st.desiredEnabled === true);
 check("T3b", "every reachable port has an effective rule; disabled rule absent",
-  ["virtua:admin:ssh", "virtua:admin:webui", "virtua:rule:1", "virtua:rule:2", "virtua:rule:3"].every((c) => comments.includes(c)) && !comments.includes("virtua:rule:5"));
+  ["virtua:admin:ssh:22", "virtua:admin:webui", "virtua:rule:1", "virtua:rule:2", "virtua:rule:3"].every((c) => comments.includes(c)) && !comments.includes("virtua:rule:5"));
 check("T3c", "forward rule reported as applied", st.appliedForwardKeys.includes("virtua:rule:4"));
 check("T3d", "third-party ACCEPT 3389 listed and flagged", st.thirdPartyInputRules.some((r: { rule: string; opens: boolean }) => r.rule.includes("--dport 3389") && r.opens));
 check("T3e", "default-deny counter counts the dropped probes", st.defaultDenyPackets > 0);
@@ -227,7 +227,7 @@ const st6 = await status();
 check("T6c", "not confirmed → previous rules restored automatically (SSH reachable again)", reach(V4, 22) && reach(V6, 22) && st6.lastRollback?.changeId === "t6-change");
 const conf6 = await fw.handleFirewall("network_firewall_confirm", { changeId: "t6-change" }) as { rolledBack?: boolean };
 check("T6d", "late confirmation is refused and reports the rollback", conf6.rolledBack === true);
-check("T6e", "the unconfirmed change never reached the boot ruleset", fs.readFileSync(bootFile, "utf8").includes('tcp dport 22 accept comment "virtua:admin:ssh"'));
+check("T6e", "the unconfirmed change never reached the boot ruleset", fs.readFileSync(bootFile, "utf8").includes('tcp dport 22 accept comment "virtua:admin:ssh:22"'));
 
 const withRule = { ...baseConfig, rules: [...baseConfig.rules, { key: "rule:6", enabled: true, type: "allow", protocol: "tcp", hostPort: 5003 }] };
 const t7 = await apply({ ...withRule, changeId: "t7-change", confirmTimeoutSec: 30 });
@@ -259,8 +259,11 @@ PATH=/nonexistent-ufw:$PATH configure_firewall`);
 check("T9", "install.sh configure_firewall (run on every apt upgrade) adds no INPUT rule", sh("iptables -S INPUT; ip6tables -S INPUT") === before9);
 expectPorts("T9b", "after update: still closed", [22, 8441], [3389, 80, 443]);
 
-// ── T11: automatic bans (abuse protection) ─────────────────────────────────
-sh(`for i in 20 21 22 23 24 25; do nsenter -t ${B} -n ip addr add 10.99.0.$i/24 dev vp; done
+// ── T11: abuse protection — never locks the admin out ──────────────────────
+// Remote-only servers (datacenter, no screen): SSH and the web UI must stay
+// reachable whatever the traffic. Admin ports are never rate-limited; bans only
+// come from evidence (failed logins) and are scoped to the door that was abused.
+sh(`for i in 20 21 22 23 24 25 26; do nsenter -t ${B} -n ip addr add 10.99.0.$i/24 dev vp; done
 ip -6 addr add fd98::1/64 dev vh nodad
 nsenter -t ${B} -n sh -c 'ip -6 addr add fd98::2/64 dev vp nodad; ip -6 addr add fd98::77/64 dev vp nodad'`);
 await sleep(300);
@@ -281,48 +284,110 @@ for i in range(${n}):
     s.close()
 print(ok)"`).trim());
 }
-const bans = () => fw.handleFirewall("network_firewall_bans", {}) as Promise<{ banned: Array<{ ip: string }>; loginTrusted: Array<{ ip: string }> }>;
-const protCfg = { ...withRule, protection: { trustedSources: ["10.99.0.21"] } };
+type Ban = { ip: string; scope?: string };
+const bans = () => fw.handleFirewall("network_firewall_bans", {}) as Promise<{ banned: Ban[]; loginTrusted: Array<{ ip: string }> }>;
+const isBanned = async (ip: string, scope?: string) => (await bans()).banned.some((b) => b.ip === ip && (!scope || b.scope === scope));
+const evidenceBan = (ip: string, scope: "ssh" | "web") => fw.handleFirewall("network_firewall_evidence_ban", { ip, scope }) as Promise<{ skipped?: string }>;
+const protCfg = {
+  ...withRule,
+  rules: [...withRule.rules, { key: "rule:7", enabled: true, type: "allow", protocol: "tcp", hostPort: 3389 }],
+  protection: { trustedSources: ["10.99.0.21"] },
+};
 await apply(protCfg);
 
-const bf = burst("10.99.0.20", V4, [22], 45);
-check("T11a", "SSH brute force (45 attempts) from one IPv4: cut after the burst, source banned on EVERY port",
-  bf >= 25 && bf < 45 && !reachFrom("10.99.0.20", V4, 8441) && (await bans()).banned.some((b) => b.ip === "10.99.0.20"), `succeeded=${bf}`);
-const rdp = burst("10.99.0.20", V4, [3390], 5);
-check("T11b", "banned source cannot reach RDP either", rdp === 0);
-check("T11c", "other clients unaffected by someone else's ban", reachFrom("10.99.0.2", V4, 8441) && reachFrom("10.99.0.2", V4, 22));
-const trusted = burst("10.99.0.21", V4, [22], 45);
-check("T11d", "trusted source (whitelist) is never rate-limited nor banned", trusted === 45 && reachFrom("10.99.0.21", V4, 8441), `succeeded=${trusted}`);
+const adminBurst = burst("10.99.0.20", V4, [22, 8441], 120);
+check("T11a", "120 rapid connections to SSH + web UI from one IP: all accepted, nothing banned (admin ports never rate-limited)",
+  adminBurst === 120 && reachFrom("10.99.0.20", V4, 22) && reachFrom("10.99.0.20", V4, 8441) && (await bans()).banned.length === 0, `succeeded=${adminBurst}`);
+const rdpBurst = burst("10.99.0.24", V4, [3389], 45);
+check("T11b", "RDP burst (45) is rate-limited, but the source is NOT banned and still reaches SSH + web UI",
+  rdpBurst >= 10 && rdpBurst < 45 && reachFrom("10.99.0.24", V4, 22) && reachFrom("10.99.0.24", V4, 8441) && !(await isBanned("10.99.0.24")), `succeeded=${rdpBurst}`);
+
+await evidenceBan("10.99.0.25", "ssh");
+check("T11c", "SSH evidence ban closes SSH only: web UI still reachable from that IP",
+  !reachFrom("10.99.0.25", V4, 22) && reachFrom("10.99.0.25", V4, 8441) && await isBanned("10.99.0.25", "ssh"));
+await evidenceBan("10.99.0.23", "web");
+check("T11d", "web evidence ban closes the web UI only: SSH still reachable from that IP",
+  !reachFrom("10.99.0.23", V4, 8441) && reachFrom("10.99.0.23", V4, 22) && await isBanned("10.99.0.23", "web"));
+check("T11e", "other clients unaffected by someone else's ban", reachFrom("10.99.0.2", V4, 8441) && reachFrom("10.99.0.2", V4, 22));
+const trustedSkip = await evidenceBan("10.99.0.21", "ssh");
+check("T11f", "trusted source is never banned", !!trustedSkip.skipped && reachFrom("10.99.0.21", V4, 22) && !(await isBanned("10.99.0.21")));
 await fw.handleFirewall("network_firewall_trust_login", { ip: "10.99.0.22", seconds: 3600 });
-const admin = burst("10.99.0.22", V4, [22, 8441], 60);
-check("T11e", "IP of a successful login is exempt (admin never banned)", admin === 60 && reachFrom("10.99.0.22", V4, 22), `succeeded=${admin}`);
-await fw.handleFirewall("network_firewall_ban", { ip: "10.99.0.23", seconds: 600 });
-const manualBan = !reachFrom("10.99.0.23", V4, 8441);
-await fw.handleFirewall("network_firewall_trust_login", { ip: "10.99.0.23", seconds: 3600 });
-check("T11f", "manual ban works, and logging in from that IP lifts it", manualBan && reachFrom("10.99.0.23", V4, 8441));
-const scanOk = burst("10.99.0.24", V4, Array.from({ length: 25 }, (_, i) => 9000 + i), 25);
-check("T11g", "port scan (25 distinct closed ports) → banned", scanOk === 0 && !reachFrom("10.99.0.24", V4, 8441) && (await bans()).banned.some((b) => b.ip === "10.99.0.24"));
-burst("10.99.0.25", V4, [80], 40);
-check("T11h", "mistyped URL (40 tries on the same closed port) does NOT ban", reachFrom("10.99.0.25", V4, 8441) && !(await bans()).banned.some((b) => b.ip === "10.99.0.25"));
-const bf6 = burst("fd98::2", "fd98::1", [22], 45);
-check("T11i", "IPv6 brute force bans the whole /64 (fd98::77 blocked too), other prefixes fine",
-  bf6 < 45 && !reachFrom("fd98::77", "fd98::1", 8441) && reachFrom("fd99::2", V6, 8441) && (await bans()).banned.some((b) => b.ip === "fd98::/64"), `succeeded=${bf6} bans=${JSON.stringify((await bans()).banned)}`);
+const loginSkipSsh = await evidenceBan("10.99.0.22", "ssh");
+const loginSkipWeb = await evidenceBan("10.99.0.22", "web");
+check("T11g", "address of a successful admin login is never evidence-banned",
+  !!loginSkipSsh.skipped && !!loginSkipWeb.skipped && reachFrom("10.99.0.22", V4, 22) && reachFrom("10.99.0.22", V4, 8441));
+await fw.handleFirewall("network_firewall_ban", { ip: "10.99.0.20", seconds: 600 });
+const manualBan = !reachFrom("10.99.0.20", V4, 22) && !reachFrom("10.99.0.20", V4, 8441);
+await fw.handleFirewall("network_firewall_trust_login", { ip: "10.99.0.20", seconds: 3600 });
+check("T11h", "manual ban closes every port; logging in from that IP lifts it", manualBan && reachFrom("10.99.0.20", V4, 22) && reachFrom("10.99.0.20", V4, 8441));
+await evidenceBan("fd98::2", "ssh");
+check("T11i", "IPv6 SSH ban covers the /64 (fd98::77 too), web UI still open, other prefixes fine",
+  !reachFrom("fd98::77", "fd98::1", 22) && reachFrom("fd98::77", "fd98::1", 8441) && reachFrom("fd99::2", V6, 22) && await isBanned("fd98::/64", "ssh"));
+
+// SSH guard end-to-end: sshd failures in the journal → SSH-only ban.
+await fw.runFirewallWatchdogOnce(); // starts the guard (protection active, journalctl present)
+await sleep(500);
+const sshLog = path.join(process.env.VIRTUA_TEST_WORK!, "sshd.log");
+for (let i = 0; i < 5; i++) fs.appendFileSync(sshLog, `Failed password for root from 10.99.0.26 port ${40000 + i} ssh2\n`);
+fs.appendFileSync(sshLog, "Failed password for root from 10.99.0.22 port 40100 ssh2\n".repeat(6)); // admin's mistyped passwords
+for (let i = 0; i < 20 && !(await isBanned("10.99.0.26", "ssh")); i++) await sleep(250);
+check("T11j", "SSH guard: 5 failed sshd logins → SSH ban (web UI still open); admin IP with typos not banned",
+  await isBanned("10.99.0.26", "ssh") && !reachFrom("10.99.0.26", V4, 22) && reachFrom("10.99.0.26", V4, 8441) && !(await isBanned("10.99.0.22")));
+
+await apply({ ...protCfg, protectSsh: false });
+const webWhileSshClosed = await evidenceBan("10.99.0.24", "web");
+check("T11k", "with SSH closed in the firewall, no web ban is ever applied (it would cut the last remote access)",
+  !!webWhileSshClosed.skipped && reachFrom("10.99.0.24", V4, 8441));
 await apply(protCfg);
-check("T11j", "bans and trusted logins survive Resync", !reachFrom("10.99.0.20", V4, 8441) && !reachFrom("10.99.0.24", V4, 8441) && burst("10.99.0.22", V4, [22], 40) === 40);
+check("T11l", "bans and trusted logins survive Resync",
+  !reachFrom("10.99.0.25", V4, 22) && !reachFrom("10.99.0.23", V4, 8441) && reachFrom("10.99.0.22", V4, 22) && await isBanned("10.99.0.26", "ssh"));
 const st11 = await status();
-check("T11k", "status reports the protection (active, bans, counters)",
-  st11.protection.active === true && st11.protection.bannedCount >= 3 && st11.protection.droppedBruteforce > 0 && st11.inSync === true,
-  JSON.stringify({ p: st11.protection, inSync: st11.inSync, w: st11.warnings }));
+check("T11m", "status reports the protection (active, scoped bans, counters, SSH ports)",
+  st11.protection.active === true && st11.protection.bannedCount >= 4 && st11.protection.droppedBruteforce > 0 && st11.protection.droppedBanned > 0
+  && st11.inSync === true && st11.sshPorts.includes(22),
+  JSON.stringify({ p: st11.protection, inSync: st11.inSync, sshPorts: st11.sshPorts, w: st11.warnings }));
 await apply({ ...protCfg, protectSsh: false, changeId: "t11-change", confirmTimeoutSec: 15 });
 await sleep(16_500);
-check("T11l", "automatic rollback keeps the bans (snapshot with live sets reloads)", reachFrom("10.99.0.2", V4, 22) && !reachFrom("10.99.0.20", V4, 8441));
-await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.20" });
+check("T11n", "automatic rollback keeps the bans", reachFrom("10.99.0.2", V4, 22) && !reachFrom("10.99.0.25", V4, 22) && reachFrom("10.99.0.25", V4, 8441));
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.25" });
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.23" });
 await fw.handleFirewall("network_firewall_unban", { ip: "fd98::2" });
-check("T11m", "unban restores access (IPv4 and IPv6 /64)", reachFrom("10.99.0.20", V4, 8441) && reachFrom("fd98::77", "fd98::1", 8441));
-let loopRefused = false;
-try { await fw.handleFirewall("network_firewall_ban", { ip: "127.0.0.1" }); } catch { loopRefused = true; }
-check("T11n", "banning loopback is refused", loopRefused);
-await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.24" });
+check("T11o", "unban restores access (IPv4 and IPv6 /64)",
+  reachFrom("10.99.0.25", V4, 22) && reachFrom("10.99.0.23", V4, 8441) && reachFrom("fd98::77", "fd98::1", 22));
+const refused = async (ip: string) => { try { await fw.handleFirewall("network_firewall_ban", { ip }); return false; } catch { return true; } };
+check("T11p", "banning loopback or IPv6 link-local (neighbour discovery) is refused",
+  await refused("127.0.0.1") && await refused("::1") && await refused("fe80::1") && !!(await evidenceBan("fe80::1", "ssh")).skipped);
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.26" });
+
+// Custom SSH port: sshd moved to 2222 (sshd_config edited) without touching the UI.
+const fakeSshd = spawn(path.join(process.env.VIRTUA_TEST_WORK!, "fake-sshd", "sshd"), ["-c", LISTENER, "6", "2222"], { stdio: "ignore" });
+children.push(fakeSshd);
+await sleep(700);
+const closedBefore = !reach(V4, 2222);
+await fw.runFirewallWatchdogOnce();
+const st11q = await status();
+check("T11q", "watchdog detects sshd on a new port (2222) and opens it within a minute (IPv4 + IPv6)",
+  closedBefore && reach(V4, 2222) && reach(V6, 2222) && st11q.sshPorts.includes(2222) && st11q.detectedSshPorts.includes(2222),
+  JSON.stringify({ closedBefore, sshPorts: st11q.sshPorts, detected: st11q.detectedSshPorts }));
+await apply(protCfg); // a Resync from a UI that only knows port 22
+check("T11r", "a Resync that only knows port 22 never closes the detected SSH port 2222", reach(V4, 2222) && reach(V4, 22));
+const sshBurst2222 = burst("10.99.0.20", V4, [2222], 60);
+check("T11s", "the custom SSH port is an admin port too (never rate-limited)", sshBurst2222 === 60, `succeeded=${sshBurst2222}`);
+
+// Upgrade from 0.8.16: committed state without "protection" / "sshPorts".
+const stateFile = path.join(process.env.AUXINUX_FIREWALL_DIR!, "state.json");
+const currentState = fs.readFileSync(stateFile, "utf8");
+const legacy = JSON.parse(currentState);
+delete legacy.protection; delete legacy.sshPorts; legacy.sshPort = 22;
+fs.writeFileSync(stateFile, JSON.stringify(legacy));
+sh("nft delete table inet auxinux_virtua");
+let legacyOk = true;
+try { await fw.runFirewallWatchdogOnce(); } catch { legacyOk = false; }
+check("T11t", "0.8.16 state file: watchdog reloads it (SSH 22 + detected 2222 + web UI open, 3389 rule kept, rest closed)",
+  legacyOk && reach(V4, 22) && reach(V4, 2222) && reach(V4, 8441) && reach(V6, 22) && reach(V4, 3389) && !reach(V4, 80));
+fs.writeFileSync(stateFile, currentState);
+fakeSshd.kill("SIGKILL");
+await apply(protCfg);
 
 // ── T10: disabling ──────────────────────────────────────────────────────────
 await apply({ ...withRule, enabled: false });
@@ -335,6 +400,7 @@ check("T10b", "third-party chains still untouched at the end", thirdPartySnapsho
 
 // ── Report ──────────────────────────────────────────────────────────────────
 for (const c of children) c.kill("SIGKILL");
+shOk(`pkill -f 'tail -n 0 -F ${process.env.VIRTUA_TEST_WORK}/sshd.log'`);
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
 process.exit(failed.length ? 1 : 0);

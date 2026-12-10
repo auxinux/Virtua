@@ -297,7 +297,7 @@ export async function handleQemu(action: string, params: unknown, emit?: Progres
   switch (action) {
     case "qemu_vms": return listVms();
     case "qemu_create": return createVm(p);
-    case "qemu_delete": return deleteVm(p.name as string, (p.deleteDisks as boolean) ?? true);
+    case "qemu_delete": return deleteVm(p.name as string, p.deleteDisks === undefined ? true : p.deleteDisks === true || p.deleteDisks === "true");
     case "qemu_action": return vmAction(p.name as string, p.action as string);
     case "qemu_info": return getVmInfo(p.name as string);
     case "qemu_ensure_spice": return ensureSpiceConsole(p.name as string);
@@ -3269,16 +3269,24 @@ async function repairVmDisk(p: Record<string, unknown>) {
 }
 
 async function restoreVmBackup(p: Record<string, unknown>) {
-  const sourcePath = p.sourcePath as string;
-  const storagePool = p.storagePool as string;
-  const name = p.name as string;
-  const bridge = (p.bridge as string | undefined) ?? "virbr0";
+  // Every value below goes into a libvirt domain XML or a file path: validate
+  // it here whatever the caller (web API, VDM, CLI).
+  const sourcePath = validatePath(String(p.sourcePath ?? ""), "sourcePath");
+  const storagePool = validatePath(String(p.storagePool ?? ""), "storagePool");
+  const name = String(p.name ?? "");
+  if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,62}$/.test(name)) throw new Error("Invalid VM name");
+  const bridge = validateBridge(String((p.bridge as string | undefined) ?? "virbr0").trim());
   const mac = (p.mac as string | undefined)?.trim() || undefined;
+  if (mac && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)) throw new Error("Invalid MAC address");
   const vcpus = (p.vcpus as number | undefined) ?? 2;
   const memoryMb = (p.memoryMb as number | undefined) ?? 2048;
-  const arch = (p.arch as string | undefined) ?? "x86_64";
-  const machine = (p.machine as string | undefined) ?? "q35";
+  if (!Number.isInteger(vcpus) || vcpus < 1 || vcpus > 256) throw new Error("Invalid vcpus");
+  if (!Number.isInteger(memoryMb) || memoryMb < 64 || memoryMb > 4194304) throw new Error("Invalid memoryMb");
+  const arch = validateArch(String((p.arch as string | undefined) ?? "x86_64"));
+  const machine = validateMachine(String((p.machine as string | undefined) ?? "q35"));
   const bootDevice = ((p.bootDevice as string | undefined) ?? "hd") as "hd" | "cdrom" | "network";
+  if (!["hd", "cdrom", "network", "fd"].includes(bootDevice)) throw new Error("Invalid boot device");
+  if (p.videoModel !== undefined && !["vga", "virtio", "qxl"].includes(String(p.videoModel))) throw new Error("Invalid video model");
   const qemuAgentEnabled = (p.qemuAgentEnabled as boolean | undefined) ?? true;
   const videoModel = ((p.videoModel as string | undefined) ?? "virtio") as "vga" | "virtio" | "qxl";
   const autostart = (p.autostart as boolean | undefined) ?? false;

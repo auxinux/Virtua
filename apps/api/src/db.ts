@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import * as path from "path";
 import * as fs from "fs";
 import * as argon2 from "argon2";
+import * as crypto from "crypto";
 
 const DATA_DIR = process.env.AUXINUX_DATA_DIR ?? "/var/lib/auxinux";
 const DB_PATH = process.env.AUXINUX_DB ?? path.join(DATA_DIR, "db", "auxinux.sqlite");
@@ -11,6 +12,37 @@ function ensureParentDirectory(filePath: string): void {
 }
 
 let _db: Database.Database | null = null;
+
+/** Root-only file holding the generated first admin password (removed once changed). */
+export const INITIAL_ADMIN_PASSWORD_FILE = path.join(DATA_DIR, "initial-admin-password");
+
+function generateInitialPassword(): string {
+  // 20 chars from an unambiguous alphabet (no 0/O, 1/l/I): ~115 bits.
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  const bytes = crypto.randomBytes(40);
+  let out = "";
+  for (const b of bytes) {
+    if (b >= 224) continue; // 224 = 4 × 56: keep the draw uniform
+    out += alphabet[b % alphabet.length];
+    if (out.length === 20) break;
+  }
+  return out.length === 20 ? out : generateInitialPassword();
+}
+
+function writeInitialAdminPasswordFile(password: string) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(INITIAL_ADMIN_PASSWORD_FILE, `${password}\n`, { mode: 0o600 });
+    fs.chmodSync(INITIAL_ADMIN_PASSWORD_FILE, 0o600);
+  } catch (err) {
+    console.error(`[db] could not write ${INITIAL_ADMIN_PASSWORD_FILE}:`, err);
+  }
+}
+
+/** The first admin chose their own password: the generated one is useless now. */
+export function removeInitialAdminPasswordFile() {
+  try { fs.rmSync(INITIAL_ADMIN_PASSWORD_FILE, { force: true }); } catch { /* ignore */ }
+}
 
 export function getDb(): Database.Database {
   if (_db) return _db;
@@ -613,21 +645,25 @@ function migrate(db: Database.Database) {
   // Create default admin if no users exist.
   // - If AUXINUX_INITIAL_ADMIN_PASSWORD is set (e.g. seeded by the VirtuaOS installer),
   //   use it and skip the "must_change_password" flag — the user already chose it.
-  // - Otherwise fall back to admin/admin123 with must_change_password=1 (forced rotation).
+  // - Otherwise generate a random password (never a well-known default: the web UI
+  //   of a fresh datacenter server is reachable from the Internet), store it in a
+  //   root-only file readable over SSH, and force a change at first login.
   const count = (db.prepare("SELECT COUNT(*) as c FROM users").get() as { c: number }).c;
   if (count === 0) {
     const seededPassword = process.env.AUXINUX_INITIAL_ADMIN_PASSWORD;
-    const initialPassword = seededPassword && seededPassword.length >= 8 ? seededPassword : "admin123";
-    const mustChange = seededPassword ? 0 : 1;
-    argon2.hash(initialPassword).then((hash) => {
+    const seeded = !!seededPassword && seededPassword.length >= 8;
+    const initialPassword = seeded ? seededPassword! : generateInitialPassword();
+    if (!seeded) writeInitialAdminPasswordFile(initialPassword);
+    const hash = argon2.hash(initialPassword);
+    hash.then((h) => {
       db.prepare(`
         INSERT INTO users (username, password_hash, role, display_name, must_change_password)
         VALUES (?, ?, 'ADMIN', 'Administrator', ?)
-      `).run("admin", hash, mustChange);
-      if (seededPassword) {
+      `).run("admin", h, seeded ? 0 : 1);
+      if (seeded) {
         console.log("[db] Default admin created with installer-seeded password");
       } else {
-        console.log("[db] Default admin created: admin / admin123 (please change!)");
+        console.log(`[db] Default admin created: user "admin", random password in ${INITIAL_ADMIN_PASSWORD_FILE} (sudo cat it over SSH; change it at first login)`);
       }
     });
   }

@@ -16,7 +16,10 @@ export interface DatacenterNode {
   displayName?: string | null;
   role: DatacenterNodeRole;
   apiUrl?: string | null;
+  /** Server-side only: never present in API responses (see hasAuthToken). */
   authToken?: string | null;
+  /** Whether a node token is configured. */
+  hasAuthToken?: boolean;
   enabled: boolean;
   isLocal: boolean;
   status: DatacenterNodeStatus;

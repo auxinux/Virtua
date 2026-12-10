@@ -92,6 +92,11 @@ case "$1" in
       echo "  │  It installs Node, Docker, KVM/libvirt, LXC… (several min) │"
       echo "  │                                                            │"
       printf "  │  Watch it:  %-46s │\n" "${watch_hint}"
+      if [ "${MODE}" = "install" ]; then
+      echo "  │                                                            │"
+      echo "  │  First login: user admin, password generated at install:   │"
+      echo "  │    sudo cat /var/lib/auxinuxvirtual/initial-admin-password │"
+      fi
       echo "  └──────────────────────────────────────────────────────────┘"
       echo ""
     else

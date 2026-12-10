@@ -130,7 +130,12 @@ export interface DesktopDeps {
   getTokenSecret: () => string;
   getClientIp: (req: FastifyRequest) => string;
   /** Called after a successful login / pairing (host firewall: exempt the source from bans). */
-  onAuthenticated?: (req: FastifyRequest) => void;
+  onAuthenticated?: (req: FastifyRequest, role: string) => void;
+  /** Seconds this address must wait before trying `username` again (0 = allowed). */
+  loginLockedFor?: (req: FastifyRequest, username: string) => number;
+  /** Failed password from this address (per-address lock, firewall web ban). */
+  onLoginFailed?: (req: FastifyRequest, username: string) => void;
+  onLoginSucceeded?: (req: FastifyRequest, username: string) => void;
   /** RBAC — the SAME functions the web panel uses. */
   hasResourcePermission: (userId: number, role: string, type: DesktopResourceType, name: string, perm: DesktopPerm) => boolean;
   /** Whether this user may create a resource of `type` (quota + policy aware). */
@@ -439,10 +444,12 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     const parsed = DesktopLoginSchema.safeParse(req.body);
     if (!parsed.success) fail(400, "Invalid request");
     const { username, password, deviceName, deviceFingerprint, installationId } = parsed.data;
+    if ((deps.loginLockedFor?.(req, username) ?? 0) > 0) fail(429, "Too many failed attempts from your address. Try again later.");
     const user = getUserByName.get(username) as UserRow | undefined;
     // Constant-ish path: always run a verify to reduce username enumeration timing.
     const ok = user && !user.suspended ? await argon2.verify(user.password_hash, password).catch(() => false) : await argon2.hash("dummy").then(() => false);
     if (!user || user.suspended || !ok) {
+      if (!ok) deps.onLoginFailed?.(req, username);
       audit(user ? { userId: user.id, username } : { username }, req, "desktop.login", { result: "error", details: "bad credentials" });
       fail(401, "Invalid credentials");
     }
@@ -454,7 +461,8 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
     const tokens = issueTokensForDevice(deviceId, user, ip);
     audit({ userId: user.id, username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId}${installationId ? " install=" + installationId : ""}` });
-    deps.onAuthenticated?.(req);
+    deps.onLoginSucceeded?.(req, username);
+    deps.onAuthenticated?.(req, user.role);
     return reply.send(tokens);
   }));
 
@@ -476,7 +484,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
     const tokens = issueTokensForDevice(deviceId, user, ip);
     audit({ userId: user.id, username: user.username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId} via=pair${installationId ? " install=" + installationId : ""}` });
-    deps.onAuthenticated?.(req);
+    deps.onAuthenticated?.(req, user.role);
     return reply.send(tokens);
   }));
 

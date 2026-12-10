@@ -3,6 +3,7 @@ import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { detectSshPorts } from "./firewall";
 
 const execFileAsync = promisify(execFile);
 const LXC_DIR = process.env.LXC_DIR ?? "/var/lib/lxc";
@@ -766,18 +767,21 @@ async function getRebootSafety(): Promise<RebootSafetyReport> {
   // 0.8.16: the default deny lives in the nftables table inet auxinux_virtua
   // (IPv4 + IPv6), no longer in the iptables AUXINUX_INPUT chain.
   const firewall = await execText("nft", ["list", "chain", "inet", "auxinux_virtua", "input"]).catch(() => "");
-  const sshPort = await fs.readFile("/etc/ssh/sshd_config", "utf8")
-    .then((content) => Number(content.match(/^\s*Port\s+(\d+)\s*$/m)?.[1] ?? 22))
-    .catch(() => 22);
+  // Every port sshd really listens on must be accepted (custom port, several
+  // Port lines, ssh.socket) — remote access must survive the reboot.
+  const detected = await detectSshPorts().catch(() => [] as number[]);
+  const sshPorts = detected.length ? detected : [22];
   const firewallEnabled = /policy drop;/.test(firewall);
-  const sshProtected = !firewallEnabled || firewall.includes(`tcp dport ${sshPort} accept comment "virtua:admin:ssh"`);
+  const blocked = firewallEnabled
+    ? sshPorts.filter((port) => !firewall.includes(`tcp dport ${port} accept comment "virtua:admin:ssh:${port}"`))
+    : [];
   checks.push({
     id: "firewall-ssh",
     label: "Firewall SSH protection",
-    ok: sshProtected,
+    ok: blocked.length === 0,
     blocking: true,
     detail: firewallEnabled
-      ? `AuxiNux firewall enabled (nftables, IPv4+IPv6); SSH port ${sshPort} ${sshProtected ? "is allowed" : "is not allowed"}`
+      ? `AuxiNux firewall enabled (nftables, IPv4+IPv6); SSH port(s) ${sshPorts.join(", ")} ${blocked.length ? `— NOT allowed: ${blocked.join(", ")}` : "allowed"}`
       : "AuxiNux firewall is disabled (no default-deny table loaded)",
   });
 

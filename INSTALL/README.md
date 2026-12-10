@@ -92,7 +92,7 @@ sudo bash INSTALL/install.sh
 http://<IP-SERVEUR>:8441
 ```
 
-**Identifiants par défaut :** `admin` / `admin123`
+**Première connexion :** utilisateur `admin`, mot de passe généré aléatoirement à l'installation — lisez-le sur le serveur (SSH) avec `sudo cat /var/lib/auxinuxvirtual/initial-admin-password` ; il doit être changé à la première connexion (le fichier est alors supprimé). Perdu ? `sudo virtua admin reset admin`.
 > Changez le mot de passe immédiatement à la première connexion !
 
 ---

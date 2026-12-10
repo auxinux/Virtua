@@ -62,6 +62,10 @@ export interface FirewallStatus {
   families: Array<"ipv4" | "ipv6">;
   protectedPorts: FirewallPort[];
   sshPort: number;
+  /** Every SSH port kept open (configured + detected from sshd). */
+  sshPorts: number[];
+  /** Ports sshd really listens on right now. */
+  detectedSshPorts: number[];
   protectSsh: boolean;
   trustedInterfaces: string[];
   guestBridges: string[];
@@ -91,7 +95,8 @@ export interface FirewallProtectionStatus {
   active: boolean;
   bruteforcePerMinute: number;
   floodPerMinute: number;
-  scanPortsPerMinute: number;
+  sshFailuresBeforeBan: number;
+  webFailuresBeforeBan: number;
   banSeconds: number;
   trustedSources: string[];
   autoTrustLoginDays: number;
@@ -103,13 +108,16 @@ export interface FirewallProtectionStatus {
   droppedBanned: number;
   droppedBruteforce: number;
   droppedFlood: number;
-  scanBans: number;
+  /** The sshd journal is being followed (failed SSH logins → SSH-only bans). */
+  sshGuardActive: boolean;
 }
 
 export interface FirewallBanEntry {
   /** IPv4 address, or IPv6 /64 prefix. */
   ip: string;
   family: "ipv4" | "ipv6";
+  /** Bans only: every port, SSH only, or the web UI only. */
+  scope?: "all" | "ssh" | "web";
   expiresInSec: number;
 }
 

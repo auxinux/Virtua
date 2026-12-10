@@ -12,6 +12,24 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.8.18",
+      items: fr
+        ? [
+            "Correctif de sécurité (audit complet) : console root de l'hôte, jeton de nœud et secrets, Docker Compose, configuration LXC, restauration de sauvegarde, disques de VM existants, plantage par WebSocket — tous corrigés. Mettez à jour tous vos hôtes.",
+            "Accès distant garanti : SSH et l'interface web ne sont jamais limités ni bannis sur simple trafic. Un bannissement ne vient que d'échecs de connexion et ne ferme qu'une porte : trop d'échecs SSH → SSH fermé pour cette IP, le web reste ouvert ; trop d'échecs web → web fermé, SSH reste ouvert.",
+            "Port SSH personnalisé détecté et toujours ouvert, même s'il change. Le verrouillage après des mots de passe erronés ne vise plus que l'adresse fautive, plus tout le compte.",
+            "Nouvelle installation : plus de admin/admin123. Le mot de passe initial est aléatoire, à lire en SSH : sudo cat /var/lib/auxinuxvirtual/initial-admin-password.",
+            "Corrigé : « supprimer la VM sans ses disques » supprimait les disques ; un runner indisponible pouvait effacer propriétaires et ACL ; apt purge supprimait les disques des VM ; la mise à jour se relançait à chaque redémarrage.",
+          ]
+        : [
+            "Security fix (full audit): host root console, node token and secrets, Docker Compose, LXC config, backup restore, existing VM disks, WebSocket crash — all fixed. Update every host.",
+            "Remote access guaranteed: SSH and the web UI are never rate-limited or banned on traffic alone. Bans only come from failed logins and close one door: too many SSH failures → SSH closed for that IP, the web stays open; too many web failures → web closed, SSH stays open.",
+            "Custom SSH port detected and always open, even when it changes. The lock after wrong passwords now targets the failing address only, not the whole account.",
+            "Fresh install: no more admin/admin123. The initial password is random, read it over SSH: sudo cat /var/lib/auxinuxvirtual/initial-admin-password.",
+            "Fixed: \"delete the VM but keep its disks\" deleted the disks; an unavailable runner could wipe owners and ACLs; apt purge deleted VM disks; the update re-ran at every reboot.",
+          ],
+    },
+    {
       v: "0.8.17",
       items: fr
         ? [

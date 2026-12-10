@@ -1,6 +1,7 @@
 import Fastify, { FastifyRequest, FastifyReply } from "fastify";
 import fastifyCookie from "@fastify/cookie";
 import fastifySession from "@fastify/session";
+import { BoundedSessionStore } from "./sessionStore.js";
 import fastifyCsrf from "@fastify/csrf-protection";
 import fastifyRateLimit from "@fastify/rate-limit";
 import fastifyMultipart from "@fastify/multipart";
@@ -152,6 +153,25 @@ interface VdmBackupItemRow {
   created_at: string;
 }
 
+// A stray error must not take the panel down (on a remote-only server it is
+// the way in). A burst of them means a corrupted state: exit so that systemd
+// (Restart=on-failure) starts a clean process.
+{
+  let recentErrors: number[] = [];
+  const onUncaught = (kind: string) => (err: unknown) => {
+    console.error(`[vdm] ${kind}:`, err);
+    const now = Date.now();
+    recentErrors = recentErrors.filter((t) => now - t < 60_000);
+    recentErrors.push(now);
+    if (recentErrors.length > 20) {
+      console.error("[vdm] too many uncaught errors in a minute — exiting for a clean restart");
+      process.exit(1);
+    }
+  };
+  process.on("uncaughtException", onUncaught("uncaught exception"));
+  process.on("unhandledRejection", onUncaught("unhandled rejection"));
+}
+
 const app = Fastify({ logger: { level: "info" }, trustProxy: process.env.AUXINUX_VDM_TRUST_PROXY === "1" });
 const db = getDb();
 const INSTANCE_ID = process.env.AUXINUX_VDM_INSTANCE_ID?.trim() || randomUUID();
@@ -182,6 +202,8 @@ await app.register(fastifySession, {
     maxAge: 8 * 60 * 60 * 1000, // 8 hours
   },
   saveUninitialized: false,
+  // Bounded, expiring store (the default MemoryStore grows without limit).
+  store: new BoundedSessionStore(),
 });
 await app.register(fastifyCsrf, { sessionPlugin: "@fastify/session" });
 await app.register(fastifyRateLimit, { global: true, max: 300, timeWindow: "1 minute" });
@@ -3951,6 +3973,17 @@ function bridgeConsole(clientWs: WebSocket, node: VdmNodeRow, ticket: VdmConsole
 }
 
 app.server.on("upgrade", (req: IncomingMessage, socket: Socket, head: Buffer) => {
+  // Unauthenticated input: a bad URL or a socket error must never crash the VDM.
+  socket.on("error", () => { /* client went away */ });
+  try {
+    routeConsoleUpgrade(req, socket, head);
+  } catch (err) {
+    app.log.warn({ err }, "rejected websocket upgrade");
+    socket.destroy();
+  }
+});
+
+function routeConsoleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer) {
   const parsed = new URL(req.url ?? "/", "http://localhost");
   if (parsed.pathname !== "/api/vdm/ws/console") { socket.destroy(); return; }
   const ticket = consumeConsoleTicket(parsed.searchParams.get("ticket"));
@@ -3958,7 +3991,7 @@ app.server.on("upgrade", (req: IncomingMessage, socket: Socket, head: Buffer) =>
   const node = getNode(ticket.node);
   if (!node || !node.enabled) { socket.destroy(); return; }
   consoleWss.handleUpgrade(req, socket, head, (clientWs) => bridgeConsole(clientWs, node, ticket));
-});
+}
 
 // ── Start ─────────────────────────────────────────────────────────────────
 await app.listen({ port: PORT, host: "0.0.0.0" });

@@ -1736,9 +1736,14 @@ write_env_file() {
     local env_vm_disks_dir="${existing_vm_disks_dir:-${env_data_dir}/images/vm-disks}"
     local env_node_env="${existing_node_env:-production}"
 
+    # Keys this function does not manage (AUXINUX_TRUST_PROXY, a VirtuaOS-seeded
+    # AUXINUX_INITIAL_ADMIN_PASSWORD, admin additions...) are carried over as-is.
+    local managed_keys="AUXINUX_PORT|AUXINUX_DATA_DIR|AUXINUX_RUNNER_SOCK|AUXINUX_SESSION_SECRET|AUXINUX_MAX_URL_DOWNLOADS|QEMU_ISOS_DIR|LXC_TEMPLATES_DIR|DOCKER_ARCHIVES_DIR|VM_DISKS_DIR|NODE_ENV"
+    local extra_lines=""
     if [[ -f "$env_file" ]]; then
         info "Updating existing .env file"
         backup_file_if_exists "$env_file"
+        extra_lines="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env_file" | grep -Ev "^(${managed_keys})=" || true)"
     else
         info "Creating .env file"
     fi
@@ -1756,6 +1761,9 @@ DOCKER_ARCHIVES_DIR=${env_docker_archives_dir}
 VM_DISKS_DIR=${env_vm_disks_dir}
 NODE_ENV=${env_node_env}
 EOF
+    if [[ -n "$extra_lines" ]]; then
+        printf '%s\n' "$extra_lines" >> "$env_file"
+    fi
     chmod 0600 "$env_file"
 }
 
@@ -1927,7 +1935,18 @@ final_summary() {
     echo ""
     echo -e "  ${BOLD}Web interface${NC}  : http://${server_ip}:${AUXINUX_PORT}"
     echo -e "  ${BOLD}HTTPS (SSL)${NC}    : https://${server_ip}  (configurable via Paramètres → SSL)"
-    echo -e "  ${BOLD}Credentials${NC}    : admin / admin123"
+    local data_dir initial_pw_file
+    data_dir="$(read_env_value "$INSTALL_DIR/apps/api/.env" "AUXINUX_DATA_DIR")"
+    initial_pw_file="${data_dir:-$AUXINUX_DATA_DIR}/initial-admin-password"
+    # Fresh install: the API generates the first admin password at its first start.
+    if [[ "$MODE" == "install" ]]; then
+        for _ in $(seq 1 15); do [[ -f "$initial_pw_file" ]] && break; sleep 1; done
+    fi
+    if [[ -f "$initial_pw_file" ]]; then
+        echo -e "  ${BOLD}Credentials${NC}    : user admin, password: ${BOLD}sudo cat ${initial_pw_file}${NC} (change it at first login)"
+    else
+        echo -e "  ${BOLD}Credentials${NC}    : your existing accounts (forgotten? sudo virtua admin reset admin)"
+    fi
     echo -e "  ${BOLD}Docker${NC}         : $(docker --version 2>/dev/null || echo missing)"
     echo -e "  ${BOLD}Compose${NC}        : $(docker compose version 2>/dev/null | head -1 || echo missing)"
     echo -e "  ${BOLD}Node.js${NC}        : $(node --version 2>/dev/null || echo missing)"

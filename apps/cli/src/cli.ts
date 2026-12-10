@@ -746,7 +746,8 @@ async function resetAdminPassword(username: string) {
       ));
     }
     const hash = await argon2.hash(password);
-    db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?").run(hash, row.id);
+    // Recovery path from SSH/console: also lift a suspension and any lockout.
+    db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1, suspended = 0, failed_login_count = 0, failed_login_window_start = NULL, locked_until = NULL WHERE id = ?").run(hash, row.id);
     console.log(pc.green(L(
       `Password for "${target}" reset. It must be changed at next login.`,
       `Mot de passe de "${target}" réinitialisé. Il devra être changé à la prochaine connexion.`,
@@ -1340,16 +1341,18 @@ async function handleFirewallCommand(args: string[]) {
   const ttl = (sec: number) => sec >= 86400 ? `${Math.floor(sec / 86400)}d${Math.floor((sec % 86400) / 3600)}h` : sec >= 3600 ? `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m` : `${Math.ceil(sec / 60)}m`;
   switch (action) {
     case "": case "status": {
-      const st = await callRunner<{ enabled: boolean; inSync: boolean; sshPort: number; protectedPorts: Array<{ port: number; protocol: string; label: string }>; protection?: Record<string, unknown>; warnings: string[] }>("network_firewall_status");
+      const st = await callRunner<{ enabled: boolean; inSync: boolean; sshPort: number; sshPorts?: number[]; protectedPorts: Array<{ port: number; protocol: string; label: string }>; protection?: Record<string, unknown>; warnings: string[] }>("network_firewall_status");
       kv(L("Enforced", "Appliqué"), st.enabled ? pc.green("yes (default deny)") : pc.red("no"));
       kv(L("In sync", "Synchronisé"), st.inSync ? pc.green("yes") : pc.yellow("no"));
       kv(L("Always allowed", "Toujours autorisé"), st.protectedPorts.map((p) => `${p.port}/${p.protocol}`).join(", "));
+      kv(L("SSH ports", "Ports SSH"), (st.sshPorts ?? [st.sshPort]).join(", "));
       const p = st.protection ?? {};
       kv(L("Abuse protection", "Protection anti-abus"), p.active ? pc.green(L("active", "active")) : pc.dim(L("inactive", "inactive")));
       if (p.active) {
         kv(L("Banned now", "Bannies"), String(p.bannedCount ?? 0));
         kv(L("Exempted logins", "Connexions exemptées"), String(p.loginTrustedCount ?? 0));
-        kv(L("Thresholds", "Seuils"), `brute ${p.bruteforcePerMinute}/min (${p.sensitivePorts}), flood ${p.floodPerMinute}/min, scan ${p.scanPortsPerMinute} ports/min, ban ${Math.round(Number(p.banSeconds ?? 0) / 60)} min`);
+        kv(L("Thresholds", "Seuils"), `SSH ${p.sshFailuresBeforeBan} ${L("failed logins", "échecs")} → ${L("SSH-only ban", "ban SSH seul")} (${L("watch", "surveillance")} ${p.sshGuardActive ? "on" : "off"}), RDP ${p.bruteforcePerMinute}/min (${p.sensitivePorts}), ${L("other ports", "autres ports")} ${p.floodPerMinute}/min, ban ${Math.round(Number(p.banSeconds ?? 0) / 60)} min`);
+        console.log(pc.dim(L("  SSH and the web UI are never rate-limited; bans on them come only from failed logins.", "  SSH et l'interface web ne sont jamais limités ; leurs bans viennent uniquement d'échecs de connexion.")));
       }
       for (const w of st.warnings) console.log(pc.yellow(`  ⚠ ${w}`));
       return;
@@ -1358,7 +1361,7 @@ async function handleFirewallCommand(args: string[]) {
       const b = await callRunner<{ active: boolean; banned: Entry[]; loginTrusted: Entry[] }>("network_firewall_bans");
       if (!b.active) { console.log(pc.dim(L("Abuse protection is not active.", "La protection anti-abus n'est pas active."))); return; }
       console.log(pc.bold(L(`Banned (${b.banned.length})`, `Bannies (${b.banned.length})`)));
-      for (const e of b.banned) console.log(`  ${e.ip.padEnd(40)} ${pc.dim(ttl(e.expiresInSec))}`);
+      for (const e of b.banned as Array<Entry & { scope?: string }>) console.log(`  ${e.ip.padEnd(40)} ${(e.scope ?? "all").padEnd(4)} ${pc.dim(ttl(e.expiresInSec))}`);
       console.log(pc.bold(L(`Exempted after login (${b.loginTrusted.length})`, `Exemptées après connexion (${b.loginTrusted.length})`)));
       for (const e of b.loginTrusted) console.log(`  ${e.ip.padEnd(40)} ${pc.dim(ttl(e.expiresInSec))}`);
       return;

@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { apiPost } from "../api/client";
+import { apiGet, apiPost } from "../api/client";
 import i18n, { changeAppLanguage, getAvailableLanguages, type UiLanguage } from "../i18n";
 import auxinuxLogo from "../assets/logo-AuxiNux.png";
 
@@ -20,6 +20,14 @@ export default function Login() {
     queryKey: ["ui", "languages"],
     queryFn: () => getAvailableLanguages(),
     staleTime: 5 * 60 * 1000,
+  });
+
+  // Fresh install: tell where the generated first password is (read it over SSH).
+  const { data: firstLogin } = useQuery<{ initialPasswordFile: string | null; username: string | null }>({
+    queryKey: ["auth", "first-login"],
+    queryFn: () => apiGet("/api/auth/first-login"),
+    staleTime: 60_000,
+    retry: false,
   });
 
   const completeLogin = (data: { user: { mustChangePassword: boolean } }) => {
@@ -126,6 +134,13 @@ export default function Login() {
               {error && (
                 <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-sm text-red-400">
                   {error}
+                </div>
+              )}
+
+              {firstLogin?.initialPasswordFile && (
+                <div className="rounded border border-blue-800 bg-blue-900/20 px-3 py-2 text-xs text-blue-300 space-y-1">
+                  <div>{t("auth.firstLoginHint", { username: firstLogin.username ?? "admin" })}</div>
+                  <div className="font-mono text-text-200 break-all">sudo cat {firstLogin.initialPasswordFile}</div>
                 </div>
               )}
 

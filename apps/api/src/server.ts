@@ -1,4 +1,6 @@
 import Fastify, { FastifyRequest, FastifyReply } from "fastify";
+import { LoginGuard } from "./loginGuard.js";
+import { BoundedSessionStore } from "./sessionStore.js";
 import fastifyCookie from "@fastify/cookie";
 import fastifySession from "@fastify/session";
 import fastifyCsrf from "@fastify/csrf-protection";
@@ -22,6 +24,8 @@ import * as pty from "node-pty";
 import {
   getDb, auditLog, securityLog, startAuditLogPruner,
   getGuestCrashPolicy, setGuestCrashPolicy,
+  INITIAL_ADMIN_PASSWORD_FILE,
+  removeInitialAdminPasswordFile,
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { callRunner, type RunnerProgress } from "./runnerClient.js";
@@ -55,7 +59,7 @@ import {
   LoginSchema, CreateUserSchema, UpdateUserSchema, UpdateUserLimitsSchema, validatePassword,
   AttachFloppySchema, FLOPPY_MAX_BYTES, isFloppyFilename, validateFloppyImage, archSupportsFloppy,
   hardwareChoicesForArch, machineFamily, type NetworkModel,
-  CreateVmSchema, UpdateVmConfigSchema, AttachDiskSchema, AttachNetworkSchema, UpdateNetworkSchema, CreateSnapshotSchema, BackupVmSchema,
+  CreateVmSchema, RestoreBackupSchema, UpdateVmConfigSchema, AttachDiskSchema, AttachNetworkSchema, UpdateNetworkSchema, CreateSnapshotSchema, BackupVmSchema,
   UsbDeviceAssignmentSchema, PartitionDiskSchema,
   CreateLxcSchema, UpdateLxcConfigSchema, BackupLxcSchema, LxcNicSchema, GpuDeviceAssignmentSchema, DockerConnectNetworkSchema,
   RunDockerSchema, CreateDockerNetworkSchema, UpdateDockerConfigSchema, ComposeDeploySchema,
@@ -365,9 +369,31 @@ if (tlsOptions) {
   console.log("[ssl] TLS certificate found — starting in HTTPS mode");
 }
 
+// A stray error must not take the panel down (on a remote-only server it is
+// the way in). A burst of them means a corrupted state: exit so that systemd
+// (Restart=on-failure) starts a clean process.
+{
+  let recentErrors: number[] = [];
+  const onUncaught = (kind: string) => (err: unknown) => {
+    console.error(`[api] ${kind}:`, err);
+    const now = Date.now();
+    recentErrors = recentErrors.filter((t) => now - t < 60_000);
+    recentErrors.push(now);
+    if (recentErrors.length > 20) {
+      console.error("[api] too many uncaught errors in a minute — exiting for a clean restart");
+      process.exit(1);
+    }
+  };
+  process.on("uncaughtException", onUncaught("uncaught exception"));
+  process.on("unhandledRejection", onUncaught("unhandled rejection"));
+}
+
 const app = Fastify({
   logger: { level: "info" },
-  trustProxy: true,
+  // Only a reverse proxy on this host may set the client address. With `true`,
+  // any client could send X-Forwarded-For and dodge the login rate limits.
+  // A proxy on another machine: AUXINUX_TRUST_PROXY=<its address or CIDR>.
+  trustProxy: process.env.AUXINUX_TRUST_PROXY?.trim() || "loopback",
   ...(tlsOptions ? { https: tlsOptions } : {}),
 });
 // Keep binary migration uploads as streams; never buffer VM/LXC/Docker images
@@ -794,6 +820,36 @@ async function prepareDockerRunPayload(input: RunDockerInput): Promise<RunDocker
   return { ...input, storagePool, volumes };
 }
 
+/** ?deleteDisks= from a query string: only an explicit false/0/no keeps the disks (default: delete). */
+function parseDeleteDisksQuery(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return true;
+  if (typeof value === "boolean") return value;
+  return !/^(false|0|no|off)$/i.test(String(value).trim());
+}
+
+/**
+ * An existing disk for a new VM must be a VM disk image inside a storage pool
+ * (or the managed VM disk folders), and not already used by another machine.
+ * The runner chowns that file to libvirt-qemu and deletes it with the VM: an
+ * arbitrary path (/etc/sudoers, another user's disk…) was a root-level bug.
+ */
+async function resolveExistingVmDiskPath(rawPath: string): Promise<string> {
+  const fail = (message: string, statusCode = 400) => { throw Object.assign(new Error(message), { statusCode }); };
+  if (!path.isAbsolute(rawPath)) fail("existingPath must be an absolute path");
+  const real = await fs.promises.realpath(rawPath).catch(() => null);
+  if (!real) return fail("Existing disk not found", 404);
+  const stat = await fs.promises.stat(real).catch(() => null);
+  if (!stat?.isFile()) fail("Existing disk must be a regular disk image file");
+  if (!isAllowedManagedFile(path.basename(real), "vm_disk")) fail("Unsupported disk image extension");
+  const poolRows = db.prepare("SELECT path FROM storage_pools WHERE enabled = 1").all() as Array<{ path: string }>;
+  const roots = [...poolRows.map((row) => row.path), VM_DISKS_DIR, "/var/lib/libvirt/images"];
+  const realRoots = await Promise.all(roots.map((root) => fs.promises.realpath(root).catch(() => null)));
+  const inside = realRoots.some((root) => !!root && (real.startsWith(`${root}/`)));
+  if (!inside) fail("Existing disk must be inside a storage pool");
+  if ((await listAttachedVmDiskSources()).has(real)) fail("This VM disk is already attached to a machine", 409);
+  return real;
+}
+
 async function prepareVmCreatePayload(input: CreateVmInput) {
   let poolPath: string | undefined;
   if (input.diskGb && input.existingPath) {
@@ -809,9 +865,11 @@ async function prepareVmCreatePayload(input: CreateVmInput) {
   } else if (input.diskGb && !input.storagePool) {
     throw Object.assign(new Error("storagePool is required when diskGb is specified"), { statusCode: 400 });
   }
+  const existingPath = input.existingPath ? await resolveExistingVmDiskPath(input.existingPath) : undefined;
 
   return {
     ...input,
+    existingPath,
     storagePool: poolPath,
     isoFile: input.isoFile ? await resolveManagedIsoPath(input.isoFile) : undefined,
     floppyFile: input.floppyFile ? await resolveManagedFloppyPath(input.floppyFile) : undefined,
@@ -833,17 +891,40 @@ async function prepareLxcCreatePayload<T extends { storagePool?: string }>(input
   return { ...input, storagePool: pool.path };
 }
 
+/**
+ * Secrets stored in the settings table never go to a browser (the node token is
+ * root on this node; the Desktop signing secret mints sessions). They are set
+ * through their dedicated routes, never through the generic settings PUT.
+ */
+const SECRET_SETTING_KEYS = new Set(["datacenter.nodeAuthToken", "desktop.tokenSecret", "mfa.smtp.pass", "mfa.twilio.authToken"]);
+const isSecretSettingKey = (key: string) => SECRET_SETTING_KEYS.has(key) || /(password|secret|token|privatekey)$/i.test(key);
+
+function readPublicSettings(): Record<string, string> {
+  const rows = db.prepare("SELECT key, value FROM settings").all() as Array<{ key: string; value: string }>;
+  return Object.fromEntries(rows.filter((r) => !isSecretSettingKey(r.key)).map((r) => [r.key, r.value]));
+}
+
+function writeGenericSettings(body: unknown) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid settings"), { statusCode: 400 });
+  const insert = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+  for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+    if (isSecretSettingKey(key)) continue;
+    if (typeof value !== "string" || key.length > 200 || value.length > 100_000) continue;
+    insert.run(key, value);
+  }
+}
+
 function mapDatacenterNodeRow(row: DatacenterNodeRow): DatacenterNode {
   let status: DatacenterNode["status"] = row.is_local ? "local" : "unknown";
   if (!row.is_local && row.last_seen_at) {
     status = (Date.now() - new Date(row.last_seen_at).getTime()) < 90_000 ? "online" : "offline";
   }
-  return {
+  const node: DatacenterNode = {
     name: row.name,
     displayName: row.display_name,
     role: row.role,
     apiUrl: row.api_url,
-    authToken: row.auth_token,
+    hasAuthToken: !!row.auth_token,
     enabled: !!row.enabled,
     isLocal: !!row.is_local,
     status,
@@ -852,6 +933,11 @@ function mapDatacenterNodeRow(row: DatacenterNodeRow): DatacenterNode {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+  // The node token is root-equivalent on that node (every /api/internal route):
+  // usable by the server code, but never serialized into an API response
+  // (non-enumerable: JSON.stringify and object spreads leave it out).
+  Object.defineProperty(node, "authToken", { value: row.auth_token, enumerable: false, writable: true, configurable: true });
+  return node;
 }
 
 function listDatacenterNodes(): DatacenterNode[] {
@@ -1017,6 +1103,7 @@ await app.register(fastifySession, {
     maxAge: 8 * 60 * 60 * 1000,
   },
   saveUninitialized: false,
+  store: new BoundedSessionStore(),
 });
 await app.register(fastifyCsrf, { sessionPlugin: "@fastify/session" });
 // The panel drives every VM/LXC/Docker action on this host: never let it be
@@ -1346,19 +1433,25 @@ function listResourceCatalog() {
 }
 
 async function reconcileResourceMetadata() {
+  // A failed listing (runner restarting, libvirtd/docker down…) is NOT "no
+  // machines": treating it as empty wiped owners, ACLs and firewall rules of
+  // every machine. Skip a type whose listing failed or does not look sane.
+  const list = <T,>(action: string) => callRunner<T[]>(action).then((rows) => (Array.isArray(rows) ? rows : null)).catch(() => null);
   const [systemVms, systemLxc, systemDocker] = await Promise.all([
-    callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []),
-    callRunner<Array<{ name: string }>>("lxc_containers").catch(() => []),
-    callRunner<Array<{ id: string }>>("docker_containers").catch(() => []),
+    list<{ name: string }>("qemu_vms"),
+    list<{ name: string }>("lxc_containers"),
+    list<{ id: string }>("docker_containers"),
   ]);
 
-  const vmNames = new Set(systemVms.map((vm) => vm.name));
-  const lxcNames = new Set(systemLxc.map((ct) => ct.name));
-  const dockerIds = new Set(systemDocker.map((ct) => ct.id));
+  const vmNames = new Set((systemVms ?? []).map((vm) => vm.name));
+  const lxcNames = new Set((systemLxc ?? []).map((ct) => ct.name));
+  const dockerIds = new Set((systemDocker ?? []).map((ct) => ct.id));
 
-  const dbVmNames = db.prepare("SELECT vm_name FROM qemu_vms").all() as Array<{ vm_name: string }>;
-  const dbLxcNames = db.prepare("SELECT container_name FROM lxc_containers").all() as Array<{ container_name: string }>;
-  const dbDockerIds = db.prepare("SELECT container_id FROM docker_containers").all() as Array<{ container_id: string }>;
+  // Only rows of THIS node: the local runner cannot see other nodes' machines.
+  const localNode = getLocalNodeName();
+  const dbVmNames = systemVms ? db.prepare("SELECT vm_name FROM qemu_vms WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ vm_name: string }> : [];
+  const dbLxcNames = systemLxc ? db.prepare("SELECT container_name FROM lxc_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_name: string }> : [];
+  const dbDockerIds = systemDocker ? db.prepare("SELECT container_id FROM docker_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_id: string }> : [];
 
   let changed = false;
 
@@ -1771,7 +1864,8 @@ async function buildDatacenterSummary(): Promise<DatacenterSummary> {
 }
 
 function getClientIp(req: FastifyRequest): string {
-  return (req.headers["x-forwarded-for"] as string)?.split(",")[0] ?? req.ip ?? "unknown";
+  // req.ip honours X-Forwarded-For only from trusted proxies (see trustProxy).
+  return req.ip ?? "unknown";
 }
 
 function issueWsTicket(kind: ConsoleTicketKind, userId: number, target?: string, initialCommand?: string, proxyNode?: string, context?: Partial<Pick<ConsoleTicket, "deviceId" | "resourceType" | "resourceNode" | "resourceName" | "mode">>) {
@@ -3849,7 +3943,10 @@ interface FirewallProtectionSettings {
   enabled: boolean;
   bruteforcePerMinute: number;
   floodPerMinute: number;
-  scanPortsPerMinute: number;
+  /** Failed SSH logins (sshd journal) within 10 min before an SSH-only ban (0 = off). */
+  sshFailuresBeforeBan: number;
+  /** Failed web/Desktop logins from one address within 1 h before a web-only ban (0 = off). */
+  webFailuresBeforeBan: number;
   banSeconds: number;
   trustedSources: string[];
   /** A successful login exempts its source from bans for N days (0 = off). */
@@ -3860,7 +3957,8 @@ const DEFAULT_FIREWALL_PROTECTION: FirewallProtectionSettings = {
   enabled: true,
   bruteforcePerMinute: 15,
   floodPerMinute: 300,
-  scanPortsPerMinute: 15,
+  sshFailuresBeforeBan: 5,
+  webFailuresBeforeBan: 10,
   banSeconds: 3600,
   trustedSources: [],
   autoTrustLoginDays: 7,
@@ -3870,7 +3968,10 @@ function firewallProtection(): FirewallProtectionSettings {
   const raw = readSettingRaw("firewall.protection");
   if (!raw) return { ...DEFAULT_FIREWALL_PROTECTION };
   try {
-    return { ...DEFAULT_FIREWALL_PROTECTION, ...(JSON.parse(raw) as Partial<FirewallProtectionSettings>) };
+    const stored = JSON.parse(raw) as Partial<FirewallProtectionSettings> & { scanPortsPerMinute?: unknown };
+    // 0.8.17 stored a port-scan threshold: scan bans were removed (spoofable).
+    delete stored.scanPortsPerMinute;
+    return { ...DEFAULT_FIREWALL_PROTECTION, ...stored };
   } catch {
     return { ...DEFAULT_FIREWALL_PROTECTION };
   }
@@ -3908,9 +4009,14 @@ function ipInSources(ip: string, sources: string[]): boolean {
   return list.check(ip, family);
 }
 
-/** After a successful login: never ban the address the user just proved to be theirs. */
-async function trustAuthenticatedSource(req: FastifyRequest) {
+/**
+ * After a successful ADMIN login: never ban the address the admin just proved
+ * to be theirs. Other roles get no firewall exemption (a regular account must
+ * not be able to shield an address from bans).
+ */
+async function trustAuthenticatedSource(req: FastifyRequest, role: string | undefined) {
   try {
+    if (role !== "ADMIN") return;
     const p = firewallProtection();
     if (!getBooleanSetting("firewall.enabled", false) || !p.enabled || p.autoTrustLoginDays <= 0) return;
     const ip = firewallPeerIp(req);
@@ -3926,13 +4032,17 @@ async function syncFirewallState(opts: { changeId?: string; confirmTimeoutSec?: 
     if (!opts.changeId) reconcileFirewallPending();
     const enabled = getBooleanSetting("firewall.enabled", false);
     const protectSsh = getBooleanSetting("firewall.protectSsh", true);
-    const status = await callRunner<{ sshPort?: number }>("network_firewall_status").catch(() => ({ sshPort: 22 }));
+    // SSH ports: the runner always adds the ports sshd really listens on
+    // (sshd -T / ss / ssh.socket) — never guess "22" here: on a server with a
+    // custom SSH port that guess would close the only remote console.
+    const status = await callRunner<{ sshPorts?: number[]; detectedSshPorts?: number[] }>("network_firewall_status").catch(() => null);
+    const sshPorts = status?.detectedSshPorts?.length ? status.detectedSshPorts : status?.sshPorts;
     const effectiveRules = await listEffectiveFirewallRules();
     const result = await callRunner<{ pendingConfirm?: { changeId: string; expiresAt: string } }>("network_firewall_apply", {
       enabled,
       protectSsh,
       apiPort: PORT,
-      sshPort: status.sshPort ?? 22,
+      ...(sshPorts?.length ? { sshPorts } : {}),
       webPorts: firewallWebPorts(),
       trustedInterfaces: firewallTrustedInterfaces(),
       protection: firewallProtection(),
@@ -4849,28 +4959,43 @@ app.get("/api/auth/csrf", async (req, reply) => {
   return { token };
 });
 
-// Account lockout policy: too many failed attempts within FAILED_WINDOW_MS triggers
-// a lock for LOCKOUT_DURATION_MS. This complements per-IP rate limiting and protects
-// individual accounts targeted from rotating IPs.
-const FAILED_ATTEMPTS_THRESHOLD = 10;
-const FAILED_WINDOW_MS = 60 * 60 * 1000; // 1 hour
-const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+// Failed logins: lock (account, address) pairs — never a whole account, so a
+// stranger cannot lock the admin out of a remote-only server — and past the
+// threshold close the web ports to that address in the host firewall (SSH
+// stays open to it; see loginGuard.ts).
+const loginGuard = new LoginGuard();
 
-function recordFailedLogin(userId: number, now: Date) {
-  const row = db.prepare("SELECT failed_login_count, failed_login_window_start FROM users WHERE id = ?").get(userId) as { failed_login_count: number; failed_login_window_start: string | null } | undefined;
-  if (!row) return;
-  const windowStart = row.failed_login_window_start ? new Date(row.failed_login_window_start) : null;
-  const inWindow = windowStart && (now.getTime() - windowStart.getTime() < FAILED_WINDOW_MS);
-  const nextCount = inWindow ? row.failed_login_count + 1 : 1;
-  const nextWindowStart = inWindow ? row.failed_login_window_start : now.toISOString();
-  const lockedUntil = nextCount >= FAILED_ATTEMPTS_THRESHOLD ? new Date(now.getTime() + LOCKOUT_DURATION_MS).toISOString() : null;
-  db.prepare("UPDATE users SET failed_login_count = ?, failed_login_window_start = ?, locked_until = COALESCE(?, locked_until) WHERE id = ?")
-    .run(nextCount, nextWindowStart, lockedUntil, userId);
+function loginAddress(req: FastifyRequest): string {
+  return firewallPeerIp(req) ?? req.ip ?? "unknown";
 }
 
-function clearFailedLogin(userId: number) {
-  db.prepare("UPDATE users SET failed_login_count = 0, failed_login_window_start = NULL, locked_until = NULL WHERE id = ?").run(userId);
+function recordLoginFailure(req: FastifyRequest, username: string) {
+  const address = loginAddress(req);
+  const p = firewallProtection();
+  const webBanAt = getBooleanSetting("firewall.enabled", false) && p.enabled ? p.webFailuresBeforeBan : 0;
+  const { banAddress } = loginGuard.recordFailure(username, address, webBanAt);
+  if (banAddress && net.isIP(address)) {
+    callRunner<{ skipped?: string }>("network_firewall_evidence_ban", { ip: address, scope: "web" })
+      .then((result) => {
+        if (result?.skipped) return;
+        securityLog(db, { userId: null, username: "system", ip: address, action: "firewall.ban.web", result: "success", details: `${webBanAt} failed logins` });
+      })
+      .catch((err) => app.log.warn({ err }, "firewall: web ban failed"));
+  }
 }
+
+function recordLoginSuccess(req: FastifyRequest, username: string, userId: number) {
+  loginGuard.recordSuccess(username, loginAddress(req));
+  // Legacy account-wide lock columns (≤ 0.8.17): keep them cleared.
+  db.prepare("UPDATE users SET failed_login_count = 0, failed_login_window_start = NULL, locked_until = NULL WHERE id = ? AND (failed_login_count != 0 OR locked_until IS NOT NULL)").run(userId);
+}
+
+// Login page hint for a fresh install: where the generated first password is
+// (a path only — the password itself never leaves the server except over SSH).
+app.get("/api/auth/first-login", async () => {
+  const pending = fs.existsSync(INITIAL_ADMIN_PASSWORD_FILE);
+  return { initialPasswordFile: pending ? INITIAL_ADMIN_PASSWORD_FILE : null, username: pending ? "admin" : null };
+});
 
 app.post("/api/auth/login", {
   config: { rateLimit: { max: 5, timeWindow: 15 * 60 * 1000 } },
@@ -4879,26 +5004,23 @@ app.post("/api/auth/login", {
   if (!body.success) return reply.status(400).send({ error: "Invalid input" });
   const { username, password } = body.data;
 
-  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as { id: number; username: string; password_hash: string; role: string; suspended: number; must_change_password: number; locked_until: string | null } | undefined;
+  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as { id: number; username: string; password_hash: string; role: string; suspended: number; must_change_password: number } | undefined;
 
-  if (user?.locked_until) {
-    const lockedUntil = new Date(user.locked_until);
-    if (lockedUntil.getTime() > Date.now()) {
-      const retryAfterSec = Math.ceil((lockedUntil.getTime() - Date.now()) / 1000);
-      securityLog(db, { userId: user.id, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Account locked" });
-      reply.header("Retry-After", String(retryAfterSec));
-      return reply.status(423).send({ error: "Account temporarily locked. Try again later.", retryAfterSec });
-    }
+  const retryAfterSec = loginGuard.lockedFor(username, loginAddress(req));
+  if (retryAfterSec > 0) {
+    securityLog(db, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Locked for this address" });
+    reply.header("Retry-After", String(retryAfterSec));
+    return reply.status(423).send({ error: "Too many failed attempts from your address. Try again later.", retryAfterSec });
   }
 
   if (!user || !await argon2.verify(user.password_hash, password)) {
-    if (user) recordFailedLogin(user.id, new Date());
+    recordLoginFailure(req, username);
     securityLog(db, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Invalid credentials" });
     return reply.status(401).send({ error: "Invalid credentials" });
   }
   if (user.suspended) return reply.status(403).send({ error: "Account suspended" });
 
-  clearFailedLogin(user.id);
+  recordLoginSuccess(req, username, user.id);
 
   // ── Second factor ────────────────────────────────────────────────────────
   // If the account has an MFA channel enabled (and it is globally available),
@@ -4940,7 +5062,7 @@ app.post("/api/auth/login", {
   await req.session.save();
 
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: "mfa:off" });
-  void trustAuthenticatedSource(req);
+  void trustAuthenticatedSource(req, user.role);
   return { ok: true, user: { id: user.id, username: user.username, role: user.role, mustChangePassword: !!user.must_change_password } };
 });
 
@@ -4953,6 +5075,8 @@ app.post("/api/auth/mfa/verify", { config: { rateLimit: { max: 10, timeWindow: 1
   const method = req.session.pendingMfaMethod ?? "sms";
   const result = await verifyMfaCode(pendingUserId, method === "sms" ? "login-sms" : "login-email", code);
   if (!result.ok) {
+    const pendingName = (db.prepare("SELECT username FROM users WHERE id = ?").get(pendingUserId) as { username: string } | undefined)?.username ?? `#${pendingUserId}`;
+    recordLoginFailure(req, pendingName);
     securityLog(db, { userId: pendingUserId, ip: getClientIp(req), action: "auth.login.mfa-verify", result: "error", details: result.reason });
     return reply.status(401).send({ error: result.reason });
   }
@@ -4966,7 +5090,7 @@ app.post("/api/auth/mfa/verify", { config: { rateLimit: { max: 10, timeWindow: 1
   req.session.mustChangePassword = !!user.must_change_password;
   await req.session.save();
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: `mfa:${method}` });
-  void trustAuthenticatedSource(req);
+  void trustAuthenticatedSource(req, user.role);
   return { ok: true, user: { id: user.id, username: user.username, role: user.role, mustChangePassword: !!user.must_change_password } };
 });
 
@@ -5032,6 +5156,7 @@ app.post("/api/auth/change-password", async (req, reply) => {
   if (!await argon2.verify(user.password_hash, currentPassword)) return reply.status(401).send({ error: "Wrong password" });
   const hash = await argon2.hash(newPassword);
   db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").run(hash, req.session.userId!);
+  if (req.session.role === "ADMIN") removeInitialAdminPasswordFile();
   req.session.mustChangePassword = false;
   await req.session.save();
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "auth.change-password", result: "success" });
@@ -5361,16 +5486,12 @@ app.get("/api/internal/system/lxc-rootfs-audit", async (req, reply) => {
 
 app.get("/api/internal/settings", async (req, reply) => {
   requireInternalNodeToken(req);
-  const rows = db.prepare("SELECT key, value FROM settings").all() as Array<{ key: string; value: string }>;
-  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return readPublicSettings();
 });
 
 app.put("/api/internal/settings", async (req, reply) => {
   requireInternalNodeToken(req);
-  const settings = req.body as Record<string, string>;
-  for (const [key, value] of Object.entries(settings)) {
-    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key, value);
-  }
+  writeGenericSettings(req.body);
   return { ok: true };
 });
 
@@ -6117,7 +6238,8 @@ app.post("/api/internal/vms/:name/:action", async (req, reply) => {
 app.delete("/api/internal/vms/:name", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name } = req.params as { name: string };
-  const { deleteDisks = true } = req.query as { deleteDisks?: boolean };
+  // Query strings are text: "false" is a truthy string and used to delete the disks anyway.
+  const deleteDisks = parseDeleteDisksQuery((req.query as { deleteDisks?: unknown }).deleteDisks);
   await callRunner("qemu_delete", { name, deleteDisks });
   db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(name);
   db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ?").run(name);
@@ -6659,7 +6781,9 @@ app.post("/api/internal/backups/:id/restore", async (req, reply) => {
   const id = Number.parseInt((req.params as { id: string }).id, 10);
   const backup = getBackupRow(id);
   if (!backup) return reply.status(404).send({ error: "Backup not found" });
-  const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+  const parsedBody = RestoreBackupSchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) return reply.status(400).send({ error: parsedBody.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const payload: Record<string, unknown> = parsedBody.data;
   const { fullPath } = resolveBackupPath(backup);
   if (backup.resource_type === "vm") {
     const name = String(payload.name ?? "").trim();
@@ -6805,11 +6929,9 @@ app.get("/api/nodes/:name/settings", async (req, reply) => {
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
-  if (node.isLocal) {
-    const rows = db.prepare("SELECT key, value FROM settings").all() as Array<{ key: string; value: string }>;
-    return Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  }
-  return fetchRemoteNode(node, "/api/internal/settings");
+  if (node.isLocal) return readPublicSettings();
+  const remote = await fetchRemoteNode(node, "/api/internal/settings") as Record<string, string>;
+  return Object.fromEntries(Object.entries(remote ?? {}).filter(([key]) => !isSecretSettingKey(key)));
 });
 
 app.put("/api/nodes/:name/settings", async (req, reply) => {
@@ -6817,11 +6939,9 @@ app.put("/api/nodes/:name/settings", async (req, reply) => {
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
-  const settings = req.body as Record<string, string>;
+  const settings = Object.fromEntries(Object.entries((req.body ?? {}) as Record<string, string>).filter(([key]) => !isSecretSettingKey(key)));
   if (node.isLocal) {
-    for (const [key, value] of Object.entries(settings)) {
-      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key, value);
-    }
+    writeGenericSettings(settings);
     return { ok: true };
   }
   return fetchRemoteNode(node, "/api/internal/settings", {
@@ -6831,6 +6951,8 @@ app.put("/api/nodes/:name/settings", async (req, reply) => {
 });
 
 app.post("/api/nodes/:name/host/console-ticket", async (req, reply) => {
+  // A host shell is root on the node: administrators only (like /api/system/host/console-ticket).
+  requireAdmin(req, reply);
   requireUiSection(req, "datacenter");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
@@ -7380,7 +7502,8 @@ app.get("/api/vms/:name", async (req, reply) => {
 app.delete("/api/vms/:name", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
-  const { deleteDisks = true } = req.query as { deleteDisks?: boolean };
+  // Query strings are text: "false" is a truthy string and used to delete the disks anyway.
+  const deleteDisks = parseDeleteDisksQuery((req.query as { deleteDisks?: unknown }).deleteDisks);
   requireResourcePermission(req, "vm", name, "delete");
 
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_delete");
@@ -9287,19 +9410,22 @@ app.post("/api/docker/images/pull", async (req, reply) => {
 });
 
 app.delete("/api/docker/images/:id", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { id } = req.params as { id: string };
   return callRunner("docker_image_delete", { id });
 });
 
 // ── Docker Compose (persistent .yml projects) ────────────────────────────────
 app.get("/api/docker/compose", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   return callRunner("docker_compose_list");
 });
 
 app.post("/api/docker/compose", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const parsed = ComposeProjectSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   if (!parsed.data.composeYaml) return reply.status(400).send({ error: "composeYaml is required" });
@@ -9307,13 +9433,15 @@ app.post("/api/docker/compose", async (req, reply) => {
 });
 
 app.get("/api/docker/compose/:name", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   return callRunner("docker_compose_config", { name });
 });
 
 app.put("/api/docker/compose/:name", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   const parsed = ComposeProjectSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
@@ -9322,39 +9450,45 @@ app.put("/api/docker/compose/:name", async (req, reply) => {
 });
 
 app.delete("/api/docker/compose/:name", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   return callRunner("docker_compose_delete", { name }, 120_000);
 });
 
 app.post("/api/docker/compose/:name/up", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   return callRunner("docker_compose_up", { name }, 300_000);
 });
 
 app.post("/api/docker/compose/:name/down", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   const { removeVolumes } = (req.body ?? {}) as { removeVolumes?: boolean };
   return callRunner("docker_compose_down", { name, removeVolumes }, 300_000);
 });
 
 app.post("/api/docker/compose/:name/restart", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   const { service } = (req.body ?? {}) as { service?: string };
   return callRunner("docker_compose_restart", { name, service }, 120_000);
 });
 
 app.get("/api/docker/compose/:name/ps", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   return callRunner("docker_compose_ps", { name });
 });
 
 app.get("/api/docker/compose/:name/logs", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   const { tail = 100, service } = req.query as { tail?: number; service?: string };
   return { logs: await callRunner("docker_compose_logs", { name, tail, service }) };
@@ -9362,7 +9496,8 @@ app.get("/api/docker/compose/:name/logs", async (req, reply) => {
 
 // Backward-compatible deploy endpoint (persists the file, then `up -d`).
 app.post("/api/docker/compose/deploy", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const parsed = ComposeDeploySchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   return callRunner("docker_compose_up", parsed.data, 300_000);
@@ -9375,14 +9510,16 @@ app.get("/api/docker/volumes", async (req, reply) => {
 });
 
 app.post("/api/docker/volumes", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const parsed = DockerVolumeCreateSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   return callRunner("docker_volume_create", parsed.data);
 });
 
 app.delete("/api/docker/volumes/:name", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { name } = req.params as { name: string };
   return callRunner("docker_volume_delete", { id: name });
 });
@@ -9402,7 +9539,8 @@ app.post("/api/docker/containers/:id/exec", async (req, reply) => {
 
 // ── docker prune ───────────────────────────────────────────────────────────────
 app.post("/api/docker/prune", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const parsed = DockerPruneSchema.safeParse(req.body ?? {});
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   return callRunner("docker_prune", parsed.data, 300_000);
@@ -9419,7 +9557,8 @@ app.get("/api/docker/networks", async (req, reply) => {
 });
 
 app.post("/api/docker/networks", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const parsed = CreateDockerNetworkSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const ip = getClientIp(req);
@@ -9428,7 +9567,8 @@ app.post("/api/docker/networks", async (req, reply) => {
 });
 
 app.delete("/api/docker/networks/:id", async (req, reply) => {
-  requireAuth(req, reply);
+  // Root-equivalent on the host (compose runs as root, prune hits every user): admin only.
+  requireAdmin(req, reply);
   const { id } = req.params as { id: string };
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "delete", action: "docker.network.delete", label: `Delete Docker network ${id.slice(0, 12)}`, resourceType: "docker", resourceName: id, message: "Deleting network" });
@@ -9967,8 +10107,10 @@ interface RunnerFirewallStatus {
     droppedBanned: number;
     droppedBruteforce: number;
     droppedFlood: number;
-    scanBans: number;
+    sshGuardActive?: boolean;
   };
+  sshPorts?: number[];
+  detectedSshPorts?: number[];
   warnings: string[];
 }
 
@@ -10006,6 +10148,8 @@ app.get("/api/firewall/status", async (req, reply) => {
     families: kernel.families,
     protectedPorts: kernel.protectedPorts,
     sshPort: kernel.sshPort,
+    sshPorts: kernel.sshPorts ?? [kernel.sshPort],
+    detectedSshPorts: kernel.detectedSshPorts ?? [],
     protectSsh: getBooleanSetting("firewall.protectSsh", true),
     trustedInterfaces: firewallTrustedInterfaces(),
     guestBridges: kernel.guestBridges,
@@ -10031,7 +10175,7 @@ app.get("/api/firewall/status", async (req, reply) => {
       droppedBanned: kernel.protection?.droppedBanned ?? 0,
       droppedBruteforce: kernel.protection?.droppedBruteforce ?? 0,
       droppedFlood: kernel.protection?.droppedFlood ?? 0,
-      scanBans: kernel.protection?.scanBans ?? 0,
+      sshGuardActive: kernel.protection?.sshGuardActive ?? false,
     },
     yourIp,
     yourIpTrusted,
@@ -10151,7 +10295,7 @@ app.put("/api/firewall/protection", async (req, reply) => {
     ));
     securityLog(db, { userId: req.session.userId!, username: req.session.username, ip, action: "firewall.protection.update", result: "success", details: JSON.stringify(protection) });
     // The admin just saved this from their browser: make sure that address stays exempt.
-    void trustAuthenticatedSource(req);
+    void trustAuthenticatedSource(req, "ADMIN");
     return result;
   } catch (error) {
     return sendFirewallError(reply, error);
@@ -10176,8 +10320,8 @@ app.post("/api/firewall/bans", async (req, reply) => {
     return reply.status(400).send({ error: "This address is in the trusted sources: it can never be banned. Remove it from the list first." });
   }
   try {
-    const result = await callRunner("network_firewall_ban", { ip: target, seconds: parsed.data.minutes * 60 });
-    securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.ban", result: "success", details: `${target} ${parsed.data.minutes}min` });
+    const result = await callRunner("network_firewall_ban", { ip: target, seconds: parsed.data.minutes * 60, scope: parsed.data.scope });
+    securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.ban", result: "success", details: `${target} ${parsed.data.minutes}min scope=${parsed.data.scope}` });
     return result;
   } catch (error) {
     return reply.status(400).send({ error: error instanceof Error ? error.message : String(error) });
@@ -10986,7 +11130,15 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
   const backupStoragePool = "storage_pool" in backupRecord ? backupRecord.storage_pool : backupRecord.storagePool;
   requireResourcePermission(req, backupType as ResourceAclType, backupName, "backup");
 
-  const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+  const parsedBody = RestoreBackupSchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) return reply.status(400).send({ error: parsedBody.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const payload: Record<string, unknown> = parsedBody.data;
+  // A restore creates a new machine: same rights and quota as creating one.
+  const restoreKind = backupType === "vm" ? "vms" : "lxc";
+  const restoreQuota = checkQuota(db, req.session.userId!, req.session.role!, restoreKind);
+  if (!restoreQuota.ok) return replyQuotaError(reply, restoreQuota);
+  const restorePerm = checkPermission(db, req.session.userId!, req.session.role!, backupType === "vm" ? "allow_vm_create" : "allow_lxc_create");
+  if (!restorePerm.ok) return replyQuotaError(reply, restorePerm);
   const ip = getClientIp(req);
 
   if (backupType === "vm") {
@@ -12024,16 +12176,12 @@ app.delete("/api/ssl", async (req, reply) => {
 // ── Settings ───────────────────────────────────────────────────────────────
 app.get("/api/settings", async (req, reply) => {
   requireAdmin(req, reply);
-  const rows = db.prepare("SELECT key, value FROM settings").all() as Array<{ key: string; value: string }>;
-  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return readPublicSettings();
 });
 
 app.put("/api/settings", async (req, reply) => {
   requireAdmin(req, reply);
-  const settings = req.body as Record<string, string>;
-  for (const [key, value] of Object.entries(settings)) {
-    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key, value);
-  }
+  writeGenericSettings(req.body);
   return { ok: true };
 });
 
@@ -12453,13 +12601,48 @@ termWss.on("connection", (rawWs: WebSocket) => {
   });
 });
 
+/**
+ * Re-check the account when a ticket is consumed: it may have been suspended,
+ * deleted or demoted since the ticket was issued. Host shells stay admin-only.
+ * userId 0 = issued through the node token (VDM / peer node), already trusted.
+ */
+function wsTicketStillAuthorized(ticket: ConsoleTicket): boolean {
+  if (ticket.userId === 0) return true;
+  const user = db.prepare("SELECT role, suspended FROM users WHERE id = ?").get(ticket.userId) as { role: string; suspended: number } | undefined;
+  if (!user || user.suspended) return false;
+  if ((ticket.kind === "host" || ticket.kind === "remote-host") && user.role !== "ADMIN") return false;
+  return true;
+}
+
+/** A browser console socket: a malformed frame must close it, never crash the API. */
+function guardBrowserWs(ws: WebSocket) {
+  ws.on("error", (err) => {
+    app.log.debug({ err }, "browser websocket error");
+    try { ws.terminate(); } catch { /* already closed */ }
+  });
+}
+
 function handleWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
+  // Unauthenticated input (any client reaching the port): a bad URL or a
+  // socket error must never become an uncaught exception.
+  socket.on("error", () => { /* client went away */ });
+  try {
+    routeWsUpgrade(req, socket, head);
+  } catch (err) {
+    app.log.warn({ err, url: String(req.url ?? "").slice(0, 200) }, "rejected websocket upgrade");
+    socket.destroy();
+  }
+}
+
+function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
   const parsed = new URL(req.url ?? "/", "http://localhost");
   const ticket = consumeWsTicket(parsed.searchParams.get("ticket"));
   if (!ticket) return socket.destroy();
+  if (!wsTicketStillAuthorized(ticket)) return socket.destroy();
 
   if (parsed.pathname === "/api/ws/vnc" && (ticket.kind === "vm-vnc" || ticket.kind === "remote-vm-vnc")) {
     vncWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
+      guardBrowserWs(ws);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       vncWss.emit("connection", ws, req);
     });
@@ -12468,6 +12651,7 @@ function handleWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer
 
   if (parsed.pathname === "/api/ws/spice" && (ticket.kind === "vm-spice" || ticket.kind === "remote-vm-spice")) {
     spiceWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
+      guardBrowserWs(ws);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       spiceWss.emit("connection", ws, req);
     });
@@ -12482,6 +12666,7 @@ function handleWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer
     ticket.kind !== "remote-vm-spice"
   ) {
     termWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
+      guardBrowserWs(ws);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       termWss.emit("connection", ws, req);
     });
@@ -12773,7 +12958,10 @@ registerDesktopApi({
   db,
   getTokenSecret: getDesktopTokenSecret,
   getClientIp,
-  onAuthenticated: (req) => { void trustAuthenticatedSource(req); },
+  onAuthenticated: (req, role) => { void trustAuthenticatedSource(req, role); },
+  loginLockedFor: (req, username) => loginGuard.lockedFor(username, loginAddress(req)),
+  onLoginFailed: (req, username) => recordLoginFailure(req, username),
+  onLoginSucceeded: (req, username) => loginGuard.recordSuccess(username, loginAddress(req)),
   hasResourcePermission: (userId, role, type, name, perm) => hasResourcePermission(userId, role, type, name, perm),
   userCanCreate: (userId, role, type) => userCanCreateResource(userId, role, type),
   getCreateOptions: (type, ctx) => buildDesktopCreateOptions(type, ctx),

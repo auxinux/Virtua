@@ -216,8 +216,22 @@ export function FirewallRulesPanel({
               <button onClick={() => updateFirewall.mutate({ enabled: !status.enabled, protectSsh: status.protectSsh })} disabled={updateFirewall.isPending} className={status.enabled ? "btn-danger" : "btn-primary"}>
                 {status.enabled ? "Disable Firewall" : "Enable Firewall"}
               </button>
-              <button onClick={() => updateFirewall.mutate({ enabled: status.enabled, protectSsh: !status.protectSsh })} disabled={updateFirewall.isPending} className="btn-secondary">
-                {status.protectSsh ? `Close SSH Port (${status.sshPort})` : `Open SSH Port (${status.sshPort})`}
+              <button
+                onClick={() => {
+                  const ports = (status.sshPorts?.length ? status.sshPorts : [status.sshPort]).join(", ");
+                  if (status.protectSsh && status.enabled && !window.confirm(
+                    `Close SSH (${ports}) to the Internet?\n\nOn a remote server (datacenter, no screen) this web page then becomes your only way in. ` +
+                    "Trusted interfaces (VPN…) keep SSH access. You will have to confirm the change from this page, otherwise it is reverted automatically.",
+                  )) return;
+                  updateFirewall.mutate({ enabled: status.enabled, protectSsh: !status.protectSsh });
+                }}
+                disabled={updateFirewall.isPending}
+                className="btn-secondary"
+              >
+                {(() => {
+                  const ports = (status.sshPorts?.length ? status.sshPorts : [status.sshPort]).join(", ");
+                  return status.protectSsh ? `Close SSH Port (${ports})` : `Open SSH Port (${ports})`;
+                })()}
               </button>
               <button onClick={() => syncFirewall.mutate()} disabled={syncFirewall.isPending} className="btn-secondary">
                 {syncFirewall.isPending ? "Syncing..." : "Resync"}

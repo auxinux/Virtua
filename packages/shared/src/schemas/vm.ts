@@ -141,3 +141,32 @@ export type UpdateNetworkInput = z.infer<typeof UpdateNetworkSchema>;
 export type UsbDeviceAssignmentInput = z.infer<typeof UsbDeviceAssignmentSchema>;
 export type CreateSnapshotInput = z.infer<typeof CreateSnapshotSchema>;
 export type BackupVmInput = z.infer<typeof BackupVmSchema>;
+
+const noControlChars = /^[^\r\n\0]*$/;
+const optionalMac = z.union([z.string().regex(macRegex, "MAC address must use aa:bb:cc:dd:ee:ff format"), z.literal("")]).optional();
+
+/**
+ * Body of POST /api/backups/:id/restore (VM or LXC backup). Every value ends up
+ * in a libvirt domain XML or an LXC config file: strict formats only (the runner
+ * validates again).
+ */
+export const RestoreBackupSchema = z.object({
+  name: z.string().trim().regex(vmNameRegex, "Name must start with a letter and contain only letters, digits, hyphens, underscores"),
+  storagePool: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/, "Invalid storage pool name").optional(),
+  bridge: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$/, "Invalid bridge name").optional(),
+  mac: optionalMac,
+  macAddress: optionalMac,
+  arch: z.enum(["x86_64", "aarch64"]).optional(),
+  machine: z.string().trim().regex(/^[a-z0-9][a-z0-9_.-]{0,39}$/, "Invalid machine type").optional(),
+  uefi: z.boolean().optional(),
+  bootDevice: VmBootDeviceSchema.optional(),
+  videoModel: z.enum(["vga", "virtio", "qxl"]).optional(),
+  autostart: z.boolean().optional(),
+  vcpus: z.number().int().min(1).max(256).optional(),
+  cpuCores: z.number().int().min(1).max(128).optional(),
+  memoryMb: z.number().int().min(64).max(2097152).optional(),
+  ipv4: z.string().trim().max(64).regex(noControlChars).optional(),
+  ipv4Gateway: z.string().trim().max(64).regex(noControlChars).optional(),
+  dnsServers: z.array(z.string().trim().max(64).regex(noControlChars)).max(8).optional(),
+});
+export type RestoreBackupInput = z.infer<typeof RestoreBackupSchema>;
