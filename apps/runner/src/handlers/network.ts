@@ -1,6 +1,7 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
+import { runnerTmpFile } from "./privateTmp.js";
 import * as path from "path";
 import { handleFirewall } from "./firewall";
 
@@ -1170,8 +1171,8 @@ async function createVirtualNetwork(p: Record<string, unknown>) {
   </ip>
 </network>`;
 
-  const tmp = `/tmp/auxinux-net-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-net-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     await execFileAsync("virsh", ["net-define", tmp]);
     await execFileAsync("virsh", ["net-start", name]);

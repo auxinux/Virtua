@@ -7,6 +7,10 @@ import { parseVirtuaConfig, isUnsafeArchivePath } from "@auxinux/shared";
 import { resolveCompressor, resolveCompressorForFilename, retargetArchiveExt, decompressorFor, runTarPipeline } from "./compression.js";
 import type { ProgressEmitter } from "../runner.js";
 import { assertOutsideLxcRootfs, isProtectedHostDir } from "./lxcRootfsGuard.js";
+import { assertSafeDiskImage, assertSafeExtractedImage, reserveNewDiskPath } from "./diskImageSafety.js";
+import { sanitizeRestoredDomainXml } from "./restoredDomainXml.js";
+import { runnerTmpFile } from "./privateTmp.js";
+import { assertNotOptionLike, buildSnapshotXml, sanitizeSnapshotDescription, validateSnapshotName } from "./snapshotXml.js";
 import { buildPveQemuConf, buildPveVmXml, parseLibvirtForPve, parsePveVmConfig, parseSnapshotRef, validatePbsConnection, type PruneKeep } from "./pbsConfig.js";
 import { backupToPbs, prunePbsGroup, readPbsBlob, restorePbsArchive } from "./pbsClient.js";
 import {
@@ -293,7 +297,12 @@ function validatePositiveInt(value: unknown, field: string, min: number, max: nu
 }
 
 export async function handleQemu(action: string, params: unknown, emit?: ProgressEmitter): Promise<unknown> {
-  const p = params as Record<string, unknown>;
+  const p = (params ?? {}) as Record<string, unknown>;
+  // Names are passed to virsh as positional arguments: one starting with "-"
+  // would be parsed as an option (audit §6).
+  assertNotOptionLike(p.name, "VM name");
+  assertNotOptionLike(p.newName, "VM name");
+  assertNotOptionLike(p.snapName, "snapshot name");
   switch (action) {
     case "qemu_vms": return listVms();
     case "qemu_create": return createVm(p);
@@ -610,8 +619,8 @@ async function ensureDefaultLibvirtNetworkDefined() {
     `</network>`,
   ].join("\n");
 
-  const tmp = `/tmp/auxinux-libvirt-default-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-libvirt-default-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     await execFileAsync("virsh", ["net-define", tmp]);
   } finally {
@@ -829,8 +838,8 @@ async function ensureVncPassword(name: string): Promise<string> {
     const pw = existing && existing.length > 0 && existing.length <= 8 ? existing : generateVncPassword();
     if (!existing || existing !== pw) {
       const updated = setVncPasswordInXml(inactiveXml, pw);
-      const tmp = path.join("/tmp", `virtua-${process.pid}-${Date.now()}-${name}-vnc.xml`);
-      await fs.writeFile(tmp, updated, "utf8");
+      const tmp = runnerTmpFile(`virtua-${process.pid}-${Date.now()}-${name}-vnc.xml`);
+      await fs.writeFile(tmp, updated, { encoding: "utf8", mode: 0o600 });
       try {
         await virsh("define", tmp);
       } finally {
@@ -892,8 +901,8 @@ async function ensureSpicePassword(name: string): Promise<string> {
     const pw = existing && existing.length > 0 && existing.length <= 16 ? existing : generateVncPassword();
     if (!existing || existing !== pw) {
       const updated = setSpicePasswordInXml(inactiveXml, pw);
-      const tmp = path.join("/tmp", `virtua-${process.pid}-${Date.now()}-${name}-spice.xml`);
-      await fs.writeFile(tmp, updated, "utf8");
+      const tmp = runnerTmpFile(`virtua-${process.pid}-${Date.now()}-${name}-spice.xml`);
+      await fs.writeFile(tmp, updated, { encoding: "utf8", mode: 0o600 });
       try {
         await virsh("define", tmp);
       } finally {
@@ -1119,15 +1128,17 @@ function applyBootOrder(xml: string, primary: BootDevice) {
 }
 
 async function defineBootOrder(name: string, primary: BootDevice) {
-  const xml = await dumpDomainXmlForDefine(name, true);
-  const updated = applyBootOrder(xml, primary);
-  const tmp = `/tmp/auxinux-boot-order-${name}-${Date.now()}.xml`;
-  await fs.writeFile(tmp, updated);
-  try {
-    await virsh("define", tmp);
-  } finally {
-    await fs.unlink(tmp).catch(() => {});
-  }
+  await withVmDefineLock(name, async () => {
+    const xml = await dumpDomainXmlForDefine(name, true);
+    const updated = applyBootOrder(xml, primary);
+    const tmp = runnerTmpFile(`auxinux-boot-order-${name}-${Date.now()}.xml`);
+    await fs.writeFile(tmp, updated, { mode: 0o600 });
+    try {
+      await virsh("define", tmp);
+    } finally {
+      await fs.unlink(tmp).catch(() => {});
+    }
+  });
 }
 
 async function findFilesRecursive(root: string, matcher: (fullPath: string) => boolean, results: string[] = []): Promise<string[]> {
@@ -1327,8 +1338,8 @@ function assertHardware(choice: Parameters<typeof hardwareProblems>[0]) {
 
 /** `virsh define` a freshly built domain XML (temp file, never a shell string). */
 async function defineDomainXml(name: string, xml: string, autostart = false) {
-  const tmpFile = `/tmp/auxinux-vm-${name}-${Date.now()}.xml`;
-  await fs.writeFile(tmpFile, xml);
+  const tmpFile = runnerTmpFile(`auxinux-vm-${name}-${Date.now()}.xml`);
+  await fs.writeFile(tmpFile, xml, { mode: 0o600 });
   try {
     await virsh("define", tmpFile);
     if (autostart) await virsh("autostart", name);
@@ -1392,13 +1403,30 @@ async function createVm(p: Record<string, unknown>) {
 
   await ensureVmBridgeReady(bridge);
 
+  // B2: check the name BEFORE touching any disk — creating "web01" while a
+  // "web01" exists used to run qemu-img create over the existing VM's disk.
+  if (await domainExists(name)) {
+    throw Object.assign(new Error(`VM ${name} already exists`), { code: "EXISTS" });
+  }
+
   let diskPath: string | undefined;
+  let createdDisk: string | undefined;
   if (diskGb && storagePool) {
     diskPath = `${storagePool}/${name}.qcow2`;
     await ensureLibvirtStorageDir(storagePool);
-    await execFileAsync("qemu-img", ["create", "-f", "qcow2", diskPath, `${diskGb}G`]);
-    await ensureLibvirtDiskAccess(diskPath);
+    // Never overwrite an existing file (fails with DISK_EXISTS instead).
+    await reserveNewDiskPath(diskPath);
+    createdDisk = diskPath;
+    try {
+      await execFileAsync("qemu-img", ["create", "-f", "qcow2", diskPath, `${diskGb}G`]);
+      await ensureLibvirtDiskAccess(diskPath);
+    } catch (err) {
+      await fs.unlink(diskPath).catch(() => {});
+      throw err;
+    }
   } else if (existingPath) {
+    // H2: an existing/uploaded image must not carry a backing file.
+    await assertSafeDiskImage(existingPath, "direct");
     diskPath = existingPath;
     await ensureLibvirtDiskAccess(diskPath);
   }
@@ -1423,7 +1451,13 @@ async function createVm(p: Record<string, unknown>) {
     cpuModel,
     periodSpeed,
   });
-  await defineDomainXml(name, xml, autostart);
+  try {
+    await defineDomainXml(name, xml, autostart);
+  } catch (err) {
+    // Only remove a disk this call created; never an existing one.
+    if (createdDisk && !(await domainExists(name))) await fs.unlink(createdDisk).catch(() => {});
+    throw err;
+  }
   return { ok: true, name };
 }
 
@@ -1526,15 +1560,18 @@ async function vmAction(name: string, action: string) {
         await refreshRdpGatewayIfPrepared(name);
         break;
       }
-      const xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(await dumpDomainXmlForDefine(name, false))))));
-      await ensureVmInterfacesReady(xml);
-      const tmp = `/tmp/auxinux-start-vm-${name}-${Date.now()}.xml`;
-      await fs.writeFile(tmp, xml);
-      try {
-        await virsh("define", tmp);
-      } finally {
-        await fs.unlink(tmp).catch(() => {});
-      }
+      // B19: read-modify-define under the per-VM lock (lost-update race).
+      await withVmDefineLock(name, async () => {
+        const xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(await dumpDomainXmlForDefine(name, false))))));
+        await ensureVmInterfacesReady(xml);
+        const tmp = runnerTmpFile(`auxinux-start-vm-${name}-${Date.now()}.xml`);
+        await fs.writeFile(tmp, xml, { mode: 0o600 });
+        try {
+          await virsh("define", tmp);
+        } finally {
+          await fs.unlink(tmp).catch(() => {});
+        }
+      });
       await virsh("start", name);
       await refreshRdpGatewayIfPrepared(name);
       break;
@@ -1718,8 +1755,8 @@ async function ensureSpiceConsole(name: string) {
     const beforeXml = await dumpDomainXmlForDefine(name, true);
     const result = ensureSpiceGraphics(beforeXml);
     if (result.changed) {
-      const tmp = path.join("/tmp", `virtua-${process.pid}-${Date.now()}-${name}.xml`);
-      await fs.writeFile(tmp, result.xml, "utf8");
+      const tmp = runnerTmpFile(`virtua-${process.pid}-${Date.now()}-${name}.xml`);
+      await fs.writeFile(tmp, result.xml, { encoding: "utf8", mode: 0o600 });
       try {
         await virsh("define", tmp);
       } finally {
@@ -2152,6 +2189,11 @@ async function removeRdpGateway(name: string): Promise<void> {
 }
 
 async function updateVmConfig(p: Record<string, unknown>) {
+  // B19: the whole dumpxml -> modify -> define cycle runs under the per-VM lock.
+  return withVmDefineLock(p.name as string, () => updateVmConfigLocked(p));
+}
+
+async function updateVmConfigLocked(p: Record<string, unknown>) {
   const name = p.name as string;
   const currentXml = await dumpDomainXmlForDefine(name, true);
   let xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(currentXml)))));
@@ -2235,8 +2277,8 @@ async function updateVmConfig(p: Record<string, unknown>) {
     assertFloppyBootable(/<loader\b/i.test(xml));
   }
 
-  const tmp = `/tmp/auxinux-update-vm-${name}-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-update-vm-${name}-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     await virsh("define", tmp);
   } finally {
@@ -2382,18 +2424,26 @@ async function attachDisk(p: Record<string, unknown>) {
   const storagePool = (p.storagePool as string) ?? IMAGES_DIR;
 
   let diskPath = existingPath;
-  if (!diskPath && sizeGb) {
+  if (diskPath) {
+    // H2: refuse images with a backing / external data file.
+    await assertSafeDiskImage(diskPath, "direct");
+  } else if (sizeGb) {
     const suffix = Date.now();
     await ensureLibvirtStorageDir(storagePool);
-    diskPath = path.join(storagePool, `${name}-disk-${suffix}.qcow2`);
-    await execFileAsync("qemu-img", ["create", "-f", "qcow2", diskPath, `${sizeGb}G`]);
+    const newDisk = path.join(storagePool, `${name}-disk-${suffix}.qcow2`);
+    await reserveNewDiskPath(newDisk);
+    await execFileAsync("qemu-img", ["create", "-f", "qcow2", newDisk, `${sizeGb}G`]).catch(async (err) => {
+      await fs.unlink(newDisk).catch(() => {});
+      throw err;
+    });
+    diskPath = newDisk;
   }
   if (!diskPath) throw new Error("Must provide sizeGb or existingPath");
   await ensureLibvirtDiskAccess(diskPath);
 
   const xml = `<disk type="file" device="disk">\n  <driver name="qemu" type="qcow2" cache="none" discard="unmap"/>\n  <source file="${diskPath}"/>\n  <target bus="${bus}"/>\n</disk>`;
-  const tmp = `/tmp/auxinux-disk-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-disk-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["attach-device", name, tmp, "--config"];
@@ -2409,8 +2459,8 @@ async function detachDisk(name: string, device: string) {
   const xml = await virsh("dumpxml", name);
   const diskM = xml.match(new RegExp(`<disk[^>]*>[\\s\\S]*?<target dev="${device}"[\\s\\S]*?</disk>`));
   if (!diskM) throw new Error(`Disk ${device} not found`);
-  const tmp = `/tmp/auxinux-detach-${Date.now()}.xml`;
-  await fs.writeFile(tmp, diskM[0]);
+  const tmp = runnerTmpFile(`auxinux-detach-${Date.now()}.xml`);
+  await fs.writeFile(tmp, diskM[0], { mode: 0o600 });
   try {
     await virsh("detach-device", name, tmp, "--config");
   } finally {
@@ -2440,8 +2490,8 @@ async function attachNetwork(p: Record<string, unknown>) {
   await ensureVmBridgeReady(bridge);
   const macAttr = mac ? `<mac address="${mac}"/>` : "";
   const xml = `<interface type="bridge"><source bridge="${bridge}"/>${macAttr}<model type="${model}"/></interface>`;
-  const tmp = `/tmp/auxinux-nic-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-nic-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["attach-device", name, tmp, "--config"];
@@ -2457,8 +2507,8 @@ async function detachNetwork(name: string, mac: string) {
   const xml = await virsh("dumpxml", name);
   const nic = parseInterfaceBlocks(xml).find((entry) => entry.mac === mac.toLowerCase());
   if (!nic) throw new Error(`NIC with MAC ${mac} not found`);
-  const tmp = `/tmp/auxinux-detach-nic-${Date.now()}.xml`;
-  await fs.writeFile(tmp, nic.block);
+  const tmp = runnerTmpFile(`auxinux-detach-nic-${Date.now()}.xml`);
+  await fs.writeFile(tmp, nic.block, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["detach-device", name, tmp, "--config"];
@@ -2507,8 +2557,8 @@ async function updateNetwork(p: Record<string, unknown>) {
       nicXml = nicXml.replace(/(<source\b[^>]*\/?>)/i, `$1\n      <mac address="${newMac}"/>`);
     }
   }
-  const tmp = `/tmp/auxinux-update-nic-${Date.now()}.xml`;
-  await fs.writeFile(tmp, nicXml);
+  const tmp = runnerTmpFile(`auxinux-update-nic-${Date.now()}.xml`);
+  await fs.writeFile(tmp, nicXml, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["update-device", name, tmp, "--config"];
@@ -2528,8 +2578,8 @@ async function attachUsbDevice(p: Record<string, unknown>) {
   const device = normalizeUsbAddress(p.device, "device");
   const addressXml = bus && device ? `    <address bus="${parseInt(bus, 10)}" device="${parseInt(device, 10)}"/>\n` : "";
   const xml = `<hostdev mode="subsystem" type="usb" managed="yes">\n  <source>\n    <vendor id="0x${vendorId}"/>\n    <product id="0x${productId}"/>\n${addressXml}  </source>\n</hostdev>\n`;
-  const tmp = `/tmp/auxinux-usb-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-usb-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["attach-device", name, tmp, "--config"];
@@ -2555,8 +2605,8 @@ async function detachUsbDevice(p: Record<string, unknown>) {
     (!device || entry.device === device)
   );
   if (!usb) throw new Error(`USB device ${vendorId}:${productId} not attached to VM ${name}`);
-  const tmp = `/tmp/auxinux-detach-usb-${Date.now()}.xml`;
-  await fs.writeFile(tmp, usb.block);
+  const tmp = runnerTmpFile(`auxinux-detach-usb-${Date.now()}.xml`);
+  await fs.writeFile(tmp, usb.block, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
     const args = ["detach-device", name, tmp, "--config"];
@@ -2584,8 +2634,8 @@ async function attachIso(name: string, isoPath: string) {
     } else {
       cdromXml = cdromXml.replace(/<disk\b([^>]*)>/i, `<disk$1>\n      <source file="${safeIsoPath}"/>`);
     }
-    const tmp = `/tmp/auxinux-iso-update-${Date.now()}.xml`;
-    await fs.writeFile(tmp, cdromXml);
+    const tmp = runnerTmpFile(`auxinux-iso-update-${Date.now()}.xml`);
+    await fs.writeFile(tmp, cdromXml, { mode: 0o600 });
     try {
       try {
         await virsh("update-device", name, tmp, ...liveArgs);
@@ -2602,8 +2652,8 @@ async function attachIso(name: string, isoPath: string) {
   const usedDevices = parseDiskXmlBlocks(domainXml).map((disk) => disk.device);
   const cdDev = nextDiskTarget(usedDevices, "sata");
   const xml = `<disk type="file" device="cdrom"><driver name="qemu" type="raw"/><source file="${xmlEscape(safeIsoPath)}"/><target dev="${cdDev}" bus="sata"/><readonly/></disk>`;
-  const tmp = `/tmp/auxinux-iso-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const tmp = runnerTmpFile(`auxinux-iso-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     const args = ["attach-device", name, tmp, "--config"];
     if (state === "running" || state === "paused") args.push("--live");
@@ -2622,8 +2672,8 @@ async function ejectIso(name: string) {
   const state = await getDomainState(name);
   const args = state === "running" || state === "paused" ? ["--live", "--config"] : ["--config"];
   const cdromXml = existingCdrom.block.replace(/\s*<source\b[^>]*file=['"][^'"]+['"][^>]*\/?>\n?/i, "\n");
-  const tmp = `/tmp/auxinux-iso-eject-${Date.now()}.xml`;
-  await fs.writeFile(tmp, cdromXml);
+  const tmp = runnerTmpFile(`auxinux-iso-eject-${Date.now()}.xml`);
+  await fs.writeFile(tmp, cdromXml, { mode: 0o600 });
   try {
     try {
       await virsh("update-device", name, tmp, ...args);
@@ -2673,8 +2723,8 @@ async function redefineWithFloppy(name: string, change: { path: string | null; r
     if (change.remove && updated.match(/<boot dev=['"]([^'"]+)['"]/)?.[1] === "fd") {
       updated = applyBootOrder(updated, "hd");
     }
-    const tmp = `/tmp/auxinux-floppy-${name}-${Date.now()}.xml`;
-    await fs.writeFile(tmp, updated);
+    const tmp = runnerTmpFile(`auxinux-floppy-${name}-${Date.now()}.xml`);
+    await fs.writeFile(tmp, updated, { mode: 0o600 });
     try {
       await virsh("define", tmp);
     } finally {
@@ -2736,9 +2786,10 @@ async function ejectFloppy(name: string, remove: boolean) {
   return { ok: true, ...(live && remove ? { pendingRestart: true, message: "Drive A: is removed after the next full stop/start" } : {}) };
 }
 
-async function createSnapshot(name: string, snapName: string, description: string) {
+async function createSnapshot(name: string, snapNameRaw: string, description: string) {
+  const snapName = validateSnapshotName(snapNameRaw);
   const initialState = await getDomainState(name);
-  const safeDescription = description?.trim();
+  const safeDescription = sanitizeSnapshotDescription(description);
   if (initialState === "running" || initialState === "paused") {
     const xml = await virsh("dumpxml", name);
     const writableDisks = parseDiskBlocks(xml).filter((disk) => disk.deviceType === "disk" && !disk.readonly && disk.source && disk.device);
@@ -2747,16 +2798,17 @@ async function createSnapshot(name: string, snapName: string, description: strin
     }
 
     const timestamp = Date.now();
+    // "--opt=value" form: a description starting with "-" stays a value.
     const args = [
       "snapshot-create-as",
-      name,
-      snapName,
+      `--domain=${name}`,
+      `--name=${snapName}`,
       "--disk-only",
       "--atomic",
     ];
 
     if (safeDescription) {
-      args.splice(3, 0, safeDescription);
+      args.push(`--description=${safeDescription}`);
     }
 
     for (const disk of writableDisks) {
@@ -2778,10 +2830,9 @@ async function createSnapshot(name: string, snapName: string, description: strin
     return { ok: true };
   }
 
-  const descriptionBlock = safeDescription ? `<description>${safeDescription}</description>` : "";
-  const xml = `<domainsnapshot><name>${snapName}</name>${descriptionBlock}</domainsnapshot>`;
-  const tmp = `/tmp/auxinux-snap-${Date.now()}.xml`;
-  await fs.writeFile(tmp, xml);
+  const xml = buildSnapshotXml(snapName, safeDescription);
+  const tmp = runnerTmpFile(`auxinux-snap-${Date.now()}.xml`);
+  await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     await virsh("snapshot-create", name, "--xmlfile", tmp);
     await resumeIfUnexpectedlyPaused(name, initialState);
@@ -2827,7 +2878,8 @@ async function listSnapshots(name: string) {
   return snapshots;
 }
 
-async function rollbackSnapshot(name: string, snapName: string) {
+async function rollbackSnapshot(name: string, snapNameRaw: string) {
+  const snapName = validateSnapshotName(snapNameRaw, true);
   const initialState = await getDomainState(name);
   try {
     await virsh("snapshot-revert", name, snapName);
@@ -2878,8 +2930,8 @@ async function rollbackSnapshot(name: string, snapName: string) {
         updatedXml = replaceDiskSource(updatedXml, snapshotDisk.name, rollbackOverlay);
       }
 
-      const tmp = `/tmp/auxinux-rollback-${name}-${Date.now()}.xml`;
-      await fs.writeFile(tmp, updatedXml);
+      const tmp = runnerTmpFile(`auxinux-rollback-${name}-${Date.now()}.xml`);
+      await fs.writeFile(tmp, updatedXml, { mode: 0o600 });
       try {
         await virsh("define", tmp);
       } finally {
@@ -2899,7 +2951,8 @@ async function rollbackSnapshot(name: string, snapName: string) {
   return { ok: true };
 }
 
-async function deleteSnapshot(name: string, snapName: string) {
+async function deleteSnapshot(name: string, snapNameRaw: string) {
+  const snapName = validateSnapshotName(snapNameRaw, true);
   const initialState = await getDomainState(name);
   const snapshotExists = async () => {
     try {
@@ -3103,8 +3156,8 @@ async function backupVm(p: Record<string, unknown>, emit?: ProgressEmitter) {
       // archive format: include ALL writable disk files + VM XML definition,
       // compressed with the best available compressor (zstd preferred), with a
       // real progress percentage via pv.
-      const xmlPath = `/tmp/${name}-${timestamp}.xml`;
-      await fs.writeFile(xmlPath, xml);
+      const xmlPath = runnerTmpFile(`${name}-${timestamp}.xml`);
+      await fs.writeFile(xmlPath, xml, { mode: 0o600 });
       try {
         const diskPaths = writableDisks.map((d) => d.source!);
         let totalBytes = 0;
@@ -3248,11 +3301,11 @@ async function repairVmDisk(p: Record<string, unknown>) {
 
   // Backup the current definition, then redefine the domain.
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const backupXmlPath = `/tmp/${name}-broken-${ts}.xml`;
-  await fs.writeFile(backupXmlPath, xml);
+  const backupXmlPath = runnerTmpFile(`${name}-broken-${ts}.xml`);
+  await fs.writeFile(backupXmlPath, xml, { mode: 0o600 });
 
-  const tmpXml = `/tmp/${name}-repaired-${ts}.xml`;
-  await fs.writeFile(tmpXml, newXml);
+  const tmpXml = runnerTmpFile(`${name}-repaired-${ts}.xml`);
+  await fs.writeFile(tmpXml, newXml, { mode: 0o600 });
   try {
     await virsh("define", tmpXml);
   } finally {
@@ -3304,10 +3357,17 @@ async function restoreVmBackup(p: Record<string, unknown>) {
 
   await ensureLibvirtStorageDir(storagePool);
   const diskPath = path.join(storagePool, `${name}.qcow2`);
+  // B2: never convert over an existing file (another VM's disk, a disk kept
+  // when its VM was deleted...). Reserved atomically, removed on failure.
+  await reserveNewDiskPath(diskPath);
+  let restored = false;
   // Extract inside the destination pool (same filesystem as the final disk),
   // NOT /tmp: /tmp is commonly a small tmpfs and full VM disk images don't fit
   // there, aborting the restore with "No space left on device".
-  const tempDir = await fs.mkdtemp(path.join(storagePool, ".auxinux-vm-restore-"));
+  const tempDir = await fs.mkdtemp(path.join(storagePool, ".auxinux-vm-restore-")).catch(async (err) => {
+    await fs.unlink(diskPath).catch(() => {});
+    throw err;
+  });
 
   try {
     let xmlToDefine = "";
@@ -3330,6 +3390,8 @@ async function restoreVmBackup(p: Record<string, unknown>) {
           const sameBasename = diskCandidates.find((candidate) => path.basename(candidate) === path.basename(originalPrimary.source));
           if (sameBasename) extractedDisk = sameBasename;
         }
+        // H2: no backing file / data file / symlink out of the archive.
+        await assertSafeExtractedImage(extractedDisk, tempDir);
         await execFileAsync("qemu-img", ["convert", "-O", "qcow2", extractedDisk, diskPath]);
         await ensureLibvirtDiskAccess(diskPath);
         xmlToDefine = stripDomainIdentity(originalXml)
@@ -3354,10 +3416,12 @@ async function restoreVmBackup(p: Record<string, unknown>) {
           xmlToDefine = replaceXmlTag(xmlToDefine, "currentMemory", String(p.memoryMb), ` unit="MiB"`);
         }
       } else {
+        await assertSafeExtractedImage(extractedDisk, tempDir);
         await execFileAsync("qemu-img", ["convert", "-O", "qcow2", extractedDisk, diskPath]);
         await ensureLibvirtDiskAccess(diskPath);
       }
     } else {
+      await assertSafeDiskImage(sourcePath, "convert");
       await execFileAsync("qemu-img", ["convert", "-O", "qcow2", sourcePath, diskPath]);
       await ensureLibvirtDiskAccess(diskPath);
     }
@@ -3378,17 +3442,23 @@ async function restoreVmBackup(p: Record<string, unknown>) {
         qemuAgentEnabled,
         videoModel,
       });
+    } else {
+      // H2: the archive's XML is untrusted — strip host paths, passthrough,
+      // scripts, custom emulator/firmware, qemu:commandline...
+      xmlToDefine = ensureSerialConsole(sanitizeRestoredDomainXml(xmlToDefine, diskPath));
     }
 
     const xmlPath = path.join(tempDir, `${name}.xml`);
-    await fs.writeFile(xmlPath, xmlToDefine);
+    await fs.writeFile(xmlPath, xmlToDefine, { mode: 0o600 });
     await virsh("define", xmlPath);
+    restored = true;
     if (autostart) {
       await virsh("autostart", name);
     }
     return { ok: true, name, diskPath };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    if (!restored) await fs.unlink(diskPath).catch(() => {});
   }
 }
 
@@ -3540,7 +3610,7 @@ async function restoreVmFromPbs(p: Record<string, unknown>, emit?: ProgressEmitt
     });
     xml = ensurePerformanceDefaults(ensureSerialConsole(xml));
     const xmlPath = path.join(tempDir, `${name}.xml`);
-    await fs.writeFile(xmlPath, xml);
+    await fs.writeFile(xmlPath, xml, { mode: 0o600 });
     await virsh("define", xmlPath);
     if (autostart) await virsh("autostart", name);
     return { ok: true, name, diskPaths, warnings, onboot: spec.onboot };
@@ -3734,7 +3804,12 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
 
   await ensureLibvirtStorageDir(storagePool);
   const diskPath = path.join(storagePool, `${name}.qcow2`);
-  const tempDir = await fs.mkdtemp("/tmp/auxinux-vm-template-");
+  // B2: refuse to overwrite (and, on failure, to delete) an existing file.
+  await reserveNewDiskPath(diskPath);
+  const tempDir = await fs.mkdtemp("/tmp/auxinux-vm-template-").catch(async (err) => {
+    await fs.unlink(diskPath).catch(() => {});
+    throw err;
+  });
 
   try {
     // --no-same-owner / -p kept off: extract as the runner user, no setuid bits.
@@ -3762,6 +3837,8 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
       if (match) sourceDisk = match;
     }
 
+    // H2: no backing file / data file / symlink out of the archive.
+    await assertSafeExtractedImage(sourceDisk, tempDir);
     // Validate the disk (also checks the qcow2 backing chain) before importing.
     await execFileAsync("qemu-img", ["check", sourceDisk]).catch((err) => {
       throw new Error(`Template disk failed integrity check: ${err instanceof Error ? err.message : String(err)}`);
@@ -3786,7 +3863,7 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
       videoModel,
     });
     const xmlPath = path.join(tempDir, `${name}.xml`);
-    await fs.writeFile(xmlPath, xml);
+    await fs.writeFile(xmlPath, xml, { mode: 0o600 });
     await virsh("define", xmlPath);
     if (autostart) await virsh("autostart", name);
     return { ok: true, name, diskPath, vcpus, memoryMb };
@@ -4211,8 +4288,8 @@ async function disposableAction(nameRaw: string, action: string) {
   try {
     await withVmDefineLock(name, async () => {
       const current = await dumpDomainXmlForDefine(name, true);
-      const tmp = `/tmp/auxinux-convert-${name}-${Date.now()}.xml`;
-      await fs.writeFile(tmp, convertedDomainXml(current, disk.source, flat));
+      const tmp = runnerTmpFile(`auxinux-convert-${name}-${Date.now()}.xml`);
+      await fs.writeFile(tmp, convertedDomainXml(current, disk.source, flat), { mode: 0o600 });
       try {
         await virsh("define", tmp);
       } finally {
@@ -4371,8 +4448,8 @@ async function quickCreateVm(p: Record<string, unknown>) {
 async function redefineDomain(name: string, transform: (xml: string) => string) {
   await withVmDefineLock(name, async () => {
     const xml = transform(await dumpDomainXmlForDefine(name, true));
-    const tmp = `/tmp/auxinux-autoinstall-${name}-${Date.now()}.xml`;
-    await fs.writeFile(tmp, xml);
+    const tmp = runnerTmpFile(`auxinux-autoinstall-${name}-${Date.now()}.xml`);
+    await fs.writeFile(tmp, xml, { mode: 0o600 });
     try {
       await virsh("define", tmp);
     } finally {
