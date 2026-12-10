@@ -57,6 +57,16 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_USER="auxinuxvirtual"
 DOCKER_KEYRING="/etc/apt/keyrings/docker.gpg"
 NODESOURCE_LIST="/etc/apt/sources.list.d/nodesource.list"
+NODESOURCE_KEYRING="/etc/apt/keyrings/nodesource.gpg"
+# APT signing keys are trusted only if their primary-key fingerprint matches.
+# NodeSource: "NSolid <nsolid-gpg@nodesource.com>", RSA 2048, created 2016-05-23
+# (https://github.com/nodesource/distributions — key served at the URL below).
+NODESOURCE_GPG_URL="https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
+NODESOURCE_GPG_FINGERPRINT="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
+# Docker: "Docker Release (CE deb) <docker@docker.com>", RSA 4096, created
+# 2017-02-22 (https://docs.docker.com/engine/install/debian/).
+DOCKER_GPG_URL="https://download.docker.com/linux/debian/gpg"
+DOCKER_GPG_FINGERPRINT="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 DOCKER_LIST="/etc/apt/sources.list.d/docker.list"
 PROJECT_VERSION="unknown"
 REQUIRED_RELEASE_FILES=(
@@ -111,11 +121,11 @@ Mode behavior:
   clean    Like reset but goes further: removes node_modules, dist/, build artifacts,
            systemd units, .bak backup files, and iptables rules — then reinstalls fresh.
 
-Automatic recovery:
-  On startup, install.sh detects residue from a previously aborted run (systemd
-  units present without the completion marker) and runs a safe clean-up before
-  proceeding. This avoids the "invalid ELF header" / stale-config issues that
-  occur when a half-built install is rerun.
+Previously aborted install:
+  When systemd units are present without the completion marker, install.sh
+  only reports it and continues: native modules and dist/ are rebuilt and the
+  units rewritten anyway, and portal data (database, SSL, settings) is NEVER
+  erased automatically. Run -reset or -clean explicitly for a clean slate.
 
 Notes:
   - reset/clean do NOT remove the Debian OS itself.
@@ -203,6 +213,21 @@ validate_release_sources() {
 
     info "Detected Virtua version: ${PROJECT_VERSION}"
     success "Release content validation passed"
+}
+
+# A tree extracted (as root) from a release archive that stored the builder's
+# uid/gid (1000) keeps that owner, so that local account could rewrite code
+# root runs. Give such a tree back to root once. Only for release-archive trees
+# (.auxinux-release-version, written by release.sh): a developer's git checkout
+# is left alone. The tree holds application code only (no pools, no rootfs).
+secure_release_tree_ownership() {
+    [[ -f "$INSTALL_DIR/.auxinux-release-version" ]] || return 0
+    [[ "$INSTALL_DIR" != "/" ]] || return 0
+    local foreign
+    foreign="$(find "$INSTALL_DIR" -xdev \( ! -uid 0 -o ! -gid 0 \) -print -quit 2>/dev/null || true)"
+    [[ -n "$foreign" ]] || return 0
+    warn "Release tree ${INSTALL_DIR} has files not owned by root (e.g. ${foreign}); handing it back to root:root"
+    chown -R -h root:root "$INSTALL_DIR"
 }
 
 backup_file_if_exists() {
@@ -1010,8 +1035,7 @@ reset_portal_state() {
     systemctl daemon-reload
 }
 
-# Aggressive full-wipe used by `-clean` and by the automatic recovery path when
-# we detect an incomplete previous install. Strictly more thorough than
+# Aggressive full-wipe used by `-clean` only. Strictly more thorough than
 # `reset_portal_state`: also drops .bak backup files, the API .env, iptables
 # rules opened by the previous run, the systemd restart-failure counter, and
 # any stale runner socket.
@@ -1058,14 +1082,15 @@ clean_full_wipe() {
     success "Full wipe done — fresh install will follow"
 }
 
-# Detect residue from a previously aborted install. Triggers when:
-#   - systemd unit files exist (so something tried to install), AND
-#   - the completion marker is missing (so the previous run never reached
-#     the end), AND
-#   - we are NOT in update/repair/reset/clean (those modes know what they
-#     want and shouldn't be second-guessed).
-# When triggered, run clean_full_wipe automatically to avoid the "invalid
-# ELF header" / stale .env class of bugs reported in the field.
+# Detect residue from a previously aborted install: systemd unit files exist
+# but the completion marker is missing, in plain `install` mode.
+# This used to run clean_full_wipe, erasing the database, SSL keys and settings
+# without anyone asking — and the marker is also missing on every server
+# installed before it existed, so a plain rerun of install.sh wiped a working
+# panel. Portal data is now only ever removed by an explicit -reset / -clean.
+# The rest of this run already handles a half-built install: install_node_modules
+# re-extracts the native modules ("invalid ELF header"), build_project rebuilds
+# dist/, write_env_file keeps .env values and write_systemd_units rewrites units.
 auto_recover_from_failed_install() {
     [[ "$MODE" != "install" ]] && return 0
 
@@ -1076,11 +1101,12 @@ auto_recover_from_failed_install() {
 
     [[ -f "$INSTALL_COMPLETION_MARKER" ]] && return 0
 
-    step "Detected incomplete previous install — auto-recovery"
+    step "Detected a previous install without completion marker"
     warn "Found AuxiNux systemd units but no completion marker at ${INSTALL_COMPLETION_MARKER}."
-    warn "Running a full wipe to remove stale binaries / .env / units before reinstalling."
-    warn "Portal data under ${AUXINUX_DATA_DIR} will be erased; pools, snapshots, images, templates and compose projects are kept."
-    clean_full_wipe
+    warn "Continuing WITHOUT erasing anything: dependencies, build and units are refreshed by this run."
+    warn "Portal data under ${AUXINUX_DATA_DIR} is kept. For a clean slate run: install.sh -reset (or -clean)."
+    systemctl reset-failed auxinuxvirtual-api 2>/dev/null || true
+    systemctl reset-failed auxinuxvirtual-runner 2>/dev/null || true
 }
 
 # Called at the very end of main(), once everything else succeeded.
@@ -1096,10 +1122,8 @@ apply_mode_preflight() {
 
     case "$MODE" in
         install)
-            # If the previous run died mid-install (no completion marker but
-            # systemd units present), automatically clean residue before
-            # proceeding so we don't drag stale binaries / .env / cgroup
-            # state into the new install.
+            # A previous run that died mid-install is only reported: data is
+            # never wiped outside an explicit -reset / -clean.
             auto_recover_from_failed_install
             ;;
         update)
@@ -1191,13 +1215,22 @@ FallbackDNS=9.9.9.9 1.0.0.1
 DNSStubListener=yes
 EOF
         systemctl restart systemd-resolved
+    elif resolv_conf_is_managed; then
+        # A symlink (resolvconf, a stub of an inactive systemd-resolved) or a
+        # file generated by NetworkManager / resolvconf: writing it
+        # fights its owner (or writes through the link). Leave it to its owner.
+        warn "/etc/resolv.conf is managed by another tool ($(resolv_conf_owner)); not rewriting it."
+        warn "Configure an upstream DNS server there (e.g. nmcli connection modify <conn> ipv4.dns 1.1.1.1) and rerun."
     else
-        backup_file_if_exists /etc/resolv.conf
-        cat > /etc/resolv.conf <<'EOF'
-# Written by AuxiNux installer because no resolver was configured.
-nameserver 1.1.1.1
-nameserver 8.8.8.8
-EOF
+        local fallback_content
+        fallback_content="$(printf '%s\n' \
+            "# Written by AuxiNux installer because no resolver was configured." \
+            "nameserver 1.1.1.1" \
+            "nameserver 8.8.8.8")"
+        if [[ "$(cat /etc/resolv.conf 2>/dev/null)" != "$fallback_content" ]]; then
+            backup_file_if_exists /etc/resolv.conf
+            printf '%s\n' "$fallback_content" > /etc/resolv.conf
+        fi
     fi
 
     # Re-test. If it still fails, the issue is outbound network (firewall, no
@@ -1208,11 +1241,55 @@ EOF
     info "DNS resolution working again — using 1.1.1.1 / 8.8.8.8"
 }
 
+# Who owns /etc/resolv.conf, if not the administrator by hand.
+resolv_conf_owner() {
+    local file="${RESOLV_CONF_PATH:-/etc/resolv.conf}"
+    if [[ -L "$file" ]]; then
+        echo "symlink to $(readlink "$file")"
+    elif systemctl is-active NetworkManager.service >/dev/null 2>&1; then
+        echo "NetworkManager"
+    elif [[ -f "$file" ]] && grep -qiE 'generated by (NetworkManager|resolvconf)|DO NOT EDIT THIS FILE BY HAND' "$file" 2>/dev/null; then
+        grep -m1 -iE 'generated by (NetworkManager|resolvconf)|DO NOT EDIT THIS FILE BY HAND' "$file" | sed 's/^#[[:space:]]*//'
+    fi
+}
+
+resolv_conf_is_managed() {
+    [[ -n "$(resolv_conf_owner)" ]]
+}
+
+# Fetch an APT signing key over HTTPS and install it as a binary keyring ONLY
+# if its primary key fingerprint is the expected one. A key served by a
+# compromised mirror/CDN is refused instead of being trusted for every future
+# package of that repository.
+#   $1 = key URL   $2 = expected fingerprint (40 hex)   $3 = keyring path
+install_verified_apt_key() {
+    local url="$1" expected="${2^^}" keyring="$3" tmp_key fingerprints
+    tmp_key="$(mktemp)"
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp_key"; then
+        rm -f "$tmp_key"
+        error "Unable to download the APT signing key from ${url}"
+    fi
+    fingerprints="$(gpg --batch --with-colons --show-keys "$tmp_key" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')"
+    if ! grep -qx "$expected" <<<"$fingerprints"; then
+        rm -f "$tmp_key"
+        error "APT signing key from ${url} has fingerprint(s) [${fingerprints//$'\n'/ }], expected ${expected}. Refusing to trust it (possible tampering) — check the vendor's published fingerprint."
+    fi
+    if [[ "$(grep -c . <<<"$fingerprints")" -ne 1 ]]; then
+        rm -f "$tmp_key"
+        error "APT signing key file from ${url} contains several keys; refusing to trust them all."
+    fi
+    install -m 0755 -d "$(dirname "$keyring")"
+    gpg --batch --yes --dearmor -o "${keyring}.tmp" "$tmp_key"
+    chmod 0644 "${keyring}.tmp"
+    mv -f "${keyring}.tmp" "$keyring"
+    rm -f "$tmp_key"
+    info "Verified APT signing key ${expected} -> ${keyring}"
+}
+
 configure_docker_repo() {
     install -m 0755 -d /etc/apt/keyrings
     if [[ ! -f "$DOCKER_KEYRING" ]]; then
-        curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o "$DOCKER_KEYRING"
-        chmod a+r "$DOCKER_KEYRING"
+        install_verified_apt_key "$DOCKER_GPG_URL" "$DOCKER_GPG_FINGERPRINT" "$DOCKER_KEYRING"
     fi
 
     cat > "$DOCKER_LIST" <<EOF
@@ -1220,6 +1297,10 @@ deb [arch=amd64 signed-by=${DOCKER_KEYRING}] https://download.docker.com/linux/d
 EOF
 }
 
+# NodeSource signed APT repository, configured directly — the former
+# `curl https://deb.nodesource.com/setup_XX.x | bash -` ran an unverified remote
+# script as root. Any failure here stops the install loudly (error) instead of
+# falling back to piping a script into bash.
 configure_nodesource_repo() {
     if command -v node >/dev/null 2>&1; then
         local current_major
@@ -1230,7 +1311,18 @@ configure_nodesource_repo() {
         fi
     fi
 
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash -
+    install_verified_apt_key "$NODESOURCE_GPG_URL" "$NODESOURCE_GPG_FINGERPRINT" "$NODESOURCE_KEYRING"
+    cat > "$NODESOURCE_LIST" <<EOF
+deb [arch=amd64 signed-by=${NODESOURCE_KEYRING}] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main
+EOF
+    # Prefer NodeSource's nodejs over Debian's older one (what setup_XX.x did).
+    install -m 0755 -d /etc/apt/preferences.d
+    cat > /etc/apt/preferences.d/nodejs <<'EOF'
+Package: nodejs
+Pin: origin deb.nodesource.com
+Pin-Priority: 600
+EOF
+    apt-get update -qq "${APT_LOCK_OPT[@]}" || error "apt-get update failed after adding the NodeSource repository"
 }
 
 install_system_packages() {
@@ -1305,7 +1397,9 @@ install_node_stack() {
     command -v node >/dev/null 2>&1 || error "Node.js is missing after installation"
     command -v npm >/dev/null 2>&1 || error "npm is missing after installation"
 
-    npm install -g npm@latest --quiet || warn "npm update skipped"
+    # npm is the one bundled with the NodeSource nodejs package: no
+    # `npm install -g npm@latest` as root (unpinned code from the registry on
+    # every run).
     success "Node.js $(node --version)"
     success "npm $(npm --version)"
 }
@@ -1377,18 +1471,27 @@ net.bridge.bridge-nf-call-ip6tables = 1
 EOF
     sysctl --system >/dev/null 2>&1 || warn "sysctl changes were only partially applied"
 
-    install -d -m 0755 /etc/docker
-    backup_file_if_exists /etc/docker/daemon.json
-    # "dns" is set explicitly because on Debian 13 /etc/resolv.conf typically
-    # only contains the systemd-resolved stub resolver at 127.0.0.53. Docker
-    # strips loopback addresses from inherited resolvers (they can't reach
-    # the host's resolver from inside a container netns) and would otherwise
-    # leave containers with NO usable nameserver — producing:
-    #   "lookup registry-1.docker.io: Temporary failure in name resolution"
-    # at first `docker pull`. The Cloudflare + Google pair is broadly
-    # reachable; deployments that need internal DNS should override this in
-    # /etc/docker/daemon.json after installation.
-    cat > /etc/docker/daemon.json <<'EOF'
+    configure_docker_daemon_json
+
+    ensure_network_interfaces_include
+}
+
+# Set when configure_docker_daemon_json changed /etc/docker/daemon.json, so
+# Docker is only restarted when its configuration actually changed.
+DOCKER_DAEMON_CONFIG_CHANGED=0
+DOCKER_DAEMON_JSON="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+
+# Virtua's Docker defaults.
+# "dns" is set explicitly because on Debian 13 /etc/resolv.conf typically
+# only contains the systemd-resolved stub resolver at 127.0.0.53. Docker
+# strips loopback addresses from inherited resolvers (they can't reach
+# the host's resolver from inside a container netns) and would otherwise
+# leave containers with NO usable nameserver — producing:
+#   "lookup registry-1.docker.io: Temporary failure in name resolution"
+# at first `docker pull`. Deployments that need internal DNS set their own
+# "dns" in /etc/docker/daemon.json: it is kept across updates.
+docker_daemon_defaults_json() {
+    cat <<'EOF'
 {
   "log-driver": "json-file",
   "log-opts": {
@@ -1407,16 +1510,66 @@ EOF
   }
 }
 EOF
-
-    ensure_network_interfaces_include
 }
 
-configure_lxc_networking() {
-    step "Configure LXC bridge networking"
+# Write the Docker defaults without ever discarding the administrator's keys:
+#   - no file (or blank): write the defaults;
+#   - existing JSON object: add only the default keys it lacks (deep merge,
+#     every existing value wins), never "storage-driver" (switching the driver
+#     of an existing Docker hides all its images and containers);
+#   - unreadable JSON: left untouched, with a warning.
+# The file is only rewritten (after a .bak copy) when the result differs.
+configure_docker_daemon_json() {
+    local file="$DOCKER_DAEMON_JSON" defaults merged
+    install -d -m 0755 "$(dirname "$file")"
+    defaults="$(docker_daemon_defaults_json)"
 
-    if systemctl list-unit-files lxc-net.service >/dev/null 2>&1; then
-        backup_file_if_exists /etc/default/lxc-net
-        cat > /etc/default/lxc-net <<'EOF'
+    if [[ ! -s "$file" ]] || [[ -z "$(tr -d '[:space:]' < "$file")" ]]; then
+        printf '%s\n' "$defaults" > "$file"
+        DOCKER_DAEMON_CONFIG_CHANGED=1
+        info "Docker daemon configuration written: $file"
+        return 0
+    fi
+
+    if ! command -v jq >/dev/null 2>&1; then
+        warn "jq is unavailable; leaving existing $file untouched"
+        return 0
+    fi
+    if ! jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
+        warn "$file is not a JSON object; leaving it untouched (Docker defaults not applied)"
+        return 0
+    fi
+
+    merged="$(jq -S --argjson defaults "$defaults" '($defaults | del(."storage-driver")) * .' "$file")" || {
+        warn "Unable to merge Docker defaults into $file; leaving it untouched"
+        return 0
+    }
+    if [[ "$merged" == "$(jq -S . "$file")" ]]; then
+        info "Docker daemon configuration already up to date: $file"
+        return 0
+    fi
+    backup_file_if_exists "$file"
+    printf '%s\n' "$merged" > "${file}.tmp"
+    mv -f "${file}.tmp" "$file"
+    DOCKER_DAEMON_CONFIG_CHANGED=1
+    info "Docker daemon configuration: missing Virtua defaults added, existing keys kept"
+}
+
+LXC_NET_DEFAULTS="${LXC_NET_DEFAULTS:-/etc/default/lxc-net}"
+
+# Enable the lxcbr0 bridge for LXC. A file that already enables the bridge is
+# the administrator's (or a previous run's) configuration and is kept as-is:
+# rewriting it at every update reverted any subnet change made to avoid an
+# address collision. Only a missing file or one with the bridge disabled (the
+# distribution default) gets Virtua's settings, after a .bak copy.
+configure_lxc_net_defaults() {
+    local file="$LXC_NET_DEFAULTS"
+    if [[ -f "$file" ]] && grep -qE '^[[:space:]]*USE_LXC_BRIDGE=["'"'"']?true["'"'"']?[[:space:]]*$' "$file"; then
+        info "lxc-net already enables its bridge; keeping $file"
+        return 0
+    fi
+    backup_file_if_exists "$file"
+    cat > "$file" <<'EOF'
 USE_LXC_BRIDGE="true"
 LXC_BRIDGE="lxcbr0"
 LXC_ADDR="10.0.3.1"
@@ -1425,7 +1578,14 @@ LXC_NETWORK="10.0.3.0/24"
 LXC_DHCP_RANGE="10.0.3.100,10.0.3.200"
 LXC_DHCP_MAX="101"
 EOF
-        info "Configured lxc-net defaults for lxcbr0"
+    info "Configured lxc-net defaults for lxcbr0"
+}
+
+configure_lxc_networking() {
+    step "Configure LXC bridge networking"
+
+    if systemctl list-unit-files lxc-net.service >/dev/null 2>&1; then
+        configure_lxc_net_defaults
     else
         warn "lxc-net.service is unavailable; lxcbr0 DHCP bridge may need manual setup"
     fi
@@ -1468,7 +1628,13 @@ EOF
     fi
 
     if systemctl list-unit-files docker.service >/dev/null 2>&1; then
-        systemctl restart docker.service >/dev/null 2>&1 || true
+        # Restart only to apply a changed daemon.json or to recover a stopped
+        # daemon / missing bridge, not on every update.
+        if [[ "$DOCKER_DAEMON_CONFIG_CHANGED" == "1" ]] \
+            || ! systemctl is-active --quiet docker.service \
+            || ! ip link show docker0 >/dev/null 2>&1; then
+            systemctl restart docker.service >/dev/null 2>&1 || true
+        fi
         if ip link show docker0 >/dev/null 2>&1; then
             info "Docker default bridge ready: docker0"
         else
@@ -1843,6 +2009,54 @@ EOF
     success "Systemd units created"
 }
 
+# True when one `ufw show added` line is an allow/limit rule covering TCP port
+# $2 (plain, source-restricted, multiport, range or the app profile $3).
+# Deny/reject/route rules and UDP-only rules do not count.
+ufw_rule_covers_port() {
+    local line="$1" port="$2" app="${3:-}" spec lo hi item
+    line="${line%% comment *}"
+    [[ "$line" =~ ^ufw[[:space:]]+(allow|limit)[[:space:]] ]] || return 1
+    [[ "$line" =~ ^ufw[[:space:]]+(allow|limit)[[:space:]]+out[[:space:]] ]] && return 1
+    if [[ -n "$app" && "$line" =~ (^|[[:space:]\"\'])(${app})([[:space:]\"\']|$) ]]; then
+        return 0
+    fi
+    [[ "$line" =~ proto[[:space:]]+udp ]] && return 1
+    # `... port P[,Q][:R] ...` (extended syntax) or a bare `P[/tcp]` (simple syntax).
+    if [[ "$line" =~ [[:space:]]port[[:space:]]+([0-9,:]+) ]]; then
+        spec="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^ufw[[:space:]]+(allow|limit)[[:space:]]+(in[[:space:]]+)?(on[[:space:]]+[^[:space:]]+[[:space:]]+)?([0-9][0-9,:]*)(/tcp)?([[:space:]]|$) ]]; then
+        spec="${BASH_REMATCH[4]}"
+    else
+        return 1
+    fi
+    local -a items
+    IFS=',' read -r -a items <<< "$spec"
+    for item in "${items[@]}"; do
+        if [[ "$item" == *:* ]]; then
+            lo="${item%%:*}"; hi="${item##*:}"
+            [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || continue
+            (( port >= lo && port <= hi )) && return 0
+        elif [[ "$item" == "$port" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Open TCP port $1 in ufw only if no existing rule already admits it.
+#   $1 = port  $2 = comment  $3 = `ufw show added` output  $4 = ufw app profile
+ufw_ensure_admin_port() {
+    local port="$1" comment="$2" added="$3" app="${4:-}" line
+    while IFS= read -r line; do
+        if ufw_rule_covers_port "$line" "$port" "$app"; then
+            info "ufw: keeping the existing rule for ${port}/tcp: ${line#ufw }"
+            return 0
+        fi
+    done <<< "$added"
+    ufw allow "${port}/tcp" comment "$comment" >/dev/null 2>&1 || true
+    info "ufw: allowed ${port}/tcp (${comment}) — no rule admitted it"
+}
+
 configure_firewall() {
     step "Configure firewall"
 
@@ -1858,13 +2072,16 @@ configure_firewall() {
     # ${AUXINUX_DATA_DIR}/firewall/migration-0.8.16.log.
     if command -v ufw >/dev/null 2>&1; then
         # ufw is the admin's tool: only make sure the panel and SSH stay reachable
-        # through it (admin access), never anything else.
-        ufw allow "${AUXINUX_PORT}/tcp" comment "AuxiNux Web UI" >/dev/null 2>&1 || true
-        ufw allow 22/tcp comment "SSH" >/dev/null 2>&1 || true
-        # Remove the rules older installers added without being asked (matched on
-        # our own comments, so an admin's rule for the same port is left alone).
+        # through it (admin access), never anything else. A port is opened only
+        # when ufw has no allow/limit rule for it at all: re-adding a plain
+        # `allow` at every update cancelled an admin's source restriction
+        # (e.g. `ufw allow from 203.0.113.0/24 to any port 22 proto tcp`).
         local added spec port comment
         added="$(ufw show added 2>/dev/null || true)"
+        ufw_ensure_admin_port "${AUXINUX_PORT}" "AuxiNux Web UI" "$added"
+        ufw_ensure_admin_port 22 "SSH" "$added" "OpenSSH|ssh"
+        # Remove the rules older installers added without being asked (matched on
+        # our own comments, so an admin's rule for the same port is left alone).
         for spec in "3389/tcp|AuxiNux RDP Remote console" \
                     "80/tcp|AuxiNux HTTP (Let's Encrypt challenge + redirect)" \
                     "443/tcp|AuxiNux HTTPS"; do
@@ -1874,7 +2091,7 @@ configure_firewall() {
                 info "Removed ufw rule ${port} added by an older installer (${comment})"
             fi
         done
-        info "ufw: only ${AUXINUX_PORT}/tcp (web UI) and 22/tcp (SSH) are ensured"
+        info "ufw: only ${AUXINUX_PORT}/tcp (web UI) and 22/tcp (SSH) are ensured (existing rules kept)"
     fi
     info "Host ports are opened only by explicit Virtua firewall rules (Network → Firewall)"
 }
@@ -1970,6 +2187,7 @@ main() {
     ensure_apt_prereqs
     validate_platform
     validate_release_sources
+    secure_release_tree_ownership
     apply_mode_preflight
 
     step "Update system packages"

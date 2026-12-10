@@ -264,7 +264,17 @@ create_archive() {
     printf '%s\n' "$VERSION" > "$dest/.auxinux-release-version"
 
     info "Compressing to $ARCHIVE_NAME..."
-    tar czf "$ARCHIVE_PATH" -C "$tmp_dir" "$DEST_DIR_NAME"
+    # Entries are stored as root:root (0:0). install.sh is run by root from the
+    # extracted tree; with the builder's uid (1000) kept in the archive, root's
+    # `tar x` restored it and that local account could rewrite the code root
+    # runs (privilege escalation).
+    local -a owner_args
+    if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        owner_args=(--owner=0 --group=0 --numeric-owner)
+    else
+        owner_args=(--uid 0 --gid 0 --uname root --gname root)
+    fi
+    tar "${owner_args[@]}" -czf "$ARCHIVE_PATH" -C "$tmp_dir" "$DEST_DIR_NAME"
 
     archive_size="$(du -sh "$ARCHIVE_PATH" | cut -f1)"
     success "Archive created: $ARCHIVE_PATH ($archive_size)"
@@ -291,7 +301,7 @@ print_deploy_instructions() {
         echo ""
         echo "  ssh ${server_example}"
         echo "  cd /tmp"
-        echo "  tar xzf ${ARCHIVE_NAME}"
+        echo "  sudo tar --no-same-owner -xzf ${ARCHIVE_NAME}"
         echo "  sudo bash auxinux-vdm/INSTALL/vdm-install.sh"
         echo ""
         echo "  # Update / repair / reset"
@@ -307,7 +317,7 @@ print_deploy_instructions() {
         echo ""
         echo "  ssh ${server_example}"
         echo "  mkdir -p /opt/auxinuxvirtual"
-        echo "  tar xzf /opt/${ARCHIVE_NAME} -C /opt/auxinuxvirtual --strip-components=1"
+        echo "  sudo tar --no-same-owner -xzf /opt/${ARCHIVE_NAME} -C /opt/auxinuxvirtual --strip-components=1"
         echo "  sudo bash /opt/auxinuxvirtual/INSTALL/install.sh -update"
     fi
 
