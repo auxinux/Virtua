@@ -46,7 +46,7 @@ export function sanitizeRestoredDomainXml(xml: string, primaryDiskPath: string):
 
   let out = xml;
   for (const tag of [
-    "hostdev", "filesystem", "redirdev", "redirfilter", "smartcard", "shmem", "parallel",
+    "hostdev", "filesystem", "smartcard", "shmem", "parallel",
     "seclabel", "emulator", "kernel", "initrd", "cmdline", "dtb", "nvram", "sysinfo", "smbios",
     "blkiotune", "launchSecurity", "vsock",
   ]) {
@@ -98,6 +98,8 @@ export function sanitizeRestoredDomainXml(xml: string, primaryDiskPath: string):
     });
   }
 
+  // SPICE USB redirection (client-side devices) is fine; tcp/file backends are not.
+  out = mapBlocks(out, "redirdev", (block) => (openingAttr(block, "type") === "spicevmc" ? block : null));
   out = mapBlocks(out, "input", (block) => {
     const type = openingAttr(block, "type") ?? "";
     return type === "evdev" || type === "passthrough" ? null : block;
