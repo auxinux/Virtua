@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { promisify } from "util";
 import * as fs from "fs/promises";
 import { buildDockerMigrationManifest, type DockerMigrationManifest } from "./dockerMigration";
+import { assertDockerConfigAllowed, isTrustedCaller, normalizeBindHostPath } from "./dockerPolicy";
 
 const execFileAsync = promisify(execFile);
 
@@ -410,6 +411,74 @@ async function listContainers() {
   }).filter(Boolean);
 }
 
+interface ContainerRunSpec {
+  name: string;
+  image: string;
+  restartPolicy: string;
+  privileged: boolean;
+  ports: Array<{ hostPort: number; containerPort: number; protocol: string; hostIp?: string }>;
+  /** Bind mounts (absolute host path). */
+  volumes: Array<{ hostPath: string; containerPath: string; mode: string }>;
+  /** Named Docker volumes (kept across a recreate — B8). */
+  namedVolumes?: Array<{ name: string; containerPath: string; mode: string }>;
+  env: string[];
+  cpuLimit?: number;
+  memoryMb?: number;
+  network?: string;
+  ipAddress?: string;
+  macAddress?: string;
+  command?: string;
+}
+
+/** argv for `docker run -d` / `docker create` (without the leading verb flags). */
+function buildContainerArgs(spec: ContainerRunSpec, verb: "run" | "create"): string[] {
+  const args = [verb, ...(verb === "run" ? ["-d"] : []), "--name", spec.name, `--restart=${spec.restartPolicy}`];
+  if (spec.privileged) args.push("--privileged");
+  for (const port of spec.ports) {
+    const bind = port.hostIp ? `${port.hostIp}:${port.hostPort}:${port.containerPort}/${port.protocol}` : `${port.hostPort}:${port.containerPort}/${port.protocol}`;
+    args.push("-p", bind);
+  }
+  for (const vol of spec.volumes) args.push("-v", `${vol.hostPath}:${vol.containerPath}:${vol.mode}`);
+  for (const vol of spec.namedVolumes ?? []) args.push("-v", `${vol.name}:${vol.containerPath}:${vol.mode}`);
+  for (const value of spec.env) args.push("-e", value);
+  if (spec.cpuLimit) args.push("--cpus", String(spec.cpuLimit));
+  if (spec.memoryMb) args.push("-m", `${spec.memoryMb}m`);
+  if (spec.network) args.push("--network", spec.network);
+  if (spec.ipAddress) args.push("--ip", spec.ipAddress);
+  if (spec.macAddress) args.push("--mac-address", spec.macAddress);
+  args.push(spec.image);
+  if (spec.command) args.push(...splitCommandArgs(spec.command));
+  return args;
+}
+
+/** realpath() of each bind source when it exists — Docker follows symlinks, so
+ * a symlink planted in a user-writable directory must not smuggle /etc in. */
+async function resolveBindSources(paths: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const hostPath of paths) {
+    out.push(hostPath);
+    const real = await fs.realpath(hostPath).catch(() => null);
+    if (real && real !== hostPath) out.push(real);
+  }
+  return out;
+}
+
+/** H1: refuse privileged / host network / sensitive binds for an untrusted caller. */
+async function enforceDockerPolicy(spec: ContainerRunSpec, trustedCaller: boolean) {
+  assertDockerConfigAllowed({
+    privileged: spec.privileged,
+    network: spec.network,
+    bindHostPaths: trustedCaller ? [] : await resolveBindSources(spec.volumes.map((v) => v.hostPath)),
+  }, trustedCaller);
+}
+
+function validateVolumeName(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/.test(value)) {
+    throw new Error("Invalid Docker volume name");
+  }
+  return value;
+}
+
 async function runContainer(p: Record<string, unknown>, start = true) {
   const name = validateDockerName(p.name);
   const image = validateDockerImage(p.image);
@@ -423,10 +492,10 @@ async function runContainer(p: Record<string, unknown>, start = true) {
   const network = p.network ? validateDockerNetworkName(p.network) : undefined;
   const ipAddress = validateIpv4Address(p.ipAddress, "Docker static IP");
   const macAddress = validateMacAddress(p.macAddress);
-  const privileged = (p.privileged as boolean) ?? false;
+  const privileged = p.privileged === true;
 
-  if (cpuLimit !== undefined && (cpuLimit < 0 || cpuLimit > 1024)) throw new Error("Invalid cpuLimit: must be 0–1024");
-  if (memoryMb !== undefined && (memoryMb < 4 || memoryMb > 1_048_576)) throw new Error("Invalid memoryMb: must be 4–1048576");
+  if (cpuLimit !== undefined && (!Number.isFinite(cpuLimit) || cpuLimit < 0 || cpuLimit > 1024)) throw new Error("Invalid cpuLimit: must be 0–1024");
+  if (memoryMb !== undefined && (!Number.isFinite(memoryMb) || memoryMb < 4 || memoryMb > 1_048_576)) throw new Error("Invalid memoryMb: must be 4–1048576");
 
   const ports = rawPorts.map((port) => ({
     hostPort: validatePortNumber(port.hostPort, "hostPort"),
@@ -435,7 +504,7 @@ async function runContainer(p: Record<string, unknown>, start = true) {
     hostIp: port.hostIp ? validateIpv4Address(port.hostIp, "port hostIp") : undefined,
   }));
   const volumes = rawVolumes.map((vol) => ({
-    hostPath: validateHostPath(vol.hostPath, "volume hostPath"),
+    hostPath: normalizeBindHostPath(vol.hostPath, "volume hostPath"),
     containerPath: validateContainerPath(vol.containerPath, "volume containerPath"),
     mode: validateVolumeMode(vol.mode),
   }));
@@ -444,28 +513,15 @@ async function runContainer(p: Record<string, unknown>, start = true) {
     throw new Error("Docker static IP requires a user-defined Docker network");
   }
 
+  const spec: ContainerRunSpec = { name, image, restartPolicy, privileged, ports, volumes, env, cpuLimit, memoryMb, network, ipAddress, macAddress, command };
+  await enforceDockerPolicy(spec, isTrustedCaller(p));
+
   await ensureDockerNetworkReady(network);
   await ensureImageAvailable(image);
 
   // `docker create` builds the container exactly like `docker run -d` but does
   // not start it — used to restore a container that was stopped on the source.
-  const args = [start ? "run" : "create", ...(start ? ["-d"] : []), "--name", name, `--restart=${restartPolicy}`];
-  if (privileged) args.push("--privileged");
-  for (const port of ports) {
-    const bind = port.hostIp ? `${port.hostIp}:${port.hostPort}:${port.containerPort}/${port.protocol}` : `${port.hostPort}:${port.containerPort}/${port.protocol}`;
-    args.push("-p", bind);
-  }
-  for (const vol of volumes) args.push("-v", `${vol.hostPath}:${vol.containerPath}:${vol.mode}`);
-  for (const value of env) args.push("-e", value);
-  if (cpuLimit) args.push("--cpus", String(cpuLimit));
-  if (memoryMb) args.push("-m", `${memoryMb}m`);
-  if (network) args.push("--network", network);
-  if (ipAddress) args.push("--ip", ipAddress);
-  if (macAddress) args.push("--mac-address", macAddress);
-  args.push(image);
-  if (command) args.push(...splitCommandArgs(command));
-
-  const id = (await docker(...args)).trim();
+  const id = (await docker(...buildContainerArgs(spec, start ? "run" : "create"))).trim();
   return { ok: true, id };
 }
 
@@ -587,9 +643,17 @@ async function inspectContainer(id: string) {
   const mounts = ((data.Mounts as Array<Record<string, unknown>>) ?? []).map((mount) => ({
     source: String(mount.Source ?? ""),
     destination: String(mount.Destination ?? ""),
-    mode: String(mount.Mode ?? "rw"),
+    mode: mount.RW === false ? "ro" : (String(mount.Mode ?? "") || "rw"),
     type: (mount.Type as "bind" | "volume" | "tmpfs") ?? "bind",
+    ...(mount.Type === "volume" && typeof mount.Name === "string" ? { name: mount.Name } : {}),
   }));
+  const networkEntries = (netCfg.Networks as Record<string, Record<string, unknown>> | undefined) ?? {};
+  const networkMode = String(hostCfg.NetworkMode ?? "");
+  const networkDetails = Object.entries(networkEntries).map(([netName, ep]) => {
+    const ipam = (ep?.IPAMConfig as Record<string, unknown> | null | undefined) ?? null;
+    const staticIp = ipam && typeof ipam.IPv4Address === "string" && ipam.IPv4Address ? ipam.IPv4Address : undefined;
+    return { name: netName, staticIp, primary: netName === networkMode };
+  });
 
   return {
     id: String(data.Id ?? ""),
@@ -602,6 +666,7 @@ async function inspectContainer(id: string) {
     env: ((cfg.Env as string[]) ?? []),
     mounts,
     networks: Object.keys((netCfg.Networks as Record<string, unknown>) ?? {}),
+    networkDetails,
     privileged: Boolean(hostCfg.Privileged),
     restartPolicy: String((hostCfg.RestartPolicy as Record<string, unknown>)?.Name ?? "no"),
     command: ((cfg.Cmd as string[]) ?? []).join(" "),
@@ -647,7 +712,7 @@ async function importContainerMigration(p: Record<string, unknown>) {
   await docker("load", "--input", archivePath);
   // A stopped source is restored with `docker create` (created but NOT started),
   // so its state is faithfully preserved and no race can leave the target running.
-  const result = await runContainer({ ...manifest, image: imageRef }, rawManifest.wasRunning);
+  const result = await runContainer({ ...manifest, image: imageRef, trustedCaller: isTrustedCaller(p) }, rawManifest.wasRunning);
   return { ...result, name: manifest.name };
 }
 
@@ -664,8 +729,11 @@ async function updateConfig(p: Record<string, unknown>) {
 // ── Full container editing (recreate) ────────────────────────────────────────
 // Docker cannot mutate ports/volumes/env/image/command on a live container, so
 // "editing" means: capture the current config, merge the requested changes, then
-// stop + remove + re-run the container. Named volumes and bind mounts are
-// preserved (we never `rm -v`), so container data survives the recreate.
+// re-create the container. The old container is NOT deleted first (B8): it is
+// stopped and renamed aside, the new one is created + started, and only then is
+// the old one removed. On any failure the new one is removed and the old one is
+// renamed back and restarted. Named volumes, bind mounts, CPU/RAM limits and
+// secondary networks are preserved (we never `rm -v`).
 
 interface RecreateInput {
   id: string;
@@ -682,6 +750,8 @@ interface RecreateInput {
   memoryMb?: number;
   restartPolicy?: string;
   privileged?: boolean;
+  /** See dockerPolicy.ts — only `true` marks an admin/internal caller. */
+  trustedCaller?: boolean;
 }
 
 async function recreateContainer(p: Record<string, unknown>) {
@@ -690,6 +760,7 @@ async function recreateContainer(p: Record<string, unknown>) {
 
   // 1. Capture the current container config so unspecified fields are preserved.
   const current = await inspectContainer(id);
+  const wasRunning = current.state === "running" || current.state === "restarting" || current.state === "paused";
 
   // 2. Merge: requested value wins, otherwise keep the current one.
   const name = input.name !== undefined ? validateDockerName(input.name) : current.name;
@@ -697,10 +768,11 @@ async function recreateContainer(p: Record<string, unknown>) {
   const command = input.command !== undefined ? input.command : current.command;
   const restartPolicy = input.restartPolicy !== undefined
     ? validateRestartPolicy(input.restartPolicy)
-    : (current.restartPolicy ?? "unless-stopped");
-  const privileged = input.privileged !== undefined ? Boolean(input.privileged) : Boolean(current.privileged);
-  const cpuLimit = input.cpuLimit !== undefined ? Number(input.cpuLimit) : undefined;
-  const memoryMb = input.memoryMb !== undefined ? Number(input.memoryMb) : undefined;
+    : validateRestartPolicy(ALLOWED_RESTART_POLICIES.has(current.restartPolicy) ? current.restartPolicy : "unless-stopped");
+  const privileged = input.privileged !== undefined ? input.privileged === true : Boolean(current.privileged);
+  // CPU/RAM: keep the current limits unless new ones are given (B8).
+  const cpuLimit = input.cpuLimit !== undefined ? Number(input.cpuLimit) : current.cpuLimit;
+  const memoryMb = input.memoryMb !== undefined ? Number(input.memoryMb) : current.memoryMb;
 
   // Ports: if provided, replace the whole set; otherwise keep current.
   const ports = input.ports !== undefined
@@ -710,73 +782,125 @@ async function recreateContainer(p: Record<string, unknown>) {
         protocol: validateProtocol(port.protocol),
         hostIp: port.hostIp ? validateIpv4Address(port.hostIp, "port hostIp") : undefined,
       }))
-    : (current.ports ?? []).map((port) => ({
+    : dedupePorts((current.ports ?? []).map((port) => ({
         hostPort: port.hostPort,
         containerPort: port.containerPort,
         protocol: port.protocol,
-        hostIp: port.hostIp,
-      }));
+        hostIp: port.hostIp && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(port.hostIp) && port.hostIp !== "0.0.0.0" ? port.hostIp : undefined,
+      })));
 
-  // Volumes: if provided, replace; otherwise keep current bind mounts.
+  // Bind mounts: if provided, replace; otherwise keep the current ones.
   const volumes = input.volumes !== undefined
     ? input.volumes.map((vol) => ({
-        hostPath: validateHostPath(vol.hostPath, "volume hostPath"),
+        hostPath: normalizeBindHostPath(vol.hostPath, "volume hostPath"),
         containerPath: validateContainerPath(vol.containerPath, "volume containerPath"),
         mode: validateVolumeMode(vol.mode),
       }))
     : (current.mounts ?? [])
         .filter((m) => m.type === "bind")
         .map((m) => ({
-          hostPath: m.source,
+          hostPath: normalizeBindHostPath(m.source, "volume hostPath"),
           containerPath: m.destination,
-          mode: m.mode ?? "rw",
+          mode: m.mode === "ro" ? "ro" : "rw",
         }));
+  // Named volumes are not editable from the UI: always keep them, unless a bind
+  // mount now targets the same container path.
+  const boundDestinations = new Set(volumes.map((v) => v.containerPath));
+  const namedVolumes = (current.mounts ?? [])
+    .filter((m): m is typeof m & { name: string } => m.type === "volume" && typeof (m as { name?: unknown }).name === "string")
+    .filter((m) => !boundDestinations.has(m.destination))
+    .map((m) => ({ name: validateVolumeName(m.name), containerPath: m.destination, mode: m.mode === "ro" ? "ro" : "rw" }));
 
   // Env: if provided, replace; otherwise keep current.
   const env = input.env !== undefined
     ? input.env.map((entry) => validateEnvVar(entry))
     : (current.env ?? []);
 
-  // Network: if provided, use it; otherwise keep the first (primary) network.
+  // Network: if provided, use it; otherwise keep the primary one.
+  const details = current.networkDetails ?? [];
+  const currentPrimary = details.find((n) => n.primary)?.name ?? current.networks?.[0];
   const network = input.network !== undefined
     ? (input.network ? validateDockerNetworkName(input.network) : undefined)
-    : (current.networks?.[0] ?? undefined);
+    : (currentPrimary ? validateDockerNetworkName(currentPrimary) : undefined);
+  const samePrimary = network === currentPrimary;
 
-  const ipAddress = validateIpv4Address(input.ipAddress, "Docker static IP");
+  // Keep the static IP of an unchanged primary network unless a new one is given.
+  const ipAddress = input.ipAddress !== undefined
+    ? validateIpv4Address(input.ipAddress, "Docker static IP")
+    : (samePrimary ? validateIpv4Address(details.find((n) => n.name === network)?.staticIp, "Docker static IP") : undefined);
   const macAddress = validateMacAddress(input.macAddress);
 
-  if (cpuLimit !== undefined && (cpuLimit < 0 || cpuLimit > 1024)) throw new Error("Invalid cpuLimit: must be 0–1024");
-  if (memoryMb !== undefined && (memoryMb < 4 || memoryMb > 1_048_576)) throw new Error("Invalid memoryMb: must be 4–1048576");
+  // Secondary networks (multi-NIC) are re-attached after creation (B8).
+  const secondaryNetworks = network === "host" || network === "none"
+    ? []
+    : details
+        .filter((n) => n.name !== network && n.name !== currentPrimary && n.name !== "host" && n.name !== "none")
+        .map((n) => ({ name: validateDockerNetworkName(n.name), staticIp: validateIpv4Address(n.staticIp, "secondary network IP") }));
+
+  if (cpuLimit !== undefined && (!Number.isFinite(cpuLimit) || cpuLimit < 0 || cpuLimit > 1024)) throw new Error("Invalid cpuLimit: must be 0–1024");
+  if (memoryMb !== undefined && (!Number.isFinite(memoryMb) || memoryMb < 4 || memoryMb > 1_048_576)) throw new Error("Invalid memoryMb: must be 4–1048576");
   if (ipAddress && (!network || network === "bridge" || network === "host" || network === "none")) {
     throw new Error("Docker static IP requires a user-defined Docker network");
   }
 
+  const spec: ContainerRunSpec = {
+    name, image, restartPolicy, privileged, ports, volumes, namedVolumes, env,
+    cpuLimit, memoryMb, network, ipAddress, macAddress, command,
+  };
+  // H1: the RESULTING config is checked, inherited values included — a
+  // non-admin must not be able to change the image/command of a privileged
+  // container either.
+  await enforceDockerPolicy(spec, isTrustedCaller(p));
+
   await ensureDockerNetworkReady(network);
+  for (const extra of secondaryNetworks) await ensureDockerNetworkReady(extra.name);
   await ensureImageAvailable(image);
 
-  // 3. Stop + remove the old container (keep volumes: no `-v`).
-  await docker("stop", id).catch(() => {});
-  await docker("rm", id).catch(() => {});
+  // 3. Stop the old container and move it aside (never delete it first).
+  const oldId = String(current.id || id);
+  const asideName = `${current.name || "container"}-virtua-old-${randomUUID().slice(0, 8)}`.slice(0, 128);
+  const oldRestart = ALLOWED_RESTART_POLICIES.has(current.restartPolicy) ? current.restartPolicy : "no";
+  await docker("stop", oldId).catch(() => {});
+  // Keep the daemon from restarting the old one behind our back meanwhile.
+  await docker("update", "--restart=no", oldId).catch(() => {});
+  await docker("rename", oldId, asideName);
 
-  // 4. Re-run with the merged config.
-  const args = ["run", "-d", "--name", name, `--restart=${restartPolicy}`];
-  if (privileged) args.push("--privileged");
-  for (const port of ports) {
-    const bind = port.hostIp ? `${port.hostIp}:${port.hostPort}:${port.containerPort}/${port.protocol}` : `${port.hostPort}:${port.containerPort}/${port.protocol}`;
-    args.push("-p", bind);
+  let newId = "";
+  try {
+    // 4. Create (not start) with the merged config, re-attach secondary
+    //    networks, then start.
+    newId = (await docker(...buildContainerArgs(spec, "create"))).trim();
+    for (const extra of secondaryNetworks) {
+      const args = ["network", "connect"];
+      if (extra.staticIp) args.push("--ip", extra.staticIp);
+      args.push(extra.name, newId);
+      await docker(...args);
+    }
+    await docker("start", newId);
+  } catch (err) {
+    // 5. Roll back: drop the half-made container, put the old one back.
+    // (if `docker create` itself failed nothing was created — never remove by
+    // name here: the name may belong to an unrelated container.)
+    if (newId) await docker("rm", "-f", newId).catch(() => {});
+    await docker("rename", oldId, current.name).catch(() => {});
+    await docker("update", `--restart=${oldRestart}`, oldId).catch(() => {});
+    if (wasRunning) await docker("start", oldId).catch(() => {});
+    throw new Error(`Container recreate failed, previous container restored: ${(err as Error).message}`);
   }
-  for (const vol of volumes) args.push("-v", `${vol.hostPath}:${vol.containerPath}:${vol.mode}`);
-  for (const value of env) args.push("-e", value);
-  if (cpuLimit) args.push("--cpus", String(cpuLimit));
-  if (memoryMb) args.push("-m", `${memoryMb}m`);
-  if (network) args.push("--network", network);
-  if (ipAddress) args.push("--ip", ipAddress);
-  if (macAddress) args.push("--mac-address", macAddress);
-  args.push(image);
-  if (command) args.push(...splitCommandArgs(command));
 
-  const newId = (await docker(...args)).trim();
+  // 6. Success: remove the old container (volumes kept: no `-v`).
+  await docker("rm", "-f", oldId).catch(() => {});
   return { ok: true, id: newId, name };
+}
+
+function dedupePorts<T extends { hostPort: number; containerPort: number; protocol: string; hostIp?: string }>(ports: T[]): T[] {
+  const seen = new Set<string>();
+  return ports.filter((port) => {
+    const key = `${port.hostIp ?? ""}:${port.hostPort}:${port.containerPort}/${port.protocol}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 async function pullImage(image: string) {
