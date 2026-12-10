@@ -25,7 +25,7 @@ pub fn agent_binary(architecture: &str) -> &'static [u8] {
 }
 
 /// Version of the embedded agent binaries (Desktop_client/agent/Cargo.toml).
-pub const BUNDLED_VERSION: &str = "0.2.0";
+pub const BUNDLED_VERSION: &str = "0.2.1";
 
 /// virtio-serial port name the agent opens in Windows.
 pub const PORT_NAME: &str = "org.auxinux.virtua.0";
