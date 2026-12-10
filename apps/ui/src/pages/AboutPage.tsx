@@ -12,6 +12,24 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.8.16",
+      items: fr
+        ? [
+            "CORRECTIF DE SÉCURITÉ PRIORITAIRE — pare-feu de l'hôte : l'installeur, relancé à chaque mise à jour, ajoutait en tête d'INPUT des règles ACCEPT (8441, 80, 443, 3389) qui passaient avant la politique Virtua. Des ports étaient joignables depuis Internet sans apparaître dans l'interface. L'installeur n'ouvre plus aucun port ; les anciennes règles sont retirées une fois et consignées.",
+            "Le refus par défaut vit maintenant dans une table nftables (IPv4 et IPv6) : une règle ajoutée par un autre logiciel, quel que soit son ordre, ne peut plus ouvrir un port refusé par Virtua. Application atomique, vérifiée, rechargée au démarrage et surveillée.",
+            "Chaque changement fait depuis la page Pare-feu doit être confirmé par le navigateur ; sinon il est annulé automatiquement en 45 s. L'interface web et SSH restent toujours accessibles.",
+            "La page Pare-feu affiche ce que le noyau applique réellement : état « appliquée / NON appliquée » de chaque règle, règles effectives et paquets bloqués, règles d'autres logiciels présentes dans INPUT, écart configuration/noyau.",
+            "Le service xrdp de la distribution (port 3389, inutile à Virtua) est désactivé. Sources IPv6 acceptées dans les règles, interfaces de confiance (ex. wt0 pour NetBird), port 80 ouvert seulement pendant un défi Let's Encrypt. Pare-feu activé par défaut sur une nouvelle installation.",
+          ]
+        : [
+            "PRIORITY SECURITY FIX — host firewall: the installer, re-run on every update, put ACCEPT rules (8441, 80, 443, 3389) at the top of INPUT, evaluated before the Virtua policy. Ports were reachable from the Internet without showing in the UI. The installer no longer opens any port; the old rules are removed once and logged.",
+            "The default deny now lives in an nftables table (IPv4 and IPv6): a rule added by other software, in any order, can no longer open a port Virtua refuses. Applied atomically, verified, reloaded at boot and watched.",
+            "Every change made from the Firewall page must be confirmed by the browser, otherwise it is reverted automatically within 45 s. The web UI and SSH always stay reachable.",
+            "The Firewall page shows what the kernel really enforces: \"applied / NOT applied\" per rule, effective rules and blocked packets, other software's rules in INPUT, configuration/kernel drift.",
+            "The distribution's xrdp service (port 3389, not used by Virtua) is disabled. IPv6 sources in rules, trusted interfaces (e.g. wt0 for NetBird), port 80 open only during a Let's Encrypt challenge. Firewall on by default for new installations.",
+          ],
+    },
+    {
       v: "0.8.15",
       items: fr
         ? [

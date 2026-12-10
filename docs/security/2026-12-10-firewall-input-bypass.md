@@ -228,8 +228,10 @@ Correspondance avec les exigences de validation :
 
 ### 5.3 Suites complètes et build
 
-Voir la section « Résultats » du commit de version et le message de livraison
-(build complet + suites `shared`, `api`, `runner`, `vdm`, `vdm-ui`).
+`npm run build` (tous les workspaces) : OK. `npm test` : toutes les suites
+vertes — shared 131, api 78 (dont 4 nouveaux), runner 202 + 1 ignoré
+(dont 30 nouveaux), vdm 47, vdm-ui 56. Typecheck `tsc --noEmit` de api,
+runner, ui : OK.
 
 ## 6. Compatibilité
 
