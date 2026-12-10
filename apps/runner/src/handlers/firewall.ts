@@ -1427,15 +1427,14 @@ async function isLoginTrusted(family: "ipv4" | "ipv6", key: string): Promise<boo
 
 /**
  * Ban from evidence (failed SSH logins from sshd's journal, failed web logins
- * reported by the API). Scoped to one door; never applied to exempt sources;
- * a web ban is refused while SSH is closed in the firewall, because it would
- * then cut every remote access.
+ * reported by the API). Scoped to one door (SSH or web) and applied even when
+ * SSH is closed; never applied to trusted sources (whitelist, trusted
+ * interfaces) nor to the address of a recent successful admin login.
  */
 async function banFromEvidence(ip: string, scope: "ssh" | "web") {
   if (isLoopbackIp(ip) || isLinkLocalIp(ip)) return { ok: true, skipped: "local address" };
   const cfg = lastApplied ?? (await readCommitted());
   if (!cfg || !protectionActive(cfg) || !(await tableHasProtection())) return { ok: true, skipped: "protection inactive" };
-  if (scope === "web" && !cfg.protectSsh) return { ok: true, skipped: "SSH is closed: a web ban could lock the admin out" };
   if (scope === "ssh" && cfg.protection.sshFailuresBeforeBan === 0) return { ok: true, skipped: "SSH ban disabled" };
   const { family, key } = banKey(ip);
   if (ipInSources(ip.replace(/^::ffff:/i, ""), cfg.protection.trustedSources)) return { ok: true, skipped: "trusted source" };

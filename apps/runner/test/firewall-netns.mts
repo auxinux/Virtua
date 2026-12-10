@@ -336,8 +336,13 @@ check("T11j", "SSH guard: 5 failed sshd logins → SSH ban (web UI still open); 
 
 await apply({ ...protCfg, protectSsh: false });
 const webWhileSshClosed = await evidenceBan("10.99.0.24", "web");
-check("T11k", "with SSH closed in the firewall, no web ban is ever applied (it would cut the last remote access)",
-  !!webWhileSshClosed.skipped && reachFrom("10.99.0.24", V4, 8441));
+const trustedWhileSshClosed = await evidenceBan("10.99.0.21", "web");
+const adminWhileSshClosed = await evidenceBan("10.99.0.22", "web");
+check("T11k", "SSH closed: web bans still apply to attackers, never to trusted sources nor the admin's login address",
+  !webWhileSshClosed.skipped && !reachFrom("10.99.0.24", V4, 8441)
+  && !!trustedWhileSshClosed.skipped && reachFrom("10.99.0.21", V4, 8441)
+  && !!adminWhileSshClosed.skipped && reachFrom("10.99.0.22", V4, 8441));
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.24" });
 await apply(protCfg);
 check("T11l", "bans and trusted logins survive Resync",
   !reachFrom("10.99.0.25", V4, 22) && !reachFrom("10.99.0.23", V4, 8441) && reachFrom("10.99.0.22", V4, 22) && await isBanned("10.99.0.26", "ssh"));

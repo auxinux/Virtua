@@ -170,7 +170,7 @@ export function FirewallProtectionPanel({
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {numberField("SSH: failed logins before an SSH ban", "sshFailuresBeforeBan", "Read from sshd's log, within 10 min. Closes SSH only — the web UI stays reachable. 0 = off.")}
-        {numberField("Web: failed logins before a web ban", "webFailuresBeforeBan", "Web + Desktop, within 1 h. Closes the web UI only — SSH stays reachable (never applied while SSH is closed). 0 = off.")}
+        {numberField("Web: failed logins before a web ban", "webFailuresBeforeBan", "Web + Desktop, within 1 h. Closes the web UI to that IP only (SSH unaffected). Trusted sources and admin login addresses are never banned. 0 = off.")}
         {numberField("Ban duration (minutes)", "banMinutes", "Bans survive reboots, updates and Resync.")}
         {numberField("RDP: new connections / min / IP", "bruteforcePerMinute", `Ports ${p.sensitivePorts || "3389-3489"} (XRDP, per-VM RDP). The excess is dropped, nobody is banned.`)}
         {numberField("Other open ports: new connections / min / IP", "floodPerMinute", "VM forwards and your own rules. SSH and the web UI are never limited.")}
