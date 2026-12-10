@@ -82,7 +82,6 @@ const UNTOUCHABLE = [
   "pools/local/notes",
   "pools/backups/lxc-TestLXC.tar.zst",
   "snapshots",
-  "db/auxinux.sqlite",
 ];
 
 function snapshotUntouchable(): Record<string, string> {
@@ -209,6 +208,20 @@ if virtua_guarded_chmod 2775 "$DATA/pools/local/Foreign/etc"; then exit 9; fi
   it("restores 0600 on the private keys the old recursive chmod exposed", () => {
     bash(INSTALL_PASS);
     expect(mode("ssl/key.pem")).toBe("600");
+  });
+
+  it("keeps the database root-only: db/ 0700, its files 0600, symlinks untouched", () => {
+    file("db/auxinux.sqlite-wal", 0o644);
+    const outside = file("notes.txt", 0o644);
+    fs.symlinkSync(outside, path.join(data, "db/link"));
+    bash(INSTALL_PASS);
+    expect(mode("db")).toBe("700");
+    expect(mode("db/auxinux.sqlite")).toBe("600");
+    expect(mode("db/auxinux.sqlite-wal")).toBe("600");
+    expect(mode("notes.txt")).toBe("644");
+    // A second upgrade keeps it that way.
+    bash(INSTALL_PASS);
+    expect(mode("db")).toBe("700");
   });
 
   it("control: the 0.8.2 pass does rewrite the rootfs this suite protects", () => {

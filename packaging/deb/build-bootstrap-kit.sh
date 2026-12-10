@@ -141,7 +141,13 @@ fi
 mkdir -p "${OUT_DIR}"
 tarball="${OUT_DIR}/${bundle_name}.tar.gz"
 rm -f "${tarball}"
-tar -C "${stage}" -czf "${tarball}" "${bundle_name}"
+# Store entries as root:root: the kit is extracted and run with sudo.
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  tar_owner_args=(--owner=0 --group=0 --numeric-owner)
+else
+  tar_owner_args=(--uid 0 --gid 0 --uname root --gname root)
+fi
+tar "${tar_owner_args[@]}" -C "${stage}" -czf "${tarball}" "${bundle_name}"
 rm -rf "${stage}"
 
 ok "Bootstrap kit built: ${tarball}"

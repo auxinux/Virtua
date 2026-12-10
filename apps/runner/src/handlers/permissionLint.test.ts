@@ -13,6 +13,7 @@ const REPO_ROOT = path.resolve(__dirname, "../../../..");
 
 const REVIEWED: Array<{ file: string; command: string; why: string }> = [
   { file: "INSTALL/install.sh", command: 'find "$qemu_isos_dir" -type f', why: "regular files of the ISO library, outside the pools" },
+  { file: "INSTALL/install.sh", command: 'chown -R -h root:root "$INSTALL_DIR"', why: "application tree of a release archive (code only, no pools or rootfs)" },
   { file: "INSTALL/vdm-install.sh", command: 'chown -R "$SERVICE_USER:$SERVICE_USER" "$VDM_DATA_DIR"', why: "VDM data dir, inside the VDM container" },
   { file: "INSTALL/vdm-install.sh", command: 'chown -R "${SERVICE_USER}:${SERVICE_USER}" "${VDM_DATA_DIR}"', why: "VDM data dir, inside the VDM container" },
   { file: "INSTALL/vdm-install.sh", command: 'chown -R root:"$SERVICE_USER" "$INSTALL_DIR"', why: "VDM application tree, inside the VDM container" },

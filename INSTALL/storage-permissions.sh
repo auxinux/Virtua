@@ -234,6 +234,29 @@ virtua_prepare_data_dirs() {
             chmod 0600 "$key"
         fi
     done
+    virtua_restrict_db_dir "$data_dir/db"
+    return 0
+}
+
+# The SQLite database holds session data, password hashes and the node token in
+# clear: only root (the API, the runner, `sudo virtua`) may read it. The
+# directory is 0700 so the -wal/-shm files SQLite creates beside the database
+# are covered as soon as they appear; the files already there are made 0600.
+# Not recursive: only the entries directly in db/.
+virtua_restrict_db_dir() {
+    local db_dir="$1" entry saved
+    [[ -d "$db_dir" && ! -L "$db_dir" ]] || return 0
+    chown "${VIRTUA_ROOT_USER:-root}:${VIRTUA_ROOT_GROUP:-root}" "$db_dir" || true
+    chmod 0700 "$db_dir"
+    saved="$(shopt -p nullglob dotglob || true)"
+    shopt -s nullglob dotglob
+    for entry in "$db_dir"/*; do
+        if [[ -f "$entry" && ! -L "$entry" ]]; then
+            chown "${VIRTUA_ROOT_USER:-root}:${VIRTUA_ROOT_GROUP:-root}" "$entry" || true
+            chmod 0600 "$entry"
+        fi
+    done
+    eval "$saved"
     return 0
 }
 

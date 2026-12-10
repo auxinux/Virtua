@@ -15,11 +15,30 @@ SETUP_UNIT="auxinux-virtua-setup.service"
 
 install_virtua_placeholder() {
   mkdir -p /usr/bin
-  cat > /usr/bin/virtua <<'EOF'
+  # After a first install /usr/bin/virtua is a symlink to the built CLI
+  # (apps/cli/dist/cli.js, install_cli_binary in install.sh). Writing the
+  # placeholder with `cat >` went THROUGH that link: cli.js became the
+  # placeholder, which then exec'd itself forever (100 % CPU) until the rebuild
+  # finished — or for good if it failed. Drop the link first so the placeholder
+  # is a real file, and remove a cli.js already overwritten that way (dist/ is
+  # rebuilt by install.sh; it is not shipped in the package).
+  if [ -L /usr/bin/virtua ]; then
+    rm -f /usr/bin/virtua
+  fi
+  REAL_CLI="${INSTALL_DIR}/apps/cli/dist/cli.js"
+  if [ -f "$REAL_CLI" ] && [ ! -L "$REAL_CLI" ] && ! head -n 1 "$REAL_CLI" | grep -q node; then
+    rm -f "$REAL_CLI"
+  fi
+
+  cat > /usr/bin/virtua.dpkg-tmp <<'EOF'
 #!/bin/sh
+# auxinux-virtua placeholder: replaced by a link to the real CLI once
+# provisioning has built it.
 REAL_CLI="/opt/auxinux-virtua/apps/cli/dist/cli.js"
 
-if [ -x "$REAL_CLI" ]; then
+# Only hand over to the real (Node.js) CLI — never to a shell script, which
+# could be this placeholder itself and would loop forever.
+if [ -x "$REAL_CLI" ] && head -n 1 "$REAL_CLI" 2>/dev/null | grep -q node; then
   exec "$REAL_CLI" "$@"
 fi
 
@@ -43,7 +62,8 @@ Or inspect logs:
 MSG
 exit 127
 EOF
-  chmod 0755 /usr/bin/virtua
+  chmod 0755 /usr/bin/virtua.dpkg-tmp
+  mv -f /usr/bin/virtua.dpkg-tmp /usr/bin/virtua
 
   # /usr/local/bin can be absent or unusual on minimal images. Keep it best-effort
   # so the package never fails configuration just because this convenience path is
