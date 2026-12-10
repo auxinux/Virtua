@@ -267,6 +267,18 @@ function mapResource(resource: DesktopResourceResponse): VirtuaResource {
 
 type ServerProbe = { reachable: boolean; speaks?: "http" | "https" | null; problem?: string | null };
 
+/** True for an explicit http:// address that is not on this machine (traffic in clear). */
+export function isInsecureEndpoint(endpoint: string) {
+  const trimmed = endpoint.trim();
+  if (!/^http:\/\//i.test(trimmed)) return false;
+  try {
+    const host = new URL(trimmed).hostname;
+    return !["localhost", "127.0.0.1", "[::1]", "::1"].includes(host);
+  } catch {
+    return true;
+  }
+}
+
 /** Same URL with the other scheme (http ↔ https), port and path kept. */
 export function withScheme(url: string, scheme: "http" | "https") {
   const next = new URL(url);
@@ -288,19 +300,26 @@ async function nativeFetch(url: string, init: RequestInit = {}) {
       const detail = error instanceof Error ? error.message : String(error);
       const probe = await invoke<ServerProbe>("desktop_probe_server", { endpoint: new URL(url).origin }).catch(() => null);
       const wanted = new URL(url).protocol.replace(":", "");
-      if (probe?.reachable && probe.speaks && probe.speaks !== wanted) {
-        // http:// typed for an HTTPS port (or the reverse): retry and keep
-        // the address that works.
-        const fixed = withScheme(url, probe.speaks);
+      if (probe?.reachable && probe.speaks === "http" && wanted === "https") {
+        // Never downgrade on our own: replaying the request over http:// would
+        // send the password or token in clear to whoever answers on the
+        // network. The user has to type http:// explicitly.
+        throw new Error(
+          `Le serveur ${new URL(url).host} ne repond qu'en HTTP non chiffre. ` +
+            `Pour l'accepter quand meme, saisis explicitement http://${new URL(url).host} (connexion non chiffree).`,
+        );
+      }
+      if (probe?.reachable && probe.speaks === "https" && wanted === "http") {
+        // http:// typed for an HTTPS port: upgrading is safe — retry over
+        // HTTPS (certificate checked as usual) and keep that address.
+        const fixed = withScheme(url, "https");
         let response: Response;
         try {
           response = await send(fixed);
         } catch (retryError) {
           const why = retryError instanceof Error ? retryError.message : String(retryError);
           throw new Error(
-            probe.speaks === "https"
-              ? `Le serveur ${new URL(url).host} parle HTTPS, mais son certificat est refusé (certificat auto-signé ?) : ${why}`
-              : `Serveur Virtua injoignable (${new URL(url).host}) : ${why}`,
+            `Le serveur ${new URL(url).host} parle HTTPS, mais son certificat est refuse (certificat auto-signe ?) : ${why}`,
           );
         }
         const origin = new URL(fixed).origin;
