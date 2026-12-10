@@ -329,7 +329,7 @@ fn prepare_inner(report: &dyn Fn(&str)) -> Result<(), String> {
         ))
         .args(["-device", "virtio-net-pci,netdev=net0"])
         .arg("-qmp")
-        .arg(format!("tcp:127.0.0.1:{},server=on,wait=off", vm.qmp_port))
+        .arg(localsock::qemu_qmp(vm.qmp_port)?)
         .arg("-serial")
         .arg(format!("file:{}", dir.join("serial.log").to_string_lossy()));
         let log = fs::OpenOptions::new()

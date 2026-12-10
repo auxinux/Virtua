@@ -655,8 +655,7 @@ fn press_boot_keys(qmp_port: u16) {
 }
 
 fn qmp_send_key(port: u16, key: &str) -> Result<(), String> {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).map_err(|e| e.to_string())?;
+    let mut stream = localsock::connect(localsock::Channel::Qmp, port, Duration::from_millis(500)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
     let mut buffer = [0u8; 4096];
     let _ = stream.read(&mut buffer);

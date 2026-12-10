@@ -2,14 +2,13 @@
 //! connection per VM to the agent's virtio-serial port, shared by everyone
 //! (state probes, Unified mode, shutdown).
 //!
-//! QEMU serves the port as a loopback TCP chardev that accepts one client at
-//! a time; with the QEMU guest agent, every caller connecting on its own was
+//! QEMU serves the port as a chardev (private Unix socket, loopback TCP on
+//! Windows: localsock.rs) that accepts one client at a time; with the QEMU guest agent, every caller connecting on its own was
 //! what got Unified mode reset on macOS. Here a single reader thread owns the
 //! connection; requests carry an id and wait for the matching reply.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,7 +32,7 @@ pub const PORT_NAME: &str = "org.auxinux.virtua.0";
 
 struct Link {
     stop: AtomicBool,
-    writer: Mutex<Option<TcpStream>>,
+    writer: Mutex<Option<crate::localsock::LocalStream>>,
     pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
     /// The agent's `hello` for the current connection: present = agent running.
     hello: Mutex<Option<Value>>,
@@ -91,13 +90,12 @@ fn send_line(link: &Link, line: &str) -> Result<(), String> {
 }
 
 fn run(port: u16, link: Arc<Link>) {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
     while !link.stop.load(Ordering::SeqCst) {
-        let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) else {
+        let Ok(stream) = crate::localsock::connect(crate::localsock::Channel::Agent, port, Duration::from_secs(1)) else {
             std::thread::sleep(Duration::from_secs(1));
             continue;
         };
-        let _ = stream.set_nodelay(true);
+        stream.set_nodelay();
         let Ok(reader_stream) = stream.try_clone() else { continue };
         *link.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
         *link.hello.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -304,6 +302,7 @@ mod tests {
     fn fake_agent() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        crate::localsock::force_tcp(crate::localsock::Channel::Agent, port);
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
@@ -366,6 +365,7 @@ mod tests {
     fn no_agent_means_a_clear_error() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        crate::localsock::force_tcp(crate::localsock::Channel::Agent, port);
         // QEMU accepts the connection even when nothing runs in the guest.
         std::thread::spawn(move || {
             let _held = listener.accept();
@@ -387,6 +387,8 @@ mod live {
     #[ignore]
     fn against_a_real_windows_guest() {
         let port: u16 = std::env::var("VIRTUA_AGENT_PORT").expect("VIRTUA_AGENT_PORT").parse().unwrap();
+        // The test VM's agent port, tunnelled over SSH as loopback TCP.
+        crate::localsock::force_tcp(crate::localsock::Channel::Agent, port);
         for _ in 0..100 {
             if ready(port) { break; }
             std::thread::sleep(Duration::from_millis(100));

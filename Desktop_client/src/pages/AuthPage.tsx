@@ -1,6 +1,6 @@
 import { ArrowLeft, ChevronDown, Eye, EyeOff } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
-import { virtuaClient } from "@/api/virtuaClient";
+import { isInsecureEndpoint, virtuaClient } from "@/api/virtuaClient";
 
 type AuthMode = "password" | "pairing";
 
@@ -14,13 +14,14 @@ export function AuthPage({
   initialError?: string | null;
 }) {
   const [mode, setMode] = useState<AuthMode>("password");
-  const [endpoint, setEndpoint] = useState(virtuaClient.getEndpoint() || "https://srv02.athub.ca:8441");
+  const [endpoint, setEndpoint] = useState(virtuaClient.getEndpoint());
   const [deviceName, setDeviceName] = useState(virtuaClient.getDeviceName());
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [pairingCode, setPairingCode] = useState("");
-  const [showOptions, setShowOptions] = useState(false);
+  // No server yet: open the options so the address field is visible.
+  const [showOptions, setShowOptions] = useState(() => !virtuaClient.getEndpoint());
   const [error, setError] = useState<string | null>(null);
   const [dismissedInitialError, setDismissedInitialError] = useState(false);
   const [isSubmitting, setSubmitting] = useState(false);
@@ -31,6 +32,11 @@ export function AuthPage({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!endpoint.trim()) {
+      setShowOptions(true);
+      setError("Indique l'adresse du serveur Virtua (Options > Serveur).");
+      return;
+    }
     setSubmitting(true);
     setError(null);
     setDismissedInitialError(true);
@@ -137,6 +143,12 @@ export function AuthPage({
                     Noeud Virtua : <code>https://hote:8441</code>. Datacenter Manager (VDM) :{" "}
                     <code>http://hote:8440</code> — indiquez le schema, sinon https est suppose.
                   </span>
+                  {isInsecureEndpoint(endpoint) && (
+                    <span role="alert" className="rounded border border-virtua-yellow/40 bg-virtua-yellow/10 px-2 py-1 text-[11px] leading-4 text-virtua-yellow">
+                      Connexion non chiffree (http://) : le mot de passe et les jetons de session circulent en clair
+                      sur le reseau. A reserver a un reseau de confiance ; preferez https://.
+                    </span>
+                  )}
                 </label>
                 <label className="grid gap-1.5">
                   <span className="text-xs font-medium text-virtua-muted">Nom de cet appareil</span>

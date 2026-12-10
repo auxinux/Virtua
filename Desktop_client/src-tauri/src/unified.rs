@@ -117,7 +117,7 @@ fn qga_call(port: u16, request: &serde_json::Value, timeout: Duration) -> Result
 }
 
 fn read_reply(
-    stream: &mut TcpStream,
+    stream: &mut crate::localsock::LocalStream,
     timeout: Duration,
     accept: impl Fn(&serde_json::Value) -> bool,
 ) -> Result<serde_json::Value, String> {
@@ -326,12 +326,15 @@ pub fn parse_guest_apps(raw: &str) -> Result<Vec<UnifiedApp>, String> {
     let mut apps: Vec<UnifiedApp> = items
         .iter()
         .filter_map(|item| {
-            let name = item.get("name")?.as_str()?.trim().to_string();
+            // Everything below comes from the guest: a compromised Windows
+            // must not be able to add FreeRDP options (one per line on its
+            // stdin), `.rdp` settings (one per line) or host launcher keys.
+            let name = clean_app_name(item.get("name")?.as_str()?);
             let path = item.get("path")?.as_str()?.trim().to_string();
-            if name.is_empty() || path.is_empty() || path.contains('\n') {
+            let args = item.get("args").and_then(|a| a.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() || !is_safe_guest_path(&path) || !is_safe_guest_value(&args) {
                 return None;
             }
-            let args = item.get("args").and_then(|a| a.as_str()).unwrap_or("").trim().to_string();
             let icon = item
                 .get("icon")
                 .and_then(|i| i.as_str())
@@ -343,6 +346,59 @@ pub fn parse_guest_apps(raw: &str) -> Result<Vec<UnifiedApp>, String> {
     apps.sort_by_key(|app| app.name.to_lowercase());
     apps.dedup_by(|a, b| a.id == b.id);
     Ok(apps)
+}
+
+/// No control character (CR/LF/NUL/…): each one would start a new FreeRDP
+/// argument on stdin or a new line of the `.rdp` file.
+fn is_safe_guest_value(value: &str) -> bool {
+    value.len() <= 4096 && !value.chars().any(char::is_control)
+}
+
+/// An absolute Windows path to a program (`C:\…`): never an option
+/// (`/…`, `+…`, `-…`), never a quote or a comma (the `/app:` separator).
+fn is_safe_guest_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    is_safe_guest_value(path)
+        && bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && !path.contains(['"', ','])
+}
+
+/// Display name: control characters dropped, commas (the `/app:` separator)
+/// and quotes replaced, bounded length.
+fn clean_app_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if matches!(c, ',' | '"') { ' ' } else { c })
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The app is checked again at launch: `apps.json` may predate the checks of
+/// `parse_guest_apps`.
+fn check_app(app: &UnifiedApp) -> Result<(), String> {
+    if !is_safe_guest_path(&app.path) || !is_safe_guest_value(&app.args) || !is_safe_guest_value(&app.name) || app.name.contains(['"', ',']) {
+        return Err("Application refusée (nom, chemin ou arguments invalides) : actualisez la liste des applications.".into());
+    }
+    Ok(())
+}
+
+/// Folder of this computer shared with Windows (`\\tsclient\Hote`): a
+/// dedicated one, never the whole home folder — the guest could otherwise
+/// read the user's keys and rewrite their shell profile.
+pub fn shared_folder() -> Result<PathBuf, String> {
+    let dir = platform::home()?.join("VirtuaShare");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 fn vm_dir(vm_id: &str) -> Result<PathBuf, String> {
@@ -603,8 +659,14 @@ pub fn rdp_answers(host: &str, port: u16) -> bool {
     matches!(stream.read(&mut reply), Ok(n) if n >= 2 && reply[0] == 0x03 && reply[1] == 0x00)
 }
 
-fn freerdp_arguments(client: &Client, host: &str, port: u16, user: &str, password: &str, app: Option<&UnifiedApp>) -> Vec<String> {
+fn freerdp_arguments(client: &Client, host: &str, port: u16, user: &str, password: &str, app: Option<&UnifiedApp>) -> Result<Vec<String>, String> {
     let v3 = matches!(client, Client::FreeRdp3(_));
+    if ![host, user, password].iter().all(|v| is_safe_guest_value(v)) {
+        return Err("Identifiants ou adresse RDP invalides (caractère de contrôle).".into());
+    }
+    if let Some(app) = app {
+        check_app(app)?;
+    }
     let mut args = vec![format!("/v:{host}:{port}"), format!("/u:{user}"), format!("/p:{password}")];
     args.push(if v3 { "/cert:ignore".into() } else { "/cert-ignore".into() });
     match app {
@@ -634,17 +696,30 @@ fn freerdp_arguments(client: &Client, host: &str, port: u16, user: &str, passwor
         }
     }
     args.extend(["+clipboard".to_string(), "/sound".to_string(), "+auto-reconnect".to_string()]);
-    if let Ok(home) = platform::home() {
-        let share = if cfg!(target_os = "macos") { "Mac" } else { "Hote" };
-        args.push(format!("/drive:{share},{}", home.to_string_lossy()));
+    if let Ok(folder) = shared_folder() {
+        let folder = folder.to_string_lossy().into_owned();
+        // `/drive:name,path`: a path with a comma or a control character
+        // would be split into other options — share nothing then.
+        if is_safe_guest_value(&folder) && !folder.contains(',') {
+            let share = if cfg!(target_os = "macos") { "Mac" } else { "Hote" };
+            args.push(format!("/drive:{share},{folder}"));
+        }
     }
     args.push("/log-level:ERROR".into());
-    args
+    Ok(args)
 }
 
 /// `.rdp` file for `mstsc`. Credentials are not in it: they are saved as a
 /// `TERMSRV/<host>` entry in the Windows credential manager.
-pub fn rdp_file(host: &str, port: u16, user: &str, app: Option<&UnifiedApp>) -> String {
+pub fn rdp_file(host: &str, port: u16, user: &str, app: Option<&UnifiedApp>) -> Result<String, String> {
+    // One setting per line: a CR/LF in a value would add settings (drive
+    // redirection, another server…).
+    if !is_safe_guest_value(host) || !is_safe_guest_value(user) {
+        return Err("Identifiants ou adresse RDP invalides (caractère de contrôle).".into());
+    }
+    if let Some(app) = app {
+        check_app(app)?;
+    }
     let mut lines = vec![
         format!("full address:s:{host}:{port}"),
         format!("username:s:{user}"),
@@ -668,7 +743,7 @@ pub fn rdp_file(host: &str, port: u16, user: &str, app: Option<&UnifiedApp>) -> 
             "disableremoteappcapscheck:i:1".into(),
         ]);
     }
-    lines.join("\r\n") + "\r\n"
+    Ok(lines.join("\r\n") + "\r\n")
 }
 
 /// XQuartz's display for FreeRDP on macOS. An app opened from the Dock does
@@ -781,7 +856,7 @@ fn spawn_client(client: &Client, vm: &LocalVm, host: &str, port: u16, user: &str
                 .map_err(|e| format!("Enregistrement des identifiants Windows impossible : {e}"))?;
             let file = vm_dir(&vm.id)?.join(format!("{}.rdp", app.map(|a| a.id.as_str()).unwrap_or("desktop")));
             // UTF-16LE with BOM: mstsc misreads accented app names otherwise.
-            let body = rdp_file(host, port, user, app);
+            let body = rdp_file(host, port, user, app)?;
             let mut bytes = vec![0xff, 0xfe];
             bytes.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
             fs::write(&file, bytes).map_err(|e| e.to_string())?;
@@ -790,7 +865,7 @@ fn spawn_client(client: &Client, vm: &LocalVm, host: &str, port: u16, user: &str
             command.spawn().map_err(|e| format!("Lancement de mstsc impossible : {e}"))?;
         }
         Client::FreeRdp3(binary) | Client::FreeRdp2(binary) => {
-            let args = freerdp_arguments(client, host, port, user, password, app);
+            let args = freerdp_arguments(client, host, port, user, password, app)?;
             let mut command = Command::new(binary);
             if cfg!(target_os = "macos") {
                 command.env("DISPLAY", macos_x_display()?);
@@ -893,6 +968,11 @@ pub fn overview() -> Result<UnifiedOverview, String> {
 /// Put the Agent Virtua into a running Windows VM that has the QEMU guest
 /// agent (VMs made before the Agent Virtua): copy the guest-arch binary
 /// with guest-file-*, then `virtua-agent.exe install` (service, autostart).
+///
+/// The copy goes to a folder under Program Files (writable by
+/// administrators only) and its SHA-256 is checked before it runs as
+/// SYSTEM. It used to be `C:\Windows\Temp`, where any Windows user can
+/// create the file first and swap it between the copy and the launch.
 /// The VM's QEMU must have the agent's port, i.e. have started with Virtua
 /// Desktop 0.5.0 or later.
 pub fn install_agent(vm_id: &str) -> Result<(), String> {
@@ -908,7 +988,9 @@ pub fn install_agent(vm_id: &str) -> Result<(), String> {
         return Err("Redémarrez la VM une fois (arrêt puis démarrage) : elle n'a pas encore le port de l'Agent Virtua.".into());
     }
     let port = vm.qga_port.ok_or("Agent invité QEMU indisponible : redémarrez la VM.")?;
-    let target = r"C:\Windows\Temp\virtua-agent.exe";
+    let staging = guest_powershell(GuestChannel::Qga(port), AGENT_STAGING_SCRIPT, Duration::from_secs(60))?;
+    let target = staging_target(&staging)?;
+    let target = target.as_str();
     let handle = qga_call(port, &serde_json::json!({ "execute": "guest-file-open", "arguments": { "path": target, "mode": "wb" } }), Duration::from_secs(10))?
         .as_i64()
         .ok_or("L'agent QEMU n'a pas ouvert le fichier")?;
@@ -925,7 +1007,14 @@ pub fn install_agent(vm_id: &str) -> Result<(), String> {
     })();
     let _ = qga_call(port, &serde_json::json!({ "execute": "guest-file-close", "arguments": { "handle": handle } }), Duration::from_secs(10));
     written?;
-    let install = format!("& '{target}' install; exit $LASTEXITCODE");
+    let digest: String = Sha256::digest(binary).iter().map(|b| format!("{b:02X}")).collect();
+    let install = format!(
+        "$f = '{target}'\n\
+         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash -ne '{digest}') {{ Remove-Item -Force -LiteralPath $f; [Console]::Error.WriteLine('Agent Virtua : empreinte SHA-256 inattendue'); exit 1 }}\n\
+         & $f install; $code = $LASTEXITCODE\n\
+         Remove-Item -Force -LiteralPath $f -ErrorAction SilentlyContinue\n\
+         exit $code"
+    );
     guest_powershell(GuestChannel::Qga(port), &install, Duration::from_secs(60))?;
     // The (new) agent says hello on its own port within a few seconds.
     for _ in 0..80 {
@@ -937,6 +1026,36 @@ pub fn install_agent(vm_id: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(250));
     }
     Err("Agent Virtua installé, mais il ne répond pas encore : redémarrez la VM.".into())
+}
+
+/// Staging folder of the agent's installer: under Program Files, so only
+/// administrators (and SYSTEM, which runs this) can write there. Prints the
+/// file path to write.
+const AGENT_STAGING_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path $env:ProgramFiles 'AuxiNux\Virtua Agent\setup'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$file = Join-Path $dir 'virtua-agent-setup.exe'
+if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
+Write-Output $file
+"#;
+
+/// The path printed by `AGENT_STAGING_SCRIPT`, checked before it goes into
+/// a guest-file-open and a PowerShell single-quoted string.
+fn staging_target(output: &str) -> Result<String, String> {
+    let path = output.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("");
+    let bytes = path.as_bytes();
+    let ok = bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && path.to_ascii_lowercase().ends_with(r"\auxinux\virtua agent\setup\virtua-agent-setup.exe")
+        && !path.chars().any(|c| c.is_control() || c == '\'');
+    if ok {
+        Ok(path.to_string())
+    } else {
+        Err(format!("Dossier d'installation de l'Agent Virtua inattendu : {path}"))
+    }
 }
 
 pub fn prepare(vm_id: &str, username: &str, password: &str) -> Result<(), String> {
@@ -1505,24 +1624,60 @@ mod tests {
 
     #[test]
     fn freerdp3_opens_a_remoteapp_with_its_own_window_class() {
-        let app = UnifiedApp { id: "abc".into(), name: "Paint, Pro".into(), path: "C:\\p.exe".into(), args: "/x".into(), icon: None };
-        let args = freerdp_arguments(&Client::FreeRdp3("x".into()), "127.0.0.1", 6301, "me", "pw", Some(&app));
+        let app = UnifiedApp { id: "abc".into(), name: "Paint  Pro".into(), path: "C:\\p.exe".into(), args: "/x".into(), icon: None };
+        let args = freerdp_arguments(&Client::FreeRdp3("x".into()), "127.0.0.1", 6301, "me", "pw", Some(&app)).unwrap();
         assert!(args.contains(&"/v:127.0.0.1:6301".to_string()));
         assert!(args.contains(&"/app:program:C:\\p.exe,name:Paint  Pro,cmd:/x".to_string()));
         assert!(args.contains(&"/wm-class:virtua-abc".to_string()));
         assert!(args.contains(&"/cert:ignore".to_string()));
-        let v2 = freerdp_arguments(&Client::FreeRdp2("x".into()), "127.0.0.1", 6301, "me", "pw", Some(&app));
+        let v2 = freerdp_arguments(&Client::FreeRdp2("x".into()), "127.0.0.1", 6301, "me", "pw", Some(&app)).unwrap();
         assert!(v2.contains(&"/app:C:\\p.exe".to_string()) && v2.contains(&"/cert-ignore".to_string()));
     }
 
     #[test]
     fn rdp_files_carry_no_password() {
         let app = UnifiedApp { id: "a".into(), name: "Excel".into(), path: "C:\\x.exe".into(), args: String::new(), icon: None };
-        let file = rdp_file("127.0.0.11", 6301, "me", Some(&app));
+        let file = rdp_file("127.0.0.11", 6301, "me", Some(&app)).unwrap();
         assert!(file.contains("full address:s:127.0.0.11:6301\r\n"));
         assert!(file.contains("remoteapplicationmode:i:1"));
         assert!(!file.to_lowercase().contains("password"));
-        assert!(!rdp_file("h", 1, "u", None).contains("remoteapplicationmode"));
+        assert!(!rdp_file("h", 1, "u", None).unwrap().contains("remoteapplicationmode"));
+    }
+
+    #[test]
+    fn the_agent_installer_is_staged_under_program_files() {
+        assert_eq!(
+            staging_target("C:\\Program Files\\AuxiNux\\Virtua Agent\\setup\\virtua-agent-setup.exe\r\n").unwrap(),
+            "C:\\Program Files\\AuxiNux\\Virtua Agent\\setup\\virtua-agent-setup.exe"
+        );
+        assert!(staging_target("C:\\Windows\\Temp\\virtua-agent.exe").is_err());
+        assert!(staging_target("C:\\x'; calc; '\\AuxiNux\\Virtua Agent\\setup\\virtua-agent-setup.exe").is_err());
+        assert!(!AGENT_STAGING_SCRIPT.contains("Temp"));
+    }
+
+    #[test]
+    fn guest_apps_cannot_inject_options_or_settings() {
+        let raw = r#"[{"name":"Evil\n/drive:all,/","path":"C:\\a.exe","args":""},
+                     {"name":"Opt","path":"/drive:root,/","args":""},
+                     {"name":"Plus","path":"+home-drive","args":""},
+                     {"name":"Comma","path":"C:\\a.exe,cmd:x","args":""},
+                     {"name":"Args","path":"C:\\b.exe","args":"x\r\nalternate shell:s:cmd"},
+                     {"name":"Ok, fine","path":"C:\\c.exe","args":"-x"}]"#;
+        let apps = parse_guest_apps(raw).unwrap();
+        assert_eq!(apps.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["C:\\a.exe", "C:\\c.exe"]);
+        assert!(apps.iter().all(|a| !a.name.contains(['\n', ','])));
+        // A tampered apps.json is refused at launch too.
+        let bad = UnifiedApp { id: "x".into(), name: "x".into(), path: "C:\\x.exe".into(), args: "a\n/drive:r,/".into(), icon: None };
+        assert!(freerdp_arguments(&Client::FreeRdp3("x".into()), "127.0.0.1", 1, "u", "p", Some(&bad)).is_err());
+        assert!(rdp_file("h", 1, "u", Some(&bad)).is_err());
+        assert!(freerdp_arguments(&Client::FreeRdp3("x".into()), "127.0.0.1", 1, "u", "p\n/drive:r,/", None).is_err());
+    }
+
+    #[test]
+    fn freerdp_shares_a_dedicated_folder_not_home() {
+        let args = freerdp_arguments(&Client::FreeRdp3("x".into()), "127.0.0.1", 1, "u", "p", None).unwrap();
+        let drives: Vec<_> = args.iter().filter(|a| a.starts_with("/drive:")).collect();
+        assert!(drives.iter().all(|d| d.ends_with("VirtuaShare")));
     }
 
     #[test]
