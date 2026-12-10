@@ -189,12 +189,12 @@ sh("iptables -D INPUT -p tcp --dport 3389 -j ACCEPT; ip6tables -D INPUT -p tcp -
 
 // ── T4: Resync is idempotent and never re-opens anything ───────────────────
 const norm = (s: string) => s.replace(/counter packets \d+ bytes \d+/g, "counter").replace(/\[\d+:\d+\]/g, "");
-const tableBefore = norm(sh("nft list table inet auxinux_virtua"));
+const tableBefore = norm(sh("nft -t list table inet auxinux_virtua"));
 const iptBefore = norm(sh("iptables -S; iptables -t nat -S; ip6tables -S"));
 await apply(baseConfig);
 await apply(baseConfig);
 check("T4a", "Resync x2: identical kernel ruleset (nft + iptables + ip6tables)",
-  norm(sh("nft list table inet auxinux_virtua")) === tableBefore && norm(sh("iptables -S; iptables -t nat -S; ip6tables -S")) === iptBefore);
+  norm(sh("nft -t list table inet auxinux_virtua")) === tableBefore && norm(sh("iptables -S; iptables -t nat -S; ip6tables -S")) === iptBefore);
 // A rule looking like the legacy ones, added by an admin after migration, is not removed by Resync.
 sh("iptables -A INPUT -p tcp -m tcp --dport 80 -j ACCEPT");
 await apply(baseConfig);
@@ -235,7 +235,7 @@ const conf7 = await fw.handleFirewall("network_firewall_confirm", { changeId: t7
 check("T6f", "confirmed change is kept and persisted", conf7.confirmed === true && reach(V4, 5003) && fs.readFileSync(bootFile, "utf8").includes("virtua:rule:6"));
 
 // ── T7: invalid input never reaches the kernel ─────────────────────────────
-const snap = norm(sh("nft list table inet auxinux_virtua"));
+const snap = norm(sh("nft -t list table inet auxinux_virtua"));
 let rejected = false;
 try {
   await apply({ ...baseConfig, rules: [{ key: "rule:9", enabled: true, type: "allow", protocol: "tcp", hostPort: 5000, sourceCidr: "0.0.0.0/0 tcp dport 3389 accept" }] });
@@ -244,7 +244,7 @@ let rejectedKey = false;
 try {
   await apply({ ...baseConfig, rules: [{ key: 'x" accept; tcp dport 3389 accept comment "', enabled: true, type: "allow", protocol: "tcp", hostPort: 5000 }] });
 } catch { rejectedKey = true; }
-check("T7", "injection attempts rejected, kernel unchanged", rejected && rejectedKey && norm(sh("nft list table inet auxinux_virtua")) === snap);
+check("T7", "injection attempts rejected, kernel unchanged", rejected && rejectedKey && norm(sh("nft -t list table inet auxinux_virtua")) === snap);
 
 // ── T8: web UI port can never be dropped ────────────────────────────────────
 await apply({ ...withRule, webPorts: [] });
@@ -258,6 +258,71 @@ source <(sed -n '/^configure_firewall()/,/^}/p' '${repo}/INSTALL/install.sh')
 PATH=/nonexistent-ufw:$PATH configure_firewall`);
 check("T9", "install.sh configure_firewall (run on every apt upgrade) adds no INPUT rule", sh("iptables -S INPUT; ip6tables -S INPUT") === before9);
 expectPorts("T9b", "after update: still closed", [22, 8441], [3389, 80, 443]);
+
+// ── T11: automatic bans (abuse protection) ─────────────────────────────────
+sh(`for i in 20 21 22 23 24 25; do nsenter -t ${B} -n ip addr add 10.99.0.$i/24 dev vp; done
+ip -6 addr add fd98::1/64 dev vh nodad
+nsenter -t ${B} -n sh -c 'ip -6 addr add fd98::2/64 dev vp nodad; ip -6 addr add fd98::77/64 dev vp nodad'`);
+await sleep(300);
+function reachFrom(src: string, host: string, port: number): boolean {
+  const fam = host.includes(":") ? "AF_INET6" : "AF_INET";
+  return shOk(`nsenter -t ${B} -n python3 -c "import socket,sys; s=socket.socket(socket.${fam}); s.bind(('${src}',0)); s.settimeout(0.7); sys.exit(0 if s.connect_ex(('${host}',${port}))==0 else 1)"`);
+}
+/** n rapid connection attempts from src; returns how many succeeded. */
+function burst(src: string, host: string, ports: number[], n: number): number {
+  const fam = host.includes(":") ? "AF_INET6" : "AF_INET";
+  return Number(sh(`nsenter -t ${B} -n python3 -c "
+import socket
+ok=0
+ports=${JSON.stringify(ports)}
+for i in range(${n}):
+    s=socket.socket(socket.${fam}); s.bind(('${src}',0)); s.settimeout(0.3)
+    if s.connect_ex(('${host}',ports[i % len(ports)]))==0: ok+=1
+    s.close()
+print(ok)"`).trim());
+}
+const bans = () => fw.handleFirewall("network_firewall_bans", {}) as Promise<{ banned: Array<{ ip: string }>; loginTrusted: Array<{ ip: string }> }>;
+const protCfg = { ...withRule, protection: { trustedSources: ["10.99.0.21"] } };
+await apply(protCfg);
+
+const bf = burst("10.99.0.20", V4, [22], 45);
+check("T11a", "SSH brute force (45 attempts) from one IPv4: cut after the burst, source banned on EVERY port",
+  bf >= 25 && bf < 45 && !reachFrom("10.99.0.20", V4, 8441) && (await bans()).banned.some((b) => b.ip === "10.99.0.20"), `succeeded=${bf}`);
+const rdp = burst("10.99.0.20", V4, [3390], 5);
+check("T11b", "banned source cannot reach RDP either", rdp === 0);
+check("T11c", "other clients unaffected by someone else's ban", reachFrom("10.99.0.2", V4, 8441) && reachFrom("10.99.0.2", V4, 22));
+const trusted = burst("10.99.0.21", V4, [22], 45);
+check("T11d", "trusted source (whitelist) is never rate-limited nor banned", trusted === 45 && reachFrom("10.99.0.21", V4, 8441), `succeeded=${trusted}`);
+await fw.handleFirewall("network_firewall_trust_login", { ip: "10.99.0.22", seconds: 3600 });
+const admin = burst("10.99.0.22", V4, [22, 8441], 60);
+check("T11e", "IP of a successful login is exempt (admin never banned)", admin === 60 && reachFrom("10.99.0.22", V4, 22), `succeeded=${admin}`);
+await fw.handleFirewall("network_firewall_ban", { ip: "10.99.0.23", seconds: 600 });
+const manualBan = !reachFrom("10.99.0.23", V4, 8441);
+await fw.handleFirewall("network_firewall_trust_login", { ip: "10.99.0.23", seconds: 3600 });
+check("T11f", "manual ban works, and logging in from that IP lifts it", manualBan && reachFrom("10.99.0.23", V4, 8441));
+const scanOk = burst("10.99.0.24", V4, Array.from({ length: 25 }, (_, i) => 9000 + i), 25);
+check("T11g", "port scan (25 distinct closed ports) → banned", scanOk === 0 && !reachFrom("10.99.0.24", V4, 8441) && (await bans()).banned.some((b) => b.ip === "10.99.0.24"));
+burst("10.99.0.25", V4, [80], 40);
+check("T11h", "mistyped URL (40 tries on the same closed port) does NOT ban", reachFrom("10.99.0.25", V4, 8441) && !(await bans()).banned.some((b) => b.ip === "10.99.0.25"));
+const bf6 = burst("fd98::2", "fd98::1", [22], 45);
+check("T11i", "IPv6 brute force bans the whole /64 (fd98::77 blocked too), other prefixes fine",
+  bf6 < 45 && !reachFrom("fd98::77", "fd98::1", 8441) && reachFrom("fd99::2", V6, 8441) && (await bans()).banned.some((b) => b.ip === "fd98::/64"), `succeeded=${bf6} bans=${JSON.stringify((await bans()).banned)}`);
+await apply(protCfg);
+check("T11j", "bans and trusted logins survive Resync", !reachFrom("10.99.0.20", V4, 8441) && !reachFrom("10.99.0.24", V4, 8441) && burst("10.99.0.22", V4, [22], 40) === 40);
+const st11 = await status();
+check("T11k", "status reports the protection (active, bans, counters)",
+  st11.protection.active === true && st11.protection.bannedCount >= 3 && st11.protection.droppedBruteforce > 0 && st11.inSync === true,
+  JSON.stringify({ p: st11.protection, inSync: st11.inSync, w: st11.warnings }));
+await apply({ ...protCfg, protectSsh: false, changeId: "t11-change", confirmTimeoutSec: 15 });
+await sleep(16_500);
+check("T11l", "automatic rollback keeps the bans (snapshot with live sets reloads)", reachFrom("10.99.0.2", V4, 22) && !reachFrom("10.99.0.20", V4, 8441));
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.20" });
+await fw.handleFirewall("network_firewall_unban", { ip: "fd98::2" });
+check("T11m", "unban restores access (IPv4 and IPv6 /64)", reachFrom("10.99.0.20", V4, 8441) && reachFrom("fd98::77", "fd98::1", 8441));
+let loopRefused = false;
+try { await fw.handleFirewall("network_firewall_ban", { ip: "127.0.0.1" }); } catch { loopRefused = true; }
+check("T11n", "banning loopback is refused", loopRefused);
+await fw.handleFirewall("network_firewall_unban", { ip: "10.99.0.24" });
 
 // ── T10: disabling ──────────────────────────────────────────────────────────
 await apply({ ...withRule, enabled: false });

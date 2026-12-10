@@ -104,7 +104,51 @@ export interface FirewallConfig {
   /** Guest bridges: only DHCP / DNS towards the host is accepted from them. */
   guestBridges: string[];
   rules: FwRule[];
+  /** Automatic banning of abusive sources (0.8.17). */
+  protection: FwProtection;
 }
+
+/**
+ * Per-source abuse protection. Counted on NEW connections only (an established
+ * session is never counted), per IPv4 address and per IPv6 /64:
+ *  - bruteforce: new connections to SSH / RDP (3389-3489) per minute;
+ *  - flood: new connections to any port per minute;
+ *  - scan: DISTINCT closed ports probed per minute (TCP retransmits of the
+ *    same attempt do not count, so a mistyped URL never bans anyone).
+ * Exceeding a threshold bans the source on every port for `banSeconds`.
+ * Never counted, never banned: loopback, guest bridges, trusted interfaces,
+ * `trustedSources`, and IPs that logged in successfully (login sets, filled
+ * by the API with a time limit).
+ */
+export interface FwProtection {
+  enabled: boolean;
+  bruteforcePerMinute: number;
+  floodPerMinute: number;
+  /** 0 disables scan detection. */
+  scanPortsPerMinute: number;
+  banSeconds: number;
+  trustedSources: string[];
+}
+
+export const DEFAULT_PROTECTION: FwProtection = {
+  enabled: true,
+  bruteforcePerMinute: 15,
+  floodPerMinute: 300,
+  scanPortsPerMinute: 15,
+  banSeconds: 3600,
+  trustedSources: [],
+};
+
+/** First port of the per-VM RDP gateways range, up to RDP_RANGE_END (qemu.ts). */
+export const RDP_RANGE = "3389-3489";
+const IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::";
+/** Sets whose content (bans, trusted logins) survives a re-apply of the table. */
+const PRESERVED_SETS = ["banned4", "banned6", "login4", "login6"] as const;
+type PreservedSet = typeof PRESERVED_SETS[number];
+export type PreservedElements = Partial<Record<PreservedSet, Array<{ val: string; expires: number }>>> & {
+  /** Rule counters by comment, so blocked-attack statistics survive a re-apply. */
+  counters?: Record<string, { packets: number; bytes: number }>;
+};
 
 export interface EffectiveInputRule {
   comment: string;
@@ -113,6 +157,7 @@ export interface EffectiveInputRule {
   expression: string;
   action: "accept" | "drop" | "other";
   packets?: number;
+  bytes?: number;
 }
 
 // ── Validation ──────────────────────────────────────────────────────────────
@@ -243,7 +288,67 @@ export function normalizeConfig(raw: Record<string, unknown>): FirewallConfig {
     trustedInterfaces: [...new Set(trustedInterfaces)],
     guestBridges: [...new Set(guestBridges)],
     rules,
+    protection: normalizeProtection(raw.protection),
   };
+}
+
+function boundedInt(value: unknown, fallback: number, min: number, max: number, field: string): number {
+  if (value === undefined || value === null) return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new Error(`Invalid ${field}: must be an integer between ${min} and ${max}`);
+  return n;
+}
+
+export function normalizeProtection(raw: unknown): FwProtection {
+  const p = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const trusted = Array.isArray(p.trustedSources) ? (p.trustedSources as unknown[]) : [];
+  const trustedSources = trusted.map((v) => {
+    const src = typeof v === "string" ? v.trim() : "";
+    cidrFamily(src);
+    return src;
+  });
+  return {
+    enabled: p.enabled !== false,
+    bruteforcePerMinute: boundedInt(p.bruteforcePerMinute, DEFAULT_PROTECTION.bruteforcePerMinute, 3, 600, "bruteforcePerMinute"),
+    floodPerMinute: boundedInt(p.floodPerMinute, DEFAULT_PROTECTION.floodPerMinute, 30, 60000, "floodPerMinute"),
+    scanPortsPerMinute: boundedInt(p.scanPortsPerMinute, DEFAULT_PROTECTION.scanPortsPerMinute, 0, 1000, "scanPortsPerMinute"),
+    banSeconds: boundedInt(p.banSeconds, DEFAULT_PROTECTION.banSeconds, 60, 30 * 86400, "banSeconds"),
+    trustedSources: [...new Set(trustedSources)],
+  };
+}
+
+/** Expand an IPv6 address to 8 groups. */
+function expandIpv6(addr: string): string[] {
+  let a = addr;
+  const v4 = a.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const o = v4[1].split(".").map(Number);
+    a = a.slice(0, -v4[1].length) + `${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, tail] = a.includes("::") ? a.split("::") : [a, ""];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const fill = a.includes("::") ? Array(8 - h.length - t.length).fill("0") : [];
+  return [...h, ...fill, ...t].map((g) => (parseInt(g || "0", 16) || 0).toString(16));
+}
+
+/**
+ * Canonical key used in the ban / login sets: the address itself for IPv4,
+ * its /64 network for IPv6 (an IPv6 client rotates freely inside its /64).
+ */
+export function banKey(ip: string): { family: "ipv4" | "ipv6"; key: string } {
+  const value = ip.trim().replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i, "$1");
+  if (isIpv4(value)) return { family: "ipv4", key: value };
+  if (isIpv6(value)) {
+    const g = expandIpv6(value).slice(0, 4);
+    return { family: "ipv6", key: `${g.join(":")}::` };
+  }
+  throw new Error(`Invalid IP address: ${ip}`);
+}
+
+export function isLoopbackIp(ip: string): boolean {
+  const v = ip.trim().replace(/^::ffff:/i, "");
+  return v === "::1" || /^127\./.test(v);
 }
 
 // ── Pure builders ───────────────────────────────────────────────────────────
@@ -297,21 +402,128 @@ function allowedSet(cfg: FirewallConfig): AllowEntry[] {
   return out;
 }
 
+interface ChainLine { comment: string; line: string }
+
+/** Rules shared by `protect` and `scan`: who is never counted nor banned. */
+function exemptLines(cfg: FirewallConfig, chain: string): ChainLine[] {
+  const out: ChainLine[] = [];
+  for (const iface of [...cfg.guestBridges, ...cfg.trustedInterfaces]) {
+    out.push({ comment: `virtua:${chain}:exempt-if:${iface}`, line: `iifname "${iface}" return` });
+  }
+  out.push({ comment: `virtua:${chain}:exempt:trusted4`, line: "ip saddr @trust4 return" });
+  out.push({ comment: `virtua:${chain}:exempt:trusted6`, line: "ip6 saddr @trust6 return" });
+  out.push({ comment: `virtua:${chain}:exempt:login4`, line: "ip saddr @login4 return" });
+  out.push({ comment: `virtua:${chain}:exempt:login6`, line: `ip6 saddr & ${IPV6_BAN_MASK} @login6 return` });
+  return out;
+}
+
+function protectChain(cfg: FirewallConfig): ChainLine[] {
+  const p = cfg.protection;
+  const m6 = `ip6 saddr & ${IPV6_BAN_MASK}`;
+  const sensitive = [...new Set([String(cfg.sshPort), RDP_RANGE])].join(", ");
+  const bf = `limit rate over ${p.bruteforcePerMinute}/minute burst ${p.bruteforcePerMinute * 2} packets`;
+  const fl = `limit rate over ${p.floodPerMinute}/minute burst ${p.floodPerMinute} packets`;
+  return [
+    ...exemptLines(cfg, "protect"),
+    { comment: "virtua:protect:banned4", line: "ip saddr @banned4 counter drop" },
+    { comment: "virtua:protect:banned6", line: `${m6} @banned6 counter drop` },
+    { comment: "virtua:protect:bruteforce4", line: `tcp dport { ${sensitive} } add @brute4 { ip saddr ${bf} } add @banned4 { ip saddr } counter drop` },
+    { comment: "virtua:protect:bruteforce6", line: `tcp dport { ${sensitive} } add @brute6 { ${m6} ${bf} } add @banned6 { ${m6} } counter drop` },
+    { comment: "virtua:protect:flood4", line: `add @flood4 { ip saddr ${fl} } add @banned4 { ip saddr } counter drop` },
+    { comment: "virtua:protect:flood6", line: `add @flood6 { ${m6} ${fl} } add @banned6 { ${m6} } counter drop` },
+  ];
+}
+
+function scanChain(cfg: FirewallConfig): ChainLine[] {
+  const n = cfg.protection.scanPortsPerMinute;
+  const m6 = `ip6 saddr & ${IPV6_BAN_MASK}`;
+  const lim = `limit rate over ${n}/minute burst ${n} packets`;
+  return [
+    ...exemptLines(cfg, "scan"),
+    // Only the FIRST packet of each (source, port) pair counts: retransmits and
+    // repeated tries on the same closed port never add up to a ban.
+    { comment: "virtua:scan:ports4", line: `meta l4proto { tcp, udp } ip saddr . th dport != @scanp4 add @scanp4 { ip saddr . th dport } add @scan4 { ip saddr ${lim} } add @banned4 { ip saddr } counter` },
+    { comment: "virtua:scan:ports6", line: `meta l4proto { tcp, udp } ${m6} . th dport != @scanp6 add @scanp6 { ${m6} . th dport } add @scan6 { ${m6} ${lim} } add @banned6 { ${m6} } counter` },
+  ];
+}
+
+function protectionActive(cfg: FirewallConfig): boolean {
+  return cfg.enabled && cfg.protection.enabled;
+}
+
+function inputChain(cfg: FirewallConfig): ChainLine[] {
+  const entries = allowedSet(cfg);
+  const out: ChainLine[] = [];
+  entries.forEach((entry, i) => {
+    out.push({ comment: entry.comment, line: `${entry.nft} accept` });
+    if (i === 0) out.push({ comment: "virtua:system:invalid", line: "ct state invalid drop" });
+    // Right after loopback: every new connection from outside is checked
+    // against the ban list and the per-source rate limits first.
+    if (entry.comment === "virtua:system:loopback" && protectionActive(cfg)) {
+      out.push({ comment: "virtua:protect:jump", line: "jump protect" });
+    }
+  });
+  if (protectionActive(cfg) && cfg.protection.scanPortsPerMinute > 0) {
+    out.push({ comment: "virtua:scan:jump", line: "ct state new jump scan" });
+  }
+  out.push({ comment: "virtua:system:default-deny", line: "counter drop" });
+  return out;
+}
+
+/** Ordered comments each Virtua chain must carry in the kernel. */
+export function expectedChainComments(cfg: FirewallConfig): Record<string, string[]> {
+  if (!cfg.enabled) return {};
+  const chains: Record<string, string[]> = { [NFT_INPUT_CHAIN]: inputChain(cfg).map((l) => l.comment) };
+  if (protectionActive(cfg)) {
+    chains.protect = protectChain(cfg).map((l) => l.comment);
+    if (cfg.protection.scanPortsPerMinute > 0) chains.scan = scanChain(cfg).map((l) => l.comment);
+  }
+  return chains;
+}
+
 /** Ordered list of the comments the kernel input chain must carry. */
 export function expectedInputComments(cfg: FirewallConfig): string[] {
-  if (!cfg.enabled) return [];
-  const comments = allowedSet(cfg).map((e) => e.comment);
-  comments.splice(1, 0, "virtua:system:invalid");
-  comments.push("virtua:system:default-deny");
-  return comments;
+  return expectedChainComments(cfg)[NFT_INPUT_CHAIN] ?? [];
+}
+
+function elementsClause(elements: Array<{ val: string; expires: number }> | undefined, timeout: number): string {
+  const valid = (elements ?? []).filter((e) => Number.isFinite(e.expires) && e.expires > 0 && /^[0-9A-Fa-f:.]+$/.test(e.val));
+  if (!valid.length) return "";
+  const items = valid.map((e) => `${e.val} timeout ${Math.max(timeout, Math.ceil(e.expires))}s expires ${Math.ceil(e.expires)}s`);
+  return ` elements = { ${items.join(", ")} };`;
+}
+
+function setLines(cfg: FirewallConfig, preserved: PreservedElements): string[] {
+  const p = cfg.protection;
+  const v4 = p.trustedSources.filter((s) => cidrFamily(s) === "ipv4");
+  const v6 = p.trustedSources.filter((s) => cidrFamily(s) === "ipv6");
+  const dyn = (name: string, type: string, timeout: string, extra = "") =>
+    `\tset ${name} { type ${type}; flags dynamic, timeout; timeout ${timeout}; size 65535;${extra} }`;
+  return [
+    `\tset trust4 { type ipv4_addr; flags interval;${v4.length ? ` elements = { ${v4.join(", ")} };` : ""} }`,
+    `\tset trust6 { type ipv6_addr; flags interval;${v6.length ? ` elements = { ${v6.join(", ")} };` : ""} }`,
+    `\tset login4 { type ipv4_addr; flags timeout; size 65535;${elementsClause(preserved.login4, 60)} }`,
+    `\tset login6 { type ipv6_addr; flags timeout; size 65535;${elementsClause(preserved.login6, 60)} }`,
+    dyn("banned4", "ipv4_addr", `${p.banSeconds}s`, elementsClause(preserved.banned4, p.banSeconds)),
+    dyn("banned6", "ipv6_addr", `${p.banSeconds}s`, elementsClause(preserved.banned6, p.banSeconds)),
+    dyn("brute4", "ipv4_addr", "2m"),
+    dyn("brute6", "ipv6_addr", "2m"),
+    dyn("flood4", "ipv4_addr", "2m"),
+    dyn("flood6", "ipv6_addr", "2m"),
+    dyn("scan4", "ipv4_addr", "2m"),
+    dyn("scan6", "ipv6_addr", "2m"),
+    dyn("scanp4", "ipv4_addr . inet_service", "1m"),
+    dyn("scanp6", "ipv6_addr . inet_service", "1m"),
+  ];
 }
 
 /**
  * The complete nft transaction. Always starts by (re)creating then deleting
  * the table so it loads identically whether or not the table exists, and the
  * whole replacement is a single atomic commit (no window without the policy).
+ * `preserved` carries the current bans and trusted logins over the reload.
  */
-export function buildNftScript(cfg: FirewallConfig): string {
+export function buildNftScript(cfg: FirewallConfig, preserved: PreservedElements = {}): string {
   const head = [
     "#!/usr/sbin/nft -f",
     "# AuxiNux Virtua host firewall — generated, do not edit (rebuilt on every apply).",
@@ -319,18 +531,24 @@ export function buildNftScript(cfg: FirewallConfig): string {
     `delete table ${NFT_FAMILY} ${NFT_TABLE}`,
   ];
   if (!cfg.enabled) return head.join("\n") + "\n";
-  const entries = allowedSet(cfg);
-  const lines = [
-    `table ${NFT_FAMILY} ${NFT_TABLE} {`,
-    `\tchain ${NFT_INPUT_CHAIN} {`,
-    "\t\ttype filter hook input priority filter; policy drop;",
+  const chain = (name: string, body: ChainLine[], hook?: string) => [
+    `\tchain ${name} {`,
+    ...(hook ? [`\t\t${hook}`] : []),
+    ...body.map((l) => {
+      const c = preserved.counters?.[l.comment];
+      const line = c ? l.line.replace(/\bcounter\b/, `counter packets ${c.packets} bytes ${c.bytes}`) : l.line;
+      return `\t\t${line} comment "${l.comment}"`;
+    }),
+    "\t}",
   ];
-  entries.forEach((entry, i) => {
-    lines.push(`\t\t${entry.nft} accept comment "${entry.comment}"`);
-    if (i === 0) lines.push('\t\tct state invalid drop comment "virtua:system:invalid"');
-  });
-  lines.push('\t\tcounter drop comment "virtua:system:default-deny"');
-  lines.push("\t}", "}");
+  const lines = [`table ${NFT_FAMILY} ${NFT_TABLE} {`];
+  if (protectionActive(cfg)) {
+    lines.push(...setLines(cfg, preserved));
+    lines.push(...chain("protect", protectChain(cfg)));
+    if (cfg.protection.scanPortsPerMinute > 0) lines.push(...chain("scan", scanChain(cfg)));
+  }
+  lines.push(...chain(NFT_INPUT_CHAIN, inputChain(cfg), "type filter hook input priority filter; policy drop;"));
+  lines.push("}");
   return [...head, ...lines].join("\n") + "\n";
 }
 
@@ -442,7 +660,7 @@ export function parseNftInputChain(text: string): { policy: string | null; rules
     const m = line.match(/^(.*?)\s+comment "([^"]+)"$/);
     if (!m) continue;
     const [, body, comment] = m;
-    const packets = body.match(/counter packets (\d+) bytes \d+/);
+    const packets = body.match(/counter packets (\d+) bytes (\d+)/);
     const expression = body.replace(/\s*counter packets \d+ bytes \d+/, "").trim();
     const action = /\baccept$/.test(expression) ? "accept" : /\bdrop$/.test(expression) ? "drop" : "other";
     const parts = comment.split(":");
@@ -453,9 +671,36 @@ export function parseNftInputChain(text: string): { policy: string | null; rules
       expression,
       action,
       packets: packets ? Number(packets[1]) : undefined,
+      bytes: packets ? Number(packets[2]) : undefined,
     });
   }
   return { policy, rules };
+}
+
+/** Split `nft list table` output into chains (policy + tagged rules). */
+export function parseNftTable(text: string): Record<string, { policy: string | null; rules: EffectiveInputRule[] }> {
+  const chains: Record<string, { policy: string | null; rules: EffectiveInputRule[] }> = {};
+  const re = /chain (\S+) \{([\s\S]*?)\n\t\}/g;
+  for (const m of text.matchAll(re)) chains[m[1]] = parseNftInputChain(m[2]);
+  return chains;
+}
+
+/** Elements of `nft -j list set` → [{ val, expires }]. */
+export function parseNftSetElements(json: string): Array<{ val: string; expires: number }> {
+  try {
+    const data = JSON.parse(json) as { nftables?: Array<{ set?: { elem?: unknown[] } }> };
+    const set = data.nftables?.find((e) => e.set)?.set;
+    const out: Array<{ val: string; expires: number }> = [];
+    for (const raw of set?.elem ?? []) {
+      const e = raw as { elem?: { val?: unknown; expires?: number } } | string;
+      if (typeof e === "string") continue; // no timeout → not ours
+      const val = e.elem?.val;
+      if (typeof val === "string" && typeof e.elem?.expires === "number") out.push({ val, expires: e.elem.expires });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 /** Which tagged keys appear in `iptables -S <chain>` output. */
@@ -607,17 +852,38 @@ async function applyIptables(cfg: FirewallConfig, family: 4 | 6, testOnly: boole
 
 /** Kernel check after apply: the input chain must be exactly what we generated. */
 async function verifyKernel(cfg: FirewallConfig): Promise<string | null> {
-  const listing = await tryRun("nft", ["list", "chain", NFT_FAMILY, NFT_TABLE, NFT_INPUT_CHAIN]);
+  const listing = await tryRun("nft", ["-t", "list", "table", NFT_FAMILY, NFT_TABLE]);
   if (!cfg.enabled) return listing === null ? null : "nft table still present after disabling";
-  if (listing === null) return "nft input chain missing after apply";
-  const parsed = parseNftInputChain(listing);
-  if (parsed.policy !== "drop") return "nft input chain policy is not drop";
-  const got = parsed.rules.map((r) => r.comment);
-  const want = expectedInputComments(cfg);
-  if (got.length !== want.length || got.some((c, i) => c !== want[i])) {
-    return `nft input chain differs from the generated ruleset (${got.length} rules, expected ${want.length})`;
+  if (listing === null) return "nft table missing after apply";
+  const chains = parseNftTable(listing);
+  if (chains[NFT_INPUT_CHAIN]?.policy !== "drop") return "nft input chain policy is not drop";
+  for (const [name, want] of Object.entries(expectedChainComments(cfg))) {
+    const got = (chains[name]?.rules ?? []).map((r) => r.comment);
+    if (got.length !== want.length || got.some((c, i) => c !== want[i])) {
+      return `nft chain ${name} differs from the generated ruleset (${got.length} rules, expected ${want.length})`;
+    }
   }
   return null;
+}
+
+/** Current bans / trusted logins with their remaining lifetime (seconds). */
+async function readPreservedElements(): Promise<PreservedElements> {
+  const out: PreservedElements = {};
+  for (const name of PRESERVED_SETS) {
+    const json = await tryRun("nft", ["-j", "list", "set", NFT_FAMILY, NFT_TABLE, name]);
+    if (!json) continue;
+    out[name] = parseNftSetElements(json);
+  }
+  const terse = await tryRun("nft", ["-t", "list", "table", NFT_FAMILY, NFT_TABLE]);
+  if (terse) {
+    out.counters = {};
+    for (const chain of Object.values(parseNftTable(terse))) {
+      for (const r of chain.rules) {
+        if (r.packets !== undefined && Number.isFinite(r.packets) && Number.isFinite(r.bytes)) out.counters[r.comment] = { packets: r.packets, bytes: r.bytes ?? 0 };
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -764,11 +1030,13 @@ async function applyConfig(cfg: FirewallConfig, opts: { changeId?: string; confi
   if (!(await commandExists("nft"))) {
     if (cfg.enabled) throw new Error("nft (nftables) is not installed: the firewall cannot be enforced. Install the 'nftables' package.");
   }
-  const script = buildNftScript(cfg);
+  const hasNft = await commandExists("nft");
+  // Bans and trusted logins live in kernel sets: carry them over the reload.
+  const preserved = hasNft ? await readPreservedElements() : {};
+  const script = buildNftScript(cfg, preserved);
   assertAdminAccess(cfg, script);
   await fs.mkdir(FIREWALL_DIR, { recursive: true, mode: 0o700 });
 
-  const hasNft = await commandExists("nft");
   // 1. Validate everything first — nothing is touched if any part is rejected.
   if (hasNft) await nftLoad(script, true);
   await applyIptables(cfg, 4, true);
@@ -862,9 +1130,18 @@ async function getStatus() {
   const desired = lastApplied ?? committed;
   const apiPort = desired?.webPorts.find((p) => p.key === "admin:webui")?.port ?? 8441;
   const hasNft = await commandExists("nft");
-  const listing = hasNft ? await tryRun("nft", ["list", "chain", NFT_FAMILY, NFT_TABLE, NFT_INPUT_CHAIN]) : null;
-  const parsed = listing ? parseNftInputChain(listing) : { policy: null, rules: [] as EffectiveInputRule[] };
+  // -t (terse): chains and counters without the (possibly large) set contents.
+  const listing = hasNft ? await tryRun("nft", ["-t", "list", "table", NFT_FAMILY, NFT_TABLE]) : null;
+  const chains = listing ? parseNftTable(listing) : {};
+  const parsed = chains[NFT_INPUT_CHAIN] ?? { policy: null, rules: [] as EffectiveInputRule[] };
   const enforced = parsed.policy === "drop";
+  const protectionRules = [...(chains.protect?.rules ?? []), ...(chains.scan?.rules ?? [])];
+  const counter = (comment: string) => protectionRules.find((r) => r.comment === comment)?.packets ?? 0;
+  const setSize = async (name: string) => {
+    const json = await tryRun("nft", ["-j", "list", "set", NFT_FAMILY, NFT_TABLE, name]);
+    return json ? parseNftSetElements(json).length : 0;
+  };
+  const protectionActiveNow = Boolean(chains.protect);
 
   const v4 = await tryRun("iptables", ["-w", "-S", "INPUT"]);
   const v6 = await tryRun("ip6tables", ["-w", "-S", "INPUT"]);
@@ -876,10 +1153,12 @@ async function getStatus() {
   const nat = await tryRun("iptables", ["-w", "-t", "nat", "-S", IPT_NAT_PREROUTING_CHAIN]);
   const forwardKeys = [...new Set([...parseIptablesComments(fwd ?? ""), ...parseIptablesComments(nat ?? "")])];
 
-  const want = desired ? expectedInputComments(desired) : [];
-  const got = parsed.rules.map((r) => r.comment);
+  const chainsMatch = (cfg: FirewallConfig) => Object.entries(expectedChainComments(cfg)).every(([name, want]) => {
+    const got = (chains[name]?.rules ?? []).map((r) => r.comment);
+    return want.length === got.length && want.every((c, i) => c === got[i]);
+  });
   const inSync = desired
-    ? (desired.enabled ? enforced && want.length === got.length && want.every((c, i) => c === got[i]) : listing === null)
+    ? (desired.enabled ? enforced && chainsMatch(desired) : listing === null)
     : listing === null;
 
   const tables = hasNft ? (await tryRun("nft", ["list", "tables"]))?.split("\n").map((l) => l.trim()).filter(Boolean) ?? [] : [];
@@ -919,8 +1198,88 @@ async function getStatus() {
     pendingConfirm: pending ? { changeId: pending.changeId, expiresAt: new Date(pending.expiresAt).toISOString() } : null,
     lastRollback,
     migrationLog: migrationLog || null,
+    protection: {
+      ...(desired?.protection ?? DEFAULT_PROTECTION),
+      active: protectionActiveNow,
+      sensitivePorts: `${desired?.sshPort ?? sshPort}, ${RDP_RANGE}`,
+      bannedCount: protectionActiveNow ? (await setSize("banned4")) + (await setSize("banned6")) : 0,
+      loginTrustedCount: protectionActiveNow ? (await setSize("login4")) + (await setSize("login6")) : 0,
+      droppedBanned: counter("virtua:protect:banned4") + counter("virtua:protect:banned6"),
+      droppedBruteforce: counter("virtua:protect:bruteforce4") + counter("virtua:protect:bruteforce6"),
+      droppedFlood: counter("virtua:protect:flood4") + counter("virtua:protect:flood6"),
+      scanBans: counter("virtua:scan:ports4") + counter("virtua:scan:ports6"),
+    },
     warnings,
   };
+}
+
+// ── Bans and trusted logins (kernel sets) ───────────────────────────────────
+
+async function tableHasProtection(): Promise<boolean> {
+  return (await tryRun("nft", ["list", "set", NFT_FAMILY, NFT_TABLE, "banned4"])) !== null;
+}
+
+async function listBans() {
+  const read = async (name: PreservedSet) => {
+    const json = await tryRun("nft", ["-j", "list", "set", NFT_FAMILY, NFT_TABLE, name]);
+    return json ? parseNftSetElements(json) : [];
+  };
+  const fmt = (family: "ipv4" | "ipv6") => (e: { val: string; expires: number }) => ({
+    ip: family === "ipv6" ? `${e.val}/64` : e.val,
+    family,
+    expiresInSec: e.expires,
+  });
+  return {
+    active: await tableHasProtection(),
+    banned: [...(await read("banned4")).map(fmt("ipv4")), ...(await read("banned6")).map(fmt("ipv6"))]
+      .sort((a, b) => b.expiresInSec - a.expiresInSec),
+    loginTrusted: [...(await read("login4")).map(fmt("ipv4")), ...(await read("login6")).map(fmt("ipv6"))]
+      .sort((a, b) => b.expiresInSec - a.expiresInSec),
+  };
+}
+
+async function setElement(op: "add" | "delete", set: string, element: string) {
+  return run("nft", [op, "element", NFT_FAMILY, NFT_TABLE, set, `{ ${element} }`]);
+}
+
+async function unbanIp(ip: string) {
+  const { family, key } = banKey(ip);
+  const set = family === "ipv4" ? "banned4" : "banned6";
+  const removed = (await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, set, `{ ${key} }`])) !== null;
+  return { ok: true, ip: key, removed };
+}
+
+async function banIp(ip: string, seconds: number) {
+  if (isLoopbackIp(ip)) throw new Error("Refusing to ban a loopback address");
+  if (!(await tableHasProtection())) throw new Error("Abuse protection is not active (enable the firewall and the protection first)");
+  const { family, key } = banKey(ip);
+  const secs = boundedInt(seconds, 3600, 60, 365 * 86400, "seconds");
+  const set = family === "ipv4" ? "banned4" : "banned6";
+  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, set, `{ ${key} }`]);
+  await setElement("add", set, `${key} timeout ${secs}s`);
+  return { ok: true, ip: key, seconds: secs };
+}
+
+/**
+ * A successful login proves who the client is: its address is exempted from
+ * counting and banning for `seconds`, and an existing ban on it is lifted.
+ */
+async function trustLoginIp(ip: string, seconds: number) {
+  if (isLoopbackIp(ip)) return { ok: true, skipped: "loopback" };
+  if (!(await tableHasProtection())) return { ok: true, skipped: "protection inactive" };
+  const { family, key } = banKey(ip);
+  const secs = boundedInt(seconds, 7 * 86400, 60, 90 * 86400, "seconds");
+  const login = family === "ipv4" ? "login4" : "login6";
+  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, login, `{ ${key} }`]);
+  await setElement("add", login, `${key} timeout ${secs}s`);
+  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, family === "ipv4" ? "banned4" : "banned6", `{ ${key} }`]);
+  return { ok: true, ip: key, seconds: secs };
+}
+
+async function untrustLoginIp(ip: string) {
+  const { family, key } = banKey(ip);
+  await tryRun("nft", ["delete", "element", NFT_FAMILY, NFT_TABLE, family === "ipv4" ? "login4" : "login6", `{ ${key} }`]);
+  return { ok: true, ip: key };
 }
 
 // ── Watchdog ────────────────────────────────────────────────────────────────
@@ -978,6 +1337,16 @@ export async function handleFirewall(action: string, params: Record<string, unkn
     }
     case "network_firewall_confirm":
       return serialize(() => confirmChange(String(params.changeId ?? "")));
+    case "network_firewall_bans":
+      return listBans();
+    case "network_firewall_ban":
+      return serialize(() => banIp(String(params.ip ?? ""), Number(params.seconds ?? 3600)));
+    case "network_firewall_unban":
+      return serialize(() => unbanIp(String(params.ip ?? "")));
+    case "network_firewall_trust_login":
+      return serialize(() => trustLoginIp(String(params.ip ?? ""), Number(params.seconds ?? 7 * 86400)));
+    case "network_firewall_untrust_login":
+      return serialize(() => untrustLoginIp(String(params.ip ?? "")));
     case "network_firewall_preview": {
       const cfg = normalizeConfig(params);
       return { nft: buildNftScript(cfg), iptables4: buildIptablesRestore(cfg, 4), iptables6: buildIptablesRestore(cfg, 6) };

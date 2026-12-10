@@ -62,6 +62,11 @@ export async function handleNetwork(action: string, params: unknown): Promise<un
     case "network_firewall_apply":
     case "network_firewall_confirm":
     case "network_firewall_preview":
+    case "network_firewall_bans":
+    case "network_firewall_ban":
+    case "network_firewall_unban":
+    case "network_firewall_trust_login":
+    case "network_firewall_untrust_login":
       return handleFirewall(action, p);
     default: throw new Error(`Unknown network action: ${action}`);
   }

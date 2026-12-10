@@ -129,6 +129,8 @@ export interface DesktopDeps {
   /** Stable secret for signing access tokens (server-managed). */
   getTokenSecret: () => string;
   getClientIp: (req: FastifyRequest) => string;
+  /** Called after a successful login / pairing (host firewall: exempt the source from bans). */
+  onAuthenticated?: (req: FastifyRequest) => void;
   /** RBAC — the SAME functions the web panel uses. */
   hasResourcePermission: (userId: number, role: string, type: DesktopResourceType, name: string, perm: DesktopPerm) => boolean;
   /** Whether this user may create a resource of `type` (quota + policy aware). */
@@ -452,6 +454,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
     const tokens = issueTokensForDevice(deviceId, user, ip);
     audit({ userId: user.id, username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId}${installationId ? " install=" + installationId : ""}` });
+    deps.onAuthenticated?.(req);
     return reply.send(tokens);
   }));
 
@@ -473,6 +476,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
     const tokens = issueTokensForDevice(deviceId, user, ip);
     audit({ userId: user.id, username: user.username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId} via=pair${installationId ? " install=" + installationId : ""}` });
+    deps.onAuthenticated?.(req);
     return reply.send(tokens);
   }));
 

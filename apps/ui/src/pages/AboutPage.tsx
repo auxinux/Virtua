@@ -12,6 +12,22 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.8.17",
+      items: fr
+        ? [
+            "Pare-feu — protection anti-abus : une IP qui tente trop de connexions sur SSH ou RDP (XRDP de l'hôte, consoles RDP des VM), qui inonde un port ouvert ou qui balaie des ports fermés est bannie automatiquement (1 h par défaut, IPv4 et IPv6 /64). Seuils réglables dans Réseau → Pare-feu.",
+            "Vous n'êtes jamais bloqué : une connexion réussie (web ou Desktop) exempte votre adresse pendant 7 jours et lève un bannissement ; liste de sources de confiance jamais bannies ; impossible de bannir l'adresse depuis laquelle vous êtes connecté. Secours : sudo virtua firewall unban <ip>.",
+            "Liste des IP bannies avec « Unban », bannissement manuel et compteurs dans la page Pare-feu. Les bannissements survivent au Resync, au redémarrage et aux mises à jour.",
+            "RDP des VM : « Préparer RDP » ne rouvre plus une règle que vous avez désactivée ou restreinte à une source. Nouveaux réglages : ouverture automatique et source par défaut des règles RDP.",
+          ]
+        : [
+            "Firewall — abuse protection: an IP making too many connections to SSH or RDP (host XRDP, VM RDP consoles), flooding an open port or scanning closed ports is banned automatically (1 h by default, IPv4 and IPv6 /64). Thresholds are set in Network → Firewall.",
+            "You never lock yourself out: a successful login (web or Desktop) exempts your address for 7 days and lifts a ban; trusted sources are never banned; the address you are connected from cannot be banned. Recovery: sudo virtua firewall unban <ip>.",
+            "Banned IPs with \"Unban\", manual bans and counters on the Firewall page. Bans survive Resync, reboots and updates.",
+            "VM RDP: \"Prepare RDP\" no longer re-opens a rule you disabled or restricted to a source. New settings: automatic opening and default source for RDP rules.",
+          ],
+    },
+    {
       v: "0.8.16",
       items: fr
         ? [

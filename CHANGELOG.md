@@ -3,6 +3,33 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.8.17 — 2026-12-10 — Protection anti-abus (bannissement automatique par IP)
+
+Complète le correctif 0.8.16. Activée par défaut dès que le pare-feu est actif.
+
+- **Bannissement automatique** dans la table nftables `inet auxinux_virtua`
+  (IPv4 par adresse, IPv6 par /64) :
+  - force brute : plus de 15 nouvelles connexions/min sur SSH ou RDP
+    (3389-3489 : XRDP de l'hôte et consoles RDP des VM) ;
+  - inondation : plus de 300 nouvelles connexions/min sur n'importe quel port ouvert ;
+  - balayage : plus de 15 ports **fermés** distincts/min (une URL mal tapée ne bannit pas).
+  Bannissement d'une heure par défaut ; tous les seuils sont réglables.
+- **L'administrateur n'est jamais bloqué** :
+  - jamais comptées ni bannies : sources de confiance (liste blanche
+    IPv4/IPv6/CIDR), interfaces de confiance (NetBird…), ponts des invités, localhost ;
+  - une connexion réussie (web ou Desktop) exempte son adresse pendant
+    7 jours (réglable) et lève un bannissement existant ;
+  - l'API refuse de bannir l'adresse du navigateur qui fait la demande.
+- Bannissements, exemptions et compteurs survivent à Resync, au redémarrage,
+  à la mise à jour et au retour arrière automatique.
+- Page Pare-feu : carte « Abuse protection » (seuils, liste blanche, IP
+  bannies avec « Unban », bannissement manuel, compteurs, « votre IP »).
+- Secours en console/SSH : `sudo virtua firewall status | bans | unban <ip> | trust <ip> [jours] | ban <ip> [minutes]`.
+- **RDP des VM** : « Préparer RDP » ne rouvre plus une règle que
+  l'administrateur a désactivée ou restreinte à une source (avant, il remettait
+  `enabled = 1` et effaçait la source). Nouveaux réglages : ouverture
+  automatique ou non, source par défaut des nouvelles règles RDP.
+
 ## 0.8.16 — 2026-12-10 — CORRECTIF DE SÉCURITÉ PRIORITAIRE (pare-feu de l'hôte)
 
 **Gravité : critique. Mettre à jour tous les hôtes : `apt update && apt upgrade`.**

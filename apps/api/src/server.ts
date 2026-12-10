@@ -61,7 +61,7 @@ import {
   RunDockerSchema, CreateDockerNetworkSchema, UpdateDockerConfigSchema, ComposeDeploySchema,
   RecreateDockerSchema, ComposeProjectSchema, DockerVolumeCreateSchema, DockerExecSchema, DockerPruneSchema,
   CreateRaidSchema, CreateStoragePoolSchema, CreateBridgeSchema, FormatDiskSchema,
-  FirewallRuleSchema, FirewallSettingsSchema, FirewallConfirmSchema,
+  FirewallRuleSchema, FirewallSettingsSchema, FirewallConfirmSchema, FirewallProtectionSchema, FirewallBanSchema,
   UpdateUserResourceAclSchema,
   CreateJoinTokenSchema,
   CreateDatacenterNodeSchema,
@@ -3784,7 +3784,7 @@ function firewallTrustedInterfaces(): string[] {
 }
 
 type FirewallRevert =
-  | { kind: "settings"; before: { enabled: string | null; protectSsh: string | null; trustedInterfaces: string | null } }
+  | { kind: "settings"; before: { enabled: string | null; protectSsh: string | null; trustedInterfaces: string | null; protection?: string | null; rdpAutoOpen?: string | null; rdpDefaultSource?: string | null } }
   | { kind: "rule-create"; id: number }
   | { kind: "rule-update" | "rule-delete"; before: FirewallRuleRow & { created_by?: number | null } };
 
@@ -3805,6 +3805,9 @@ function applyFirewallRevert(revert: FirewallRevert) {
     setSetting("firewall.enabled", revert.before.enabled);
     setSetting("firewall.protectSsh", revert.before.protectSsh);
     setSetting("firewall.trustedInterfaces", revert.before.trustedInterfaces);
+    if (revert.before.protection !== undefined) setSetting("firewall.protection", revert.before.protection);
+    if (revert.before.rdpAutoOpen !== undefined) setSetting("firewall.rdpAutoOpen", revert.before.rdpAutoOpen);
+    if (revert.before.rdpDefaultSource !== undefined) setSetting("firewall.rdpDefaultSource", revert.before.rdpDefaultSource);
     return;
   }
   if (revert.kind === "rule-create") {
@@ -3842,6 +3845,82 @@ function reconcileFirewallPending(force = false): boolean {
   return true;
 }
 
+interface FirewallProtectionSettings {
+  enabled: boolean;
+  bruteforcePerMinute: number;
+  floodPerMinute: number;
+  scanPortsPerMinute: number;
+  banSeconds: number;
+  trustedSources: string[];
+  /** A successful login exempts its source from bans for N days (0 = off). */
+  autoTrustLoginDays: number;
+}
+
+const DEFAULT_FIREWALL_PROTECTION: FirewallProtectionSettings = {
+  enabled: true,
+  bruteforcePerMinute: 15,
+  floodPerMinute: 300,
+  scanPortsPerMinute: 15,
+  banSeconds: 3600,
+  trustedSources: [],
+  autoTrustLoginDays: 7,
+};
+
+function firewallProtection(): FirewallProtectionSettings {
+  const raw = readSettingRaw("firewall.protection");
+  if (!raw) return { ...DEFAULT_FIREWALL_PROTECTION };
+  try {
+    return { ...DEFAULT_FIREWALL_PROTECTION, ...(JSON.parse(raw) as Partial<FirewallProtectionSettings>) };
+  } catch {
+    return { ...DEFAULT_FIREWALL_PROTECTION };
+  }
+}
+
+/**
+ * The client address as the KERNEL sees it (what a ban or an exemption must
+ * match): the TCP peer. Only when a reverse proxy on this host connected over
+ * loopback do we take the last X-Forwarded-For hop — the one that proxy
+ * appended; earlier hops are client-controlled and never trusted.
+ */
+function firewallPeerIp(req: FastifyRequest): string | null {
+  const peer = (req.socket?.remoteAddress ?? "").replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i, "$1");
+  if (!peer) return null;
+  if (!/^127\./.test(peer) && peer !== "::1") return peer;
+  const xff = req.headers["x-forwarded-for"];
+  const hops = (Array.isArray(xff) ? xff.join(",") : xff ?? "").split(",").map((h) => h.trim()).filter(Boolean);
+  return hops.length ? hops[hops.length - 1] : null;
+}
+
+/** Is `ip` inside one of `sources` (IPv4/IPv6 addresses or CIDRs)? */
+function ipInSources(ip: string, sources: string[]): boolean {
+  const family = net.isIPv4(ip) ? "ipv4" : net.isIPv6(ip) ? "ipv6" : null;
+  if (!family) return false;
+  const list = new net.BlockList();
+  for (const src of sources) {
+    const [addr, len] = src.split("/");
+    const fam = net.isIPv4(addr) ? "ipv4" : net.isIPv6(addr) ? "ipv6" : null;
+    if (!fam) continue;
+    try {
+      if (len === undefined) list.addAddress(addr, fam);
+      else list.addSubnet(addr, Number(len), fam);
+    } catch { /* ignore malformed entry */ }
+  }
+  return list.check(ip, family);
+}
+
+/** After a successful login: never ban the address the user just proved to be theirs. */
+async function trustAuthenticatedSource(req: FastifyRequest) {
+  try {
+    const p = firewallProtection();
+    if (!getBooleanSetting("firewall.enabled", false) || !p.enabled || p.autoTrustLoginDays <= 0) return;
+    const ip = firewallPeerIp(req);
+    if (!ip) return;
+    await callRunner("network_firewall_trust_login", { ip, seconds: Math.round(p.autoTrustLoginDays * 86400) });
+  } catch (err) {
+    app.log.warn({ err }, "firewall: could not trust the login source");
+  }
+}
+
 async function syncFirewallState(opts: { changeId?: string; confirmTimeoutSec?: number } = {}) {
   const run = async () => {
     if (!opts.changeId) reconcileFirewallPending();
@@ -3856,6 +3935,7 @@ async function syncFirewallState(opts: { changeId?: string; confirmTimeoutSec?: 
       sshPort: status.sshPort ?? 22,
       webPorts: firewallWebPorts(),
       trustedInterfaces: firewallTrustedInterfaces(),
+      protection: firewallProtection(),
       changeId: opts.changeId,
       confirmTimeoutSec: opts.confirmTimeoutSec,
       rules: effectiveRules.map((rule) => ({
@@ -3911,6 +3991,25 @@ async function applyFirewallChangeWithConfirm(revert: FirewallRevert, mutate: ()
   return { ok: true, changeId, confirmBy: new Date(expiresAt).toISOString() };
 }
 
+/**
+ * RDP console of a VM: one firewall rule per VM (port 3390-3489). Created on
+ * the first "Prepare RDP" with the admin's RDP policy (default source, opened
+ * or not). Afterwards ONLY the port follows the gateway: whether the rule is
+ * enabled and which sources it allows stay what the admin set in the
+ * Firewall page — preparing a console again never re-opens it to the world.
+ */
+function firewallRdpPolicyView() {
+  const policy = firewallRdpPolicy();
+  return { rdpAutoOpen: policy.autoOpen, rdpDefaultSource: policy.defaultSource ?? "" };
+}
+
+function firewallRdpPolicy(): { autoOpen: boolean; defaultSource: string | null } {
+  return {
+    autoOpen: getBooleanSetting("firewall.rdpAutoOpen", true),
+    defaultSource: readSettingRaw("firewall.rdpDefaultSource") || null,
+  };
+}
+
 async function ensureVmRdpFirewallRule(vmName: string, port: number, userId: number | null) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
   const relation = "VM RDP Remote";
@@ -3926,25 +4025,23 @@ async function ensureVmRdpFirewallRule(vmName: string, port: number, userId: num
   if (existing) {
     db.prepare(`
       UPDATE firewall_rules
-      SET enabled = 1,
-          source_kind = 'manual',
+      SET source_kind = 'manual',
           rule_type = 'allow',
           host_port = ?,
           target_ip = NULL,
           target_port = NULL,
-          source_cidr = NULL,
-          description = ?,
           updated_at = datetime('now')
       WHERE id = ?
-    `).run(port, description, existing.id);
+    `).run(port, existing.id);
     return;
   }
+  const policy = firewallRdpPolicy();
   db.prepare(`
     INSERT INTO firewall_rules (
       enabled, source_kind, rule_type, protocol, host_port, target_ip, target_port,
       source_cidr, description, linked_resource_type, linked_resource_name, relation, created_by
-    ) VALUES (1, 'manual', 'allow', 'tcp', ?, NULL, NULL, NULL, ?, 'vm', ?, ?, ?)
-  `).run(port, description, vmName, relation, userId);
+    ) VALUES (?, 'manual', 'allow', 'tcp', ?, NULL, NULL, ?, ?, 'vm', ?, ?, ?)
+  `).run(policy.autoOpen ? 1 : 0, port, policy.defaultSource, description, vmName, relation, userId);
 }
 
 async function isManagedVmDiskAttached(realDiskPath: string) {
@@ -4843,6 +4940,7 @@ app.post("/api/auth/login", {
   await req.session.save();
 
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: "mfa:off" });
+  void trustAuthenticatedSource(req);
   return { ok: true, user: { id: user.id, username: user.username, role: user.role, mustChangePassword: !!user.must_change_password } };
 });
 
@@ -4868,6 +4966,7 @@ app.post("/api/auth/mfa/verify", { config: { rateLimit: { max: 10, timeWindow: 1
   req.session.mustChangePassword = !!user.must_change_password;
   await req.session.save();
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: `mfa:${method}` });
+  void trustAuthenticatedSource(req);
   return { ok: true, user: { id: user.id, username: user.username, role: user.role, mustChangePassword: !!user.must_change_password } };
 });
 
@@ -9860,6 +9959,16 @@ interface RunnerFirewallStatus {
   pendingConfirm: { changeId: string; expiresAt: string } | null;
   lastRollback: { changeId: string; at: string; reason: string } | null;
   migrationLog: string | null;
+  protection?: {
+    active: boolean;
+    sensitivePorts: string;
+    bannedCount: number;
+    loginTrustedCount: number;
+    droppedBanned: number;
+    droppedBruteforce: number;
+    droppedFlood: number;
+    scanBans: number;
+  };
   warnings: string[];
 }
 
@@ -9871,6 +9980,19 @@ app.get("/api/firewall/status", async (req, reply) => {
   const lastApplied = readSettingRaw("firewall.lastAppliedAt");
   const enabled = getBooleanSetting("firewall.enabled", false);
   const warnings = [...kernel.warnings];
+  const yourIp = firewallPeerIp(req);
+  let yourIpTrusted = false;
+  if (yourIp) {
+    if (ipInSources(yourIp, firewallProtection().trustedSources) || /^127\./.test(yourIp) || yourIp === "::1") {
+      yourIpTrusted = true;
+    } else if (kernel.protection?.active) {
+      const bans = await callRunner<{ banned: Array<{ ip: string }>; loginTrusted: Array<{ ip: string }> }>("network_firewall_bans").catch(() => null);
+      yourIpTrusted = !!bans?.loginTrusted.some((entry) => ipInSources(yourIp, [entry.ip]));
+      if (bans?.banned.some((entry) => ipInSources(yourIp, [entry.ip]))) {
+        warnings.unshift(`Your own address ${yourIp} is in the ban list — unban it below.`);
+      }
+    }
+  }
   if (enabled !== kernel.enabled) {
     warnings.unshift(enabled
       ? "The firewall is ON in Virtua but NOT enforced by the kernel — click Resync."
@@ -9899,6 +10021,20 @@ app.get("/api/firewall/status", async (req, reply) => {
     pendingConfirm: kernel.pendingConfirm,
     lastRollback: kernel.lastRollback,
     migrationLog: kernel.migrationLog,
+    protection: {
+      ...firewallProtection(),
+      ...firewallRdpPolicyView(),
+      active: kernel.protection?.active ?? false,
+      sensitivePorts: kernel.protection?.sensitivePorts ?? "",
+      bannedCount: kernel.protection?.bannedCount ?? 0,
+      loginTrustedCount: kernel.protection?.loginTrustedCount ?? 0,
+      droppedBanned: kernel.protection?.droppedBanned ?? 0,
+      droppedBruteforce: kernel.protection?.droppedBruteforce ?? 0,
+      droppedFlood: kernel.protection?.droppedFlood ?? 0,
+      scanBans: kernel.protection?.scanBans ?? 0,
+    },
+    yourIp,
+    yourIpTrusted,
     warnings,
   };
 });
@@ -9984,6 +10120,86 @@ app.post("/api/firewall/sync", async (req, reply) => {
     await syncFirewallState();
     return { ok: true };
   });
+});
+
+app.put("/api/firewall/protection", async (req, reply) => {
+  requireAdmin(req, reply);
+  const parsed = FirewallProtectionSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const { rdpAutoOpen, rdpDefaultSource, ...protection } = parsed.data;
+  protection.trustedSources = [...new Set(protection.trustedSources)];
+  const ip = getClientIp(req);
+  const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.protection.update", label: "Update firewall abuse protection", resourceType: "firewall", resourceName: "host", message: `Protection: ${protection.enabled ? "on" : "off"}` });
+  try {
+    const result = await runInstantTask(task, ip, () => applyFirewallChangeWithConfirm(
+      {
+        kind: "settings",
+        before: {
+          enabled: readSettingRaw("firewall.enabled"),
+          protectSsh: readSettingRaw("firewall.protectSsh"),
+          trustedInterfaces: readSettingRaw("firewall.trustedInterfaces"),
+          protection: readSettingRaw("firewall.protection"),
+          rdpAutoOpen: readSettingRaw("firewall.rdpAutoOpen"),
+          rdpDefaultSource: readSettingRaw("firewall.rdpDefaultSource"),
+        },
+      },
+      () => {
+        setSetting("firewall.protection", JSON.stringify(protection));
+        if (rdpAutoOpen !== undefined) setSetting("firewall.rdpAutoOpen", rdpAutoOpen ? "1" : "0");
+        if (rdpDefaultSource !== undefined) setSetting("firewall.rdpDefaultSource", rdpDefaultSource || null);
+      },
+    ));
+    securityLog(db, { userId: req.session.userId!, username: req.session.username, ip, action: "firewall.protection.update", result: "success", details: JSON.stringify(protection) });
+    // The admin just saved this from their browser: make sure that address stays exempt.
+    void trustAuthenticatedSource(req);
+    return result;
+  } catch (error) {
+    return sendFirewallError(reply, error);
+  }
+});
+
+app.get("/api/firewall/bans", async (req) => {
+  requireUiSection(req, "firewall");
+  return callRunner("network_firewall_bans");
+});
+
+app.post("/api/firewall/bans", async (req, reply) => {
+  requireAdmin(req, reply);
+  const parsed = FirewallBanSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => i.message).join("; ") });
+  const target = parsed.data.ip.replace(/\/\d+$/, "");
+  const self = firewallPeerIp(req);
+  if (self && ipInSources(self, [net.isIPv6(target) ? `${target}/64` : target])) {
+    return reply.status(400).send({ error: "Refusing to ban the address you are connected from." });
+  }
+  if (ipInSources(target, firewallProtection().trustedSources)) {
+    return reply.status(400).send({ error: "This address is in the trusted sources: it can never be banned. Remove it from the list first." });
+  }
+  try {
+    const result = await callRunner("network_firewall_ban", { ip: target, seconds: parsed.data.minutes * 60 });
+    securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.ban", result: "success", details: `${target} ${parsed.data.minutes}min` });
+    return result;
+  } catch (error) {
+    return reply.status(400).send({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+app.delete("/api/firewall/bans/:ip", async (req, reply) => {
+  requireAdmin(req, reply);
+  const raw = decodeURIComponent((req.params as { ip: string }).ip).replace(/\/\d+$/, "");
+  if (!net.isIP(raw)) return reply.status(400).send({ error: "Invalid IP address" });
+  const result = await callRunner("network_firewall_unban", { ip: raw });
+  securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.unban", result: "success", details: raw });
+  return result;
+});
+
+app.delete("/api/firewall/trusted-logins/:ip", async (req, reply) => {
+  requireAdmin(req, reply);
+  const raw = decodeURIComponent((req.params as { ip: string }).ip).replace(/\/\d+$/, "");
+  if (!net.isIP(raw)) return reply.status(400).send({ error: "Invalid IP address" });
+  const result = await callRunner("network_firewall_untrust_login", { ip: raw });
+  securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.untrust_login", result: "success", details: raw });
+  return result;
 });
 
 const FIREWALL_RULE_INSERT_SQL = `
@@ -12557,6 +12773,7 @@ registerDesktopApi({
   db,
   getTokenSecret: getDesktopTokenSecret,
   getClientIp,
+  onAuthenticated: (req) => { void trustAuthenticatedSource(req); },
   hasResourcePermission: (userId, role, type, name, perm) => hasResourcePermission(userId, role, type, name, perm),
   userCanCreate: (userId, role, type) => userCanCreateResource(userId, role, type),
   getCreateOptions: (type, ctx) => buildDesktopCreateOptions(type, ctx),

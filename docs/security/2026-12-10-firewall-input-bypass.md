@@ -309,3 +309,55 @@ Dépôt : `VirtuaOS/` — fichiers `livecd/includes.chroot/usr/local/sbin/virtua
 5. Contrôler les journaux d'authentification de la période d'exposition
    (`journalctl -u xrdp -u xrdp-sesman`, `lastb`) : les tentatives xrdp
    passaient par PAM avec les comptes de l'hôte.
+
+## 9. Complément 0.8.17 — protection anti-abus
+
+Ajoutée à la même table `inet auxinux_virtua`, donc soumise aux mêmes
+garanties (application atomique, vérification noyau, confirmation 45 s,
+rechargement au démarrage, surveillance).
+
+```
+input (policy drop)
+  ct state established,related accept
+  iif lo accept
+  jump protect                     ← avant toute règle d'ouverture
+  … ports autorisés …
+  ct state new jump scan           ← juste avant le refus final
+protect
+  iifname <ponts invités / interfaces de confiance> return
+  ip saddr @trust4 return          ← sources de confiance (réglage)
+  ip saddr @login4 return          ← adresses ayant ouvert une session
+  ip saddr @banned4 drop
+  tcp dport { SSH, 3389-3489 }  add @brute4 { ip saddr limit rate over N/minute } → add @banned4, drop
+                                add @flood4 { ip saddr limit rate over M/minute } → add @banned4, drop
+  (seuls les paquets non « established » arrivent ici)
+scan
+  ip saddr . th dport ≠ @scanp4 → mémorise le couple ; plus de K ports fermés/min → add @banned4, drop
+```
+
+(même chose en IPv6 avec une clé /64.)
+
+Points de conception :
+
+- Les ensembles `banned*` et `login*` ainsi que les compteurs sont relus avant
+  chaque application et réinjectés dans la nouvelle table : un Resync, une
+  mise à jour ou un retour arrière ne libère personne et n'oublie pas
+  l'administrateur.
+- L'adresse prise en compte est le pair TCP vu par le noyau. Derrière un
+  reverse proxy local, seul le dernier saut `X-Forwarded-For` (ajouté par ce
+  proxy) est utilisé : les sauts précédents sont fournis par le client.
+- La détection de balayage compte des **ports fermés distincts** : des
+  requêtes répétées vers un port ouvert ou fermé ne déclenchent rien.
+- « Préparer RDP » ne remet plus `enabled = 1` ni `source_cidr = NULL` sur
+  une règle RDP existante : la restriction choisie dans la page Pare-feu est
+  conservée.
+
+Tests : `apps/runner/test/firewall-netns.sh` (vrai noyau, namespaces
+jetables) — 52/52, dont T11a-n : bannissement sur tous les ports, source de
+confiance jamais bannie, exemption après connexion, débannissement par
+connexion, balayage, URL mal tapée non bannie, IPv6 /64, persistance après
+Resync et retour arrière, compteurs, refus de bannir loopback.
+
+Pour VirtuaOS : rien à changer de plus que §7. Ne pas ajouter de fail2ban
+sur 3389/22 en parallèle sans liste blanche : il ignorerait les exemptions
+de Virtua.

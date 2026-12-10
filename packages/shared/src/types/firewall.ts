@@ -77,7 +77,46 @@ export interface FirewallStatus {
   pendingConfirm: { changeId: string; expiresAt: string } | null;
   lastRollback: { changeId: string; at: string; reason: string } | null;
   migrationLog: string | null;
+  protection: FirewallProtectionStatus;
+  /** Address of the browser as the host firewall sees it. */
+  yourIp: string | null;
+  /** Whether yourIp is currently exempted from bans (trusted source or recent login). */
+  yourIpTrusted: boolean;
   warnings: string[];
+}
+
+export interface FirewallProtectionStatus {
+  enabled: boolean;
+  /** Protection chains loaded in the kernel right now. */
+  active: boolean;
+  bruteforcePerMinute: number;
+  floodPerMinute: number;
+  scanPortsPerMinute: number;
+  banSeconds: number;
+  trustedSources: string[];
+  autoTrustLoginDays: number;
+  rdpAutoOpen: boolean;
+  rdpDefaultSource: string;
+  sensitivePorts: string;
+  bannedCount: number;
+  loginTrustedCount: number;
+  droppedBanned: number;
+  droppedBruteforce: number;
+  droppedFlood: number;
+  scanBans: number;
+}
+
+export interface FirewallBanEntry {
+  /** IPv4 address, or IPv6 /64 prefix. */
+  ip: string;
+  family: "ipv4" | "ipv6";
+  expiresInSec: number;
+}
+
+export interface FirewallBans {
+  active: boolean;
+  banned: FirewallBanEntry[];
+  loginTrusted: FirewallBanEntry[];
 }
 
 export interface FirewallChangeResult {

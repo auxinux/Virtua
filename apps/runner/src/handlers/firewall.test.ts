@@ -11,6 +11,12 @@ import {
   normalizeConfig,
   parseIptablesComments,
   parseNftInputChain,
+  parseNftTable,
+  parseNftSetElements,
+  expectedChainComments,
+  banKey,
+  isLoopbackIp,
+  normalizeProtection,
 } from "./firewall";
 
 const base = {
@@ -81,10 +87,14 @@ describe("host firewall — nftables deny layer", () => {
     expect(script).not.toContain("virtua:rule:5");
   });
 
-  it("generates exactly the comments the verifier expects (round trip)", () => {
-    const parsed = parseNftInputChain(script);
-    expect(parsed.policy).toBe("drop");
-    expect(parsed.rules.map((r) => r.comment)).toEqual(expectedInputComments(cfg));
+  it("generates exactly the comments the verifier expects (round trip, every chain)", () => {
+    const chains = parseNftTable(script);
+    expect(chains.input.policy).toBe("drop");
+    expect(chains.input.rules.map((r) => r.comment)).toEqual(expectedInputComments(cfg));
+    for (const [name, want] of Object.entries(expectedChainComments(cfg))) {
+      expect(chains[name].rules.map((r) => r.comment)).toEqual(want);
+    }
+    expect(Object.keys(expectedChainComments(cfg)).sort()).toEqual(["input", "protect", "scan"]);
   });
 
   it("only deletes its own table when disabled", () => {
@@ -235,6 +245,88 @@ describe("host firewall — incident analysis and migration", () => {
     ]);
     expect(parsed.rules[2].packets).toBe(1234);
     expect(parsed.rules[1].expression).toBe("tcp dport 22 accept");
+  });
+});
+
+describe("host firewall — abuse protection (automatic bans)", () => {
+  const cfg = normalizeConfig(base);
+  const script = buildNftScript(cfg);
+  const input = parseNftTable(script).input.rules.map((r) => r.comment);
+
+  it("is on by default with conservative thresholds", () => {
+    expect(cfg.protection).toMatchObject({ enabled: true, bruteforcePerMinute: 15, floodPerMinute: 300, scanPortsPerMinute: 15, banSeconds: 3600 });
+  });
+
+  it("checks bans and rates right after loopback, before any accept", () => {
+    expect(input.slice(0, 4)).toEqual(["virtua:system:established", "virtua:system:invalid", "virtua:system:loopback", "virtua:protect:jump"]);
+    expect(input.slice(-2)).toEqual(["virtua:scan:jump", "virtua:system:default-deny"]);
+  });
+
+  it("never counts trusted sources, logged-in IPs, guest bridges or trusted interfaces", () => {
+    const c = normalizeConfig({ ...base, trustedInterfaces: ["wt0"], protection: { trustedSources: ["198.51.100.7", "2001:db8:1::/48"] } });
+    const sc = buildNftScript(c);
+    const protect = parseNftTable(sc).protect.rules.map((r) => r.comment);
+    const firstBan = protect.indexOf("virtua:protect:banned4");
+    for (const exempt of ["virtua:protect:exempt-if:virbr*", "virtua:protect:exempt-if:wt0", "virtua:protect:exempt:trusted4", "virtua:protect:exempt:login4", "virtua:protect:exempt:login6"]) {
+      expect(protect.indexOf(exempt)).toBeGreaterThanOrEqual(0);
+      expect(protect.indexOf(exempt)).toBeLessThan(firstBan);
+    }
+    expect(sc).toContain("set trust4 { type ipv4_addr; flags interval; elements = { 198.51.100.7 }; }");
+    expect(sc).toContain("set trust6 { type ipv6_addr; flags interval; elements = { 2001:db8:1::/48 }; }");
+  });
+
+  it("limits SSH + RDP harder, everything else loosely, bans per IPv4 and per IPv6 /64", () => {
+    expect(script).toContain("tcp dport { 22, 3389-3489 } add @brute4 { ip saddr limit rate over 15/minute burst 30 packets } add @banned4 { ip saddr } counter drop");
+    expect(script).toContain("add @flood6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 300/minute burst 300 packets } add @banned6 { ip6 saddr & ffff:ffff:ffff:ffff:: } counter drop");
+    expect(script).toContain("set banned4 { type ipv4_addr; flags dynamic, timeout; timeout 3600s; size 65535; }");
+  });
+
+  it("counts distinct closed ports for scans, not retransmits", () => {
+    expect(script).toContain("ip saddr . th dport != @scanp4 add @scanp4 { ip saddr . th dport } add @scan4");
+  });
+
+  it("carries existing bans and trusted logins over a re-apply", () => {
+    const sc = buildNftScript(cfg, { banned4: [{ val: "203.0.113.9", expires: 1200 }], login6: [{ val: "2001:db8:1:2::", expires: 600 }] });
+    expect(sc).toContain("elements = { 203.0.113.9 timeout 3600s expires 1200s };");
+    expect(sc).toContain("set login6 { type ipv6_addr; flags timeout; size 65535; elements = { 2001:db8:1:2:: timeout 600s expires 600s }; }");
+  });
+
+  it("keeps the blocked-attack counters over a re-apply", () => {
+    const sc = buildNftScript(cfg, { counters: { "virtua:protect:bruteforce4": { packets: 42, bytes: 2520 }, "virtua:system:default-deny": { packets: 7, bytes: 420 } } });
+    expect(sc).toContain("add @banned4 { ip saddr } counter packets 42 bytes 2520 drop comment \"virtua:protect:bruteforce4\"");
+    expect(sc).toContain("counter packets 7 bytes 420 drop comment \"virtua:system:default-deny\"");
+    expect(() => assertAdminAccess(cfg, sc)).not.toThrow();
+  });
+
+  it("can be turned off, or scan detection alone", () => {
+    expect(buildNftScript(normalizeConfig({ ...base, protection: { enabled: false } }))).not.toContain("jump protect");
+    const noScan = buildNftScript(normalizeConfig({ ...base, protection: { scanPortsPerMinute: 0 } }));
+    expect(noScan).toContain("jump protect");
+    expect(noScan).not.toContain("jump scan");
+    expect(buildNftScript(normalizeConfig({ ...base, enabled: false }))).not.toContain("protect");
+  });
+
+  it("validates thresholds and trusted sources", () => {
+    expect(() => normalizeProtection({ bruteforcePerMinute: 1 })).toThrow();
+    expect(() => normalizeProtection({ banSeconds: 10 })).toThrow();
+    expect(() => normalizeProtection({ trustedSources: ["1.2.3.4; flush ruleset"] })).toThrow();
+  });
+
+  it("keys bans per IPv4 address and per IPv6 /64", () => {
+    expect(banKey("203.0.113.9")).toEqual({ family: "ipv4", key: "203.0.113.9" });
+    expect(banKey("::ffff:203.0.113.9")).toEqual({ family: "ipv4", key: "203.0.113.9" });
+    expect(banKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).toEqual({ family: "ipv6", key: "2001:db8:1:2::" });
+    expect(banKey("2001:db8::1")).toEqual({ family: "ipv6", key: "2001:db8:0:0::" });
+    expect(() => banKey("1.2.3.4 } flush ruleset")).toThrow();
+    expect(isLoopbackIp("127.0.0.1")).toBe(true);
+    expect(isLoopbackIp("::1")).toBe(true);
+    expect(isLoopbackIp("::ffff:127.0.0.1")).toBe(true);
+  });
+
+  it("reads set elements from nft -j", () => {
+    const json = '{"nftables": [{"metainfo": {}}, {"set": {"name": "banned4", "elem": [{"elem": {"val": "1.2.3.4", "expires": 2399}}, {"elem": {"val": "5.6.7.8", "expires": 99}}]}}]}';
+    expect(parseNftSetElements(json)).toEqual([{ val: "1.2.3.4", expires: 2399 }, { val: "5.6.7.8", expires: 99 }]);
+    expect(parseNftSetElements("not json")).toEqual([]);
   });
 });
 

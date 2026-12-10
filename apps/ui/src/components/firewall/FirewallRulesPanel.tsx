@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
 import { ConfirmModal, Modal } from "../ui/Modal";
+import { FirewallProtectionPanel } from "./FirewallProtectionPanel";
 import type { FirewallChangeResult, FirewallRule, FirewallStatus } from "@auxinux/shared";
 
 interface FirewallRulesPanelProps {
@@ -312,6 +313,10 @@ export function FirewallRulesPanel({
             be removed by a rule.
           </p>
         </div>
+      )}
+
+      {showHostControls && status && (
+        <FirewallProtectionPanel status={status} confirmChange={confirmChange} setNotice={setNotice} />
       )}
 
       <div className="flex items-center justify-between">

@@ -170,6 +170,13 @@ function printHelp() {
       ["sudo virtua admin reset [user]", "Réinitialiser le mot de passe (root requis)"],
       ["sudo virtua admin create [user]", "Créer un compte admin (root requis)"],
     ]},
+    { title: "PARE-FEU (root, secours par console/SSH)", cmds: [
+      ["sudo virtua firewall status", "État du pare-feu et de la protection anti-abus"],
+      ["sudo virtua firewall bans", "IP bannies et IP exemptées après connexion"],
+      ["sudo virtua firewall unban <ip>", "Débannir une IP"],
+      ["sudo virtua firewall trust <ip> [jours]", "Ne jamais bannir cette IP (7 jours par défaut) et la débannir"],
+      ["sudo virtua firewall ban <ip> [minutes]", "Bannir une IP manuellement"],
+    ]},
     { title: "MACHINES (vm | lxc | docker)", cmds: [
       ["virtua <type> list", "Lister les machines"],
       ["virtua <type> info <id>", "Détails d'une machine"],
@@ -198,6 +205,13 @@ function printHelp() {
       ["sudo virtua admin list", "List accounts (root required)"],
       ["sudo virtua admin reset [user]", "Reset password (root required)"],
       ["sudo virtua admin create [user]", "Create an admin account (root required)"],
+    ]},
+    { title: "FIREWALL (root, recovery from console/SSH)", cmds: [
+      ["sudo virtua firewall status", "Firewall and abuse-protection state"],
+      ["sudo virtua firewall bans", "Banned IPs and IPs exempted after a login"],
+      ["sudo virtua firewall unban <ip>", "Unban an IP"],
+      ["sudo virtua firewall trust <ip> [days]", "Never ban this IP (7 days by default) and unban it"],
+      ["sudo virtua firewall ban <ip> [minutes]", "Ban an IP manually"],
     ]},
     { title: "MACHINES (vm | lxc | docker)", cmds: [
       ["virtua <type> list", "List machines"],
@@ -1310,6 +1324,70 @@ async function handleResource(session: SessionFile, kind: ResourceKind, args: st
   }
 }
 
+/**
+ * Host firewall recovery straight through the runner socket (root): works even
+ * when the web UI is unreachable from the admin's address.
+ */
+async function handleFirewallCommand(args: string[]) {
+  if (!shouldUseLocalRunner()) throw new Error(L("Run as root on the Virtua host: sudo virtua firewall ...", "À lancer en root sur l'hôte Virtua : sudo virtua firewall ..."));
+  const action = normalizeSubcommand(args[0]);
+  const ip = args[1];
+  const needIp = () => {
+    if (!ip) throw new Error(`Usage: virtua firewall ${action} <ip>`);
+    return ip;
+  };
+  type Entry = { ip: string; expiresInSec: number };
+  const ttl = (sec: number) => sec >= 86400 ? `${Math.floor(sec / 86400)}d${Math.floor((sec % 86400) / 3600)}h` : sec >= 3600 ? `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m` : `${Math.ceil(sec / 60)}m`;
+  switch (action) {
+    case "": case "status": {
+      const st = await callRunner<{ enabled: boolean; inSync: boolean; sshPort: number; protectedPorts: Array<{ port: number; protocol: string; label: string }>; protection?: Record<string, unknown>; warnings: string[] }>("network_firewall_status");
+      kv(L("Enforced", "Appliqué"), st.enabled ? pc.green("yes (default deny)") : pc.red("no"));
+      kv(L("In sync", "Synchronisé"), st.inSync ? pc.green("yes") : pc.yellow("no"));
+      kv(L("Always allowed", "Toujours autorisé"), st.protectedPorts.map((p) => `${p.port}/${p.protocol}`).join(", "));
+      const p = st.protection ?? {};
+      kv(L("Abuse protection", "Protection anti-abus"), p.active ? pc.green(L("active", "active")) : pc.dim(L("inactive", "inactive")));
+      if (p.active) {
+        kv(L("Banned now", "Bannies"), String(p.bannedCount ?? 0));
+        kv(L("Exempted logins", "Connexions exemptées"), String(p.loginTrustedCount ?? 0));
+        kv(L("Thresholds", "Seuils"), `brute ${p.bruteforcePerMinute}/min (${p.sensitivePorts}), flood ${p.floodPerMinute}/min, scan ${p.scanPortsPerMinute} ports/min, ban ${Math.round(Number(p.banSeconds ?? 0) / 60)} min`);
+      }
+      for (const w of st.warnings) console.log(pc.yellow(`  ⚠ ${w}`));
+      return;
+    }
+    case "bans": case "list": case "ls": {
+      const b = await callRunner<{ active: boolean; banned: Entry[]; loginTrusted: Entry[] }>("network_firewall_bans");
+      if (!b.active) { console.log(pc.dim(L("Abuse protection is not active.", "La protection anti-abus n'est pas active."))); return; }
+      console.log(pc.bold(L(`Banned (${b.banned.length})`, `Bannies (${b.banned.length})`)));
+      for (const e of b.banned) console.log(`  ${e.ip.padEnd(40)} ${pc.dim(ttl(e.expiresInSec))}`);
+      console.log(pc.bold(L(`Exempted after login (${b.loginTrusted.length})`, `Exemptées après connexion (${b.loginTrusted.length})`)));
+      for (const e of b.loginTrusted) console.log(`  ${e.ip.padEnd(40)} ${pc.dim(ttl(e.expiresInSec))}`);
+      return;
+    }
+    case "unban": {
+      const r = await callRunner<{ ip: string; removed: boolean }>("network_firewall_unban", { ip: needIp() });
+      console.log(r.removed ? pc.green(L(`${r.ip} unbanned`, `${r.ip} débannie`)) : pc.yellow(L(`${r.ip} was not banned`, `${r.ip} n'était pas bannie`)));
+      return;
+    }
+    case "trust": {
+      const days = args[2] ? Number(args[2]) : 7;
+      if (!Number.isFinite(days) || days <= 0 || days > 90) throw new Error("Usage: virtua firewall trust <ip> [days 1-90]");
+      const r = await callRunner<{ ip?: string; skipped?: string }>("network_firewall_trust_login", { ip: needIp(), seconds: Math.round(days * 86400) });
+      if (r.skipped) console.log(pc.yellow(r.skipped));
+      else console.log(pc.green(L(`${r.ip} will not be banned for ${days} day(s) (and was unbanned)`, `${r.ip} ne sera pas bannie pendant ${days} jour(s) (et a été débannie)`)));
+      return;
+    }
+    case "ban": {
+      const minutes = args[2] ? Number(args[2]) : 60;
+      if (!Number.isFinite(minutes) || minutes < 1) throw new Error("Usage: virtua firewall ban <ip> [minutes]");
+      const r = await callRunner<{ ip: string }>("network_firewall_ban", { ip: needIp(), seconds: Math.round(minutes * 60) });
+      console.log(pc.green(L(`${r.ip} banned for ${minutes} min`, `${r.ip} bannie pour ${minutes} min`)));
+      return;
+    }
+    default:
+      throw new Error("Usage: virtua firewall status | bans | unban <ip> | trust <ip> [days] | ban <ip> [minutes]");
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const command = normalizeSubcommand(args[0]);
@@ -1345,6 +1423,9 @@ async function main() {
         return;
       case "admin":
         await handleAdmin(args.slice(1));
+        return;
+      case "firewall": case "fw":
+        await handleFirewallCommand(args.slice(1));
         return;
       case "vm": case "lxc": case "docker":
         if (shouldUseLocalRunner()) { await handleLocalResource(command, args.slice(1)); return; }

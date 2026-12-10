@@ -39,10 +39,39 @@ export const FirewallSettingsSchema = z.object({
   trustedInterfaces: z.array(z.string().regex(ifaceRegex, "Invalid interface name")).max(16).optional(),
 });
 
+const sourceSchema = z.string().trim()
+  .refine((v) => ipv4CidrRegex.test(v) || ipv6CidrRegex.test(v), "Must be a valid IPv4 or IPv6 address/CIDR");
+
+/** Per-IP abuse protection (0.8.17): automatic bans, never for trusted sources. */
+export const FirewallProtectionSchema = z.object({
+  enabled: z.boolean(),
+  /** New connections per minute per IP on SSH + RDP (3389-3489) before a ban. */
+  bruteforcePerMinute: z.number().int().min(3).max(600),
+  /** New connections per minute per IP on any open port before a ban. */
+  floodPerMinute: z.number().int().min(30).max(20000),
+  /** Distinct CLOSED ports probed per minute before a ban (0 = scan detection off). */
+  scanPortsPerMinute: z.number().int().min(0).max(1000),
+  banSeconds: z.number().int().min(60).max(30 * 86400),
+  /** Never counted, never banned (your office, VPN range…). */
+  trustedSources: z.array(sourceSchema).max(64),
+  /** A successful login exempts its address for N days (0 = off). */
+  autoTrustLoginDays: z.number().int().min(0).max(90),
+  /** Default for new per-VM RDP rules created by "Prepare RDP". */
+  rdpAutoOpen: z.boolean().optional(),
+  rdpDefaultSource: z.union([sourceSchema, z.literal("")]).optional(),
+});
+
+export const FirewallBanSchema = z.object({
+  ip: z.string().trim().refine((v) => ipv4Regex.test(v) || ipv6CidrRegex.test(v), "Must be an IPv4 or IPv6 address"),
+  minutes: z.number().int().min(1).max(365 * 24 * 60).default(60),
+});
+
 export const FirewallConfirmSchema = z.object({
   changeId: z.string().regex(/^[A-Za-z0-9-]{4,64}$/),
 });
 
 export type FirewallRuleInput = z.infer<typeof FirewallRuleSchema>;
 export type FirewallSettingsInput = z.infer<typeof FirewallSettingsSchema>;
+export type FirewallProtectionInput = z.infer<typeof FirewallProtectionSchema>;
+export type FirewallBanInput = z.infer<typeof FirewallBanSchema>;
 export type FirewallConfirmInput = z.infer<typeof FirewallConfirmSchema>;
