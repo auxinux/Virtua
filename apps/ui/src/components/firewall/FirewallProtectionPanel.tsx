@@ -195,6 +195,13 @@ export function FirewallProtectionPanel({
           <label className="label">Default allowed source for new VM RDP rules (empty = anyone)</label>
           <input className="input font-mono" value={draft.rdpDefaultSource} onChange={(e) => edit({ rdpDefaultSource: e.target.value })} placeholder="e.g. 203.0.113.0/24" />
         </div>
+        {draft.rdpAutoOpen && !draft.rdpDefaultSource.trim() && (
+          <p className="text-xs text-amber-400">
+            Warning: with no default source, "Prepare RDP" opens the VM's RDP port to the whole Internet and the
+            gateway does not ask the client for credentials. Set your office/VPN address range here, or untick the
+            automatic opening.
+          </p>
+        )}
         <p className="text-xs text-text-500">
           Existing VM RDP rules are listed below ("VM RDP Remote"): edit one to restrict its source or disable it. Preparing RDP again keeps your choice.
           The host XRDP (3389) is never opened unless you add a rule for it.

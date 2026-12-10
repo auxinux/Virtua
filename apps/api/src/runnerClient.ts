@@ -12,6 +12,14 @@ import { randomUUID } from "crypto";
 const SOCK_PATH = process.env.AUXINUX_RUNNER_SOCK ?? "/run/auxinuxvirtual.sock";
 const DEFAULT_TIMEOUT = 120_000;
 
+/**
+ * For operations whose duration grows with data size (creating/cloning disks
+ * or containers, image pulls, snapshot rollback). With the 120 s default the
+ * task was marked failed while the runner carried on, leaving a resource with
+ * no owner.
+ */
+export const LONG_RUNNER_TIMEOUT_MS = 30 * 60_000;
+
 export interface RunnerProgress {
   percent?: number;
   bytesCurrent?: number;

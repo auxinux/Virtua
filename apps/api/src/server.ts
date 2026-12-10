@@ -12,6 +12,8 @@ import * as net from "net";
 import * as path from "path";
 import * as fs from "fs";
 import * as http from "http";
+import * as https from "https";
+import { promises as dnsPromises } from "dns";
 import * as os from "os";
 import { createHash, createPrivateKey, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "crypto";
 import { pipeline } from "stream/promises";
@@ -28,7 +30,7 @@ import {
   removeInitialAdminPasswordFile,
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
-import { callRunner, type RunnerProgress } from "./runnerClient.js";
+import { callRunner, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
 import { desktopVmCreateInput, registerDesktopApi, type DesktopResourceRow } from "./desktop.js";
 import { registerVirtuaOsApi } from "./virtuaos.js";
@@ -39,7 +41,21 @@ import {
   generateNumericCode, maskPhone, maskEmail, isLikelyPhone, isLikelyEmail, normalizePhone,
   sendSms, sendEmail, type TwilioConfig, type SmtpConfig,
 } from "./mfa.js";
-import { checkQuota, checkPermission, replyQuotaError } from "./quota.js";
+import { checkQuota, checkPermission, checkStorageQuota, replyQuotaError, storageRemainingBytes } from "./quota.js";
+import {
+  curlResolveArg,
+  dockerIdSqlMatch,
+  dockerIdSqlParams,
+  dockerSpecViolation,
+  isSafeSnapshotRef,
+  lockTargetFromRoute,
+  LogThrottle,
+  nonAdminForwardPortViolation,
+  resolveSafeDownloadTarget,
+  type PinnedProbe,
+  type SafeDownloadTarget,
+} from "./security.js";
+import { deleteUserReassigning, wouldRemoveLastAdmin } from "./userAdmin.js";
 import {
   loadTlsOptions,
   getSslStatus,
@@ -59,7 +75,7 @@ import {
   LoginSchema, CreateUserSchema, UpdateUserSchema, UpdateUserLimitsSchema, validatePassword,
   AttachFloppySchema, FLOPPY_MAX_BYTES, isFloppyFilename, validateFloppyImage, archSupportsFloppy,
   hardwareChoicesForArch, machineFamily, type NetworkModel,
-  CreateVmSchema, RestoreBackupSchema, UpdateVmConfigSchema, AttachDiskSchema, AttachNetworkSchema, UpdateNetworkSchema, CreateSnapshotSchema, BackupVmSchema,
+  CreateVmSchema, RestoreBackupSchema, UpdateVmConfigSchema, AttachDiskSchema, AttachNetworkSchema, UpdateNetworkSchema, CreateSnapshotSchema, BackupVmSchema, DetachDiskSchema, ResizeDiskSchema, CloneVmSchema,
   UsbDeviceAssignmentSchema, PartitionDiskSchema,
   CreateLxcSchema, UpdateLxcConfigSchema, BackupLxcSchema, LxcNicSchema, GpuDeviceAssignmentSchema, DockerConnectNetworkSchema,
   RunDockerSchema, CreateDockerNetworkSchema, UpdateDockerConfigSchema, ComposeDeploySchema,
@@ -111,6 +127,9 @@ declare module "@fastify/session" {
     // NOT authenticated until the second factor is verified.
     pendingMfaUserId?: number;
     pendingMfaMethod?: "sms" | "email";
+    // users.session_version at sign-in: a suspension or password reset bumps the
+    // column and every older session is refused.
+    sessionVersion?: number;
   }
 }
 
@@ -728,8 +747,8 @@ function rememberDiscoveredResourceNode(resourceType: "vm" | "lxc" | "docker", r
       .run(resourceName, nodeName);
     return;
   }
-  db.prepare("UPDATE docker_containers SET node_name = ? WHERE container_id = ? OR container_id LIKE ? OR ? LIKE container_id")
-    .run(nodeName, resourceName, `${resourceName}%`, resourceName);
+  db.prepare(`UPDATE docker_containers SET node_name = @nodeName WHERE ${dockerIdSqlMatch("container_id")}`)
+    .run({ nodeName, ...dockerIdSqlParams(resourceName) });
 }
 
 function mapJoinTokenRow(row: DatacenterJoinTokenRow): DatacenterJoinToken {
@@ -818,6 +837,67 @@ async function prepareDockerRunPayload(input: RunDockerInput): Promise<RunDocker
   }));
 
   return { ...input, storagePool, volumes };
+}
+
+// ── Docker policy for non-admin accounts (audit H1) ─────────────────────────
+// A privileged container, the host network namespace or a bind mount of an
+// arbitrary host path is root on the host. Administrators keep every option;
+// other accounts are confined to <pool>/docker/ of pools allowing containers.
+
+/** <pool>/docker of every enabled pool that allows container content (realpath'd when present). */
+async function dockerBindRootsForUsers(): Promise<string[]> {
+  const rows = [
+    ...(db.prepare("SELECT path, content FROM storage_pools WHERE enabled = 1").all() as Array<{ path: string; content: string }>),
+    ...(db.prepare("SELECT path, content FROM datacenter_storage_pools WHERE enabled = 1").all() as Array<{ path: string; content: string }>),
+  ];
+  const roots = rows
+    .filter((row) => { try { return (JSON.parse(row.content || "[]") as string[]).includes("container"); } catch { return false; } })
+    .map((row) => path.join(row.path, "docker"));
+  return Promise.all(roots.map((root) => realpathOfExistingPrefix(root)));
+}
+
+/** realpath() of the longest existing ancestor + the rest: symlinks cannot smuggle a path out. */
+async function realpathOfExistingPrefix(target: string): Promise<string> {
+  let current = path.resolve(target);
+  const rest: string[] = [];
+  for (;;) {
+    const real = await fs.promises.realpath(current).catch(() => null);
+    if (real) return path.join(real, ...rest);
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(target);
+    rest.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+/**
+ * Non-admin relative volume paths always land under <pool>/docker/<name>/
+ * (unless already under docker/), so they cannot reach other pool content.
+ */
+function confineDockerVolumesForUser<T extends { name: string; volumes?: Array<{ hostPath: string; containerPath: string; mode: "ro" | "rw" }> }>(input: T): T {
+  if (!input.volumes?.length) return input;
+  const containerName = sanitizeDockerStoragePathSegment(input.name);
+  return {
+    ...input,
+    volumes: input.volumes.map((volume) => {
+      const hostPath = volume.hostPath.trim();
+      if (path.isAbsolute(hostPath) || !hostPath) return volume;
+      const normalized = path.normalize(hostPath);
+      if (normalized === "docker" || normalized.startsWith(`docker${path.sep}`)) return volume;
+      return { ...volume, hostPath: path.join("docker", containerName, normalized) };
+    }),
+  };
+}
+
+/** Throws 403 when a non-admin asks for a privileged / host-network / out-of-area container. */
+async function assertDockerSpecAllowed(role: string | undefined, spec: { privileged?: boolean; network?: string; volumes?: Array<{ hostPath: string }> }) {
+  if (role === "ADMIN") return;
+  const roots = await dockerBindRootsForUsers();
+  const volumes = await Promise.all((spec.volumes ?? [])
+    .filter((volume) => path.isAbsolute(volume.hostPath.trim()))
+    .map(async (volume) => ({ hostPath: await realpathOfExistingPrefix(volume.hostPath.trim()) })));
+  const violation = dockerSpecViolation({ ...spec, volumes }, roots);
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
 }
 
 /** ?deleteDisks= from a query string: only an explicit false/0/no keeps the disks (default: delete). */
@@ -1150,15 +1230,39 @@ const MUST_CHANGE_PASSWORD_ALLOWED_PATHS = new Set([
  */
 function resolveSessionUser(req: FastifyRequest): { id: number; username: string; role: string } {
   if (!req.session.userId) throw Object.assign(new Error("Unauthorized"), { statusCode: 401 });
-  const row = db.prepare("SELECT id, username, role FROM users WHERE id = ?").get(req.session.userId) as
-    { id: number; username: string; role: string } | undefined;
-  if (!row) {
+  const row = db.prepare("SELECT id, username, role, suspended, session_version FROM users WHERE id = ?").get(req.session.userId) as
+    { id: number; username: string; role: string; suspended: number; session_version: number } | undefined;
+  // Deleted, suspended, or signed in before a suspension/password reset: this
+  // session is over.
+  if (!row || row.suspended || (row.session_version ?? 0) !== (req.session.sessionVersion ?? 0)) {
     void Promise.resolve(req.session.destroy()).catch(() => { /* store error */ });
     throw Object.assign(new Error("Unauthorized"), { statusCode: 401 });
   }
   req.session.role = row.role;
   req.session.username = row.username;
-  return row;
+  return { id: row.id, username: row.username, role: row.role };
+}
+
+/** Invalidate every existing session of a user (suspension, password reset). */
+function revokeUserSessions(userId: number): number {
+  db.prepare("UPDATE users SET session_version = session_version + 1 WHERE id = ?").run(userId);
+  return (db.prepare("SELECT session_version FROM users WHERE id = ?").get(userId) as { session_version: number } | undefined)?.session_version ?? 0;
+}
+
+/**
+ * Start an authenticated session: new session id (no fixation), keeping only
+ * the CSRF secret so the page's token stays valid.
+ */
+async function beginUserSession(req: FastifyRequest, user: { id: number; username: string; role: string; must_change_password: number; session_version?: number }) {
+  await req.session.regenerate(["_csrf"]);
+  req.session.userId = user.id;
+  req.session.username = user.username;
+  req.session.role = user.role;
+  req.session.mustChangePassword = !!user.must_change_password;
+  req.session.sessionVersion = user.session_version ?? 0;
+  req.session.pendingMfaUserId = undefined;
+  req.session.pendingMfaMethod = undefined;
+  await req.session.save();
 }
 
 function requireAuth(req: FastifyRequest, _reply: FastifyReply) {
@@ -1250,15 +1354,15 @@ function getResourceOwnerMeta(resourceType: ResourceAclType, resourceName: strin
     const row = db.prepare("SELECT user_id FROM lxc_containers WHERE container_name = ?").get(resourceName) as { user_id: number | null } | undefined;
     return { ownerUserId: row?.user_id ?? null };
   }
+  // Short/long Docker ids: exact, or a ≥12-hex-char prefix either way — never
+  // LIKE (an id of "%" used to match every container).
   const row = db.prepare(`
     SELECT user_id
     FROM docker_containers
-    WHERE container_id = ?
-       OR container_id LIKE ?
-       OR ? LIKE container_id || '%'
-    ORDER BY CASE WHEN container_id = ? THEN 0 ELSE 1 END
+    WHERE ${dockerIdSqlMatch("container_id")}
+    ORDER BY CASE WHEN container_id = @id THEN 0 ELSE 1 END
     LIMIT 1
-  `).get(resourceName, `${resourceName}%`, resourceName, resourceName) as { user_id: number | null } | undefined;
+  `).get(dockerIdSqlParams(resourceName)) as { user_id: number | null } | undefined;
   return { ownerUserId: row?.user_id ?? null };
 }
 
@@ -1268,17 +1372,13 @@ function getResourceAclRow(userId: number, resourceType: ResourceAclType, resour
       .prepare(`
         SELECT *
         FROM user_resource_acl
-        WHERE user_id = ?
-          AND resource_type = ?
-          AND (
-            resource_name = ?
-            OR resource_name LIKE ?
-            OR ? LIKE resource_name || '%'
-          )
-        ORDER BY CASE WHEN resource_name = ? THEN 0 ELSE 1 END
+        WHERE user_id = @userId
+          AND resource_type = 'docker'
+          AND ${dockerIdSqlMatch("resource_name")}
+        ORDER BY CASE WHEN resource_name = @id THEN 0 ELSE 1 END
         LIMIT 1
       `)
-      .get(userId, resourceType, resourceName, `${resourceName}%`, resourceName, resourceName) as ResourceAclRow | undefined;
+      .get({ userId, ...dockerIdSqlParams(resourceName) }) as ResourceAclRow | undefined;
   }
   return db
     .prepare("SELECT * FROM user_resource_acl WHERE user_id = ? AND resource_type = ? AND resource_name = ?")
@@ -1972,38 +2072,36 @@ function normalizeBlockDeviceRef(raw?: string) {
 }
 
 /**
- * Validate a URL to prevent SSRF attacks.
- * Blocks private/loopback networks and non-HTTP(S) protocols.
+ * SSRF guard for user-supplied download URLs ("download from URL"). The host
+ * is RESOLVED and every address must be public (loopback, private, link-local,
+ * IPv4-mapped IPv6… are refused); each redirect hop is re-checked; requests
+ * connect only to the vetted address, and curl is pinned to it with --resolve
+ * and does not follow redirects itself. A name-only filter let [::1], mapped
+ * IPv6, redirects and DNS names pointing to private addresses through.
  */
-function validateDownloadUrl(url: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error("Invalid URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Only HTTP and HTTPS protocols are allowed for downloads");
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  const privatePatterns = [
-    /^localhost$/,
-    /^127\./,
-    /^0\./,
-    /^10\./,
-    /^172\.(1[6-9]|2[0-9]|3[01])\./,
-    /^192\.168\./,
-    /^::1$/,
-    /^fc[0-9a-f]{2}:/i,
-    /^fd[0-9a-f]{2}:/i,
-    /^fe80:/i,
-    /^0\.0\.0\.0$/,
-    /^169\.254\./,
-    /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./,
-  ];
-  if (privatePatterns.some((pattern) => pattern.test(hostname))) {
-    throw new Error("Downloads from private or loopback addresses are not allowed");
-  }
+const pinnedDownloadProbe: PinnedProbe = (url, address, family) => new Promise((resolve, reject) => {
+  const lookup = ((_host: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
+    if (options?.all) callback(null, [{ address, family }]);
+    else callback(null, address, family);
+  }) as unknown as net.LookupFunction;
+  const client = url.protocol === "https:" ? https : http;
+  const request = client.request(url, { method: "GET", lookup, timeout: 15_000, headers: { accept: "*/*", "user-agent": "AuxiNux-Virtua" } }, (res) => {
+    const length = parseInt(String(res.headers["content-length"] ?? ""), 10);
+    resolve({ status: res.statusCode ?? 0, location: res.headers.location, contentLength: Number.isFinite(length) && length > 0 ? length : undefined });
+    res.destroy();
+    request.destroy();
+  });
+  request.on("timeout", () => request.destroy(new Error("Download server did not answer")));
+  request.on("error", reject);
+  request.end();
+});
+
+async function resolveUserDownloadUrl(url: string): Promise<SafeDownloadTarget> {
+  return resolveSafeDownloadTarget(
+    url,
+    async (host) => dnsPromises.lookup(host, { all: true, verbatim: true }),
+    pinnedDownloadProbe,
+  );
 }
 
 function ensureBuiltinStoragePools() {
@@ -2781,9 +2879,13 @@ function resolveTemplateFilePath(row: Pick<TemplateRow, "type" | "filename" | "s
  */
 async function peekTemplateConfigFromArchive(archivePath: string) {
   const { stdout: listing } = await execFileAsync("tar", ["-tzf", archivePath], { maxBuffer: 16 * 1024 * 1024 });
-  const member = listing.split(/\r?\n/).map((l) => l.trim()).find((l) => l.toLowerCase().endsWith("config.virtua"));
+  // Member names come from an uploaded archive: one named
+  // "--checkpoint-action=exec=…config.virtua" would be read as a tar option.
+  // Reject option-looking names and end option parsing with "--".
+  const member = listing.split(/\r?\n/).map((l) => l.trim())
+    .find((l) => l.toLowerCase().endsWith("config.virtua") && !l.startsWith("-"));
   if (!member) return null;
-  const { stdout } = await execFileAsync("tar", ["-xzOf", archivePath, member], { maxBuffer: 4 * 1024 * 1024 });
+  const { stdout } = await execFileAsync("tar", ["--no-wildcards", "-xzOf", archivePath, "--", member], { maxBuffer: 4 * 1024 * 1024 });
   return parseVirtuaConfig(stdout);
 }
 
@@ -2907,10 +3009,12 @@ app.get("/api/templates/:id/download", async (req, reply) => {
   if (!sidecarStat?.isFile()) return reply.status(404).send({ error: "Template sidecar not found" });
 
   const bundleName = `${path.basename(row.filename).replace(/\.(tar\.gz|tgz)$/i, "")}-bundle.tar.gz`.replace(/"/g, "");
+  // A file name starting with "-" would be parsed as an option: prefix "./".
+  const tarMember = (file: string) => { const base = path.basename(file); return base.startsWith("-") ? `./${base}` : base; };
   const tar = spawn("tar", [
     "-czf", "-",
-    "-C", path.dirname(filePath), path.basename(filePath),
-    "-C", path.dirname(sidecarPath), path.basename(sidecarPath),
+    "-C", path.dirname(filePath), tarMember(filePath),
+    "-C", path.dirname(sidecarPath), tarMember(sidecarPath),
   ], { stdio: ["ignore", "pipe", "pipe"] });
 
   let stderr = "";
@@ -3330,7 +3434,7 @@ function provisionResourceTask(
         vcpus: input.cpu ?? template.cpu ?? undefined,
         memoryMb: input.memory ?? template.memory_mb ?? undefined,
         expectedDisk: template.disk_file ?? undefined,
-      });
+      }, LONG_RUNNER_TIMEOUT_MS);
     } else {
       // ISO-boot path (template is an ISO, or a raw isoId, or no template).
       update({ progressPercent: 20, message: "Provisioning VM from ISO" });
@@ -3351,10 +3455,10 @@ function provisionResourceTask(
         description: input.description,
         tags: input.tags,
       }));
-      await callRunner("qemu_create", vmPayload);
+      await callRunner("qemu_create", vmPayload, LONG_RUNNER_TIMEOUT_MS);
     }
     db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-      .run(input.name, userId, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name);
+      .run(input.name, userId > 0 ? userId : null, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name);
     return { name: input.name, node: targetNode.name };
   });
 
@@ -3430,8 +3534,8 @@ function getResourceLock(type: string, name: string): ResourceLockRow | undefine
   if (type === "docker") {
     // Docker ids may be short or long — match the same way ownership does.
     return db.prepare(
-      "SELECT * FROM resource_locks WHERE resource_type = 'docker' AND (resource_name = ? OR resource_name LIKE ? OR ? LIKE resource_name || '%') ORDER BY length(resource_name) DESC LIMIT 1",
-    ).get(name, `${name}%`, name) as ResourceLockRow | undefined;
+      `SELECT * FROM resource_locks WHERE resource_type = 'docker' AND ${dockerIdSqlMatch("resource_name")} ORDER BY length(resource_name) DESC LIMIT 1`,
+    ).get(dockerIdSqlParams(name)) as ResourceLockRow | undefined;
   }
   return db.prepare("SELECT * FROM resource_locks WHERE resource_type = ? AND resource_name = ?").get(type, name) as ResourceLockRow | undefined;
 }
@@ -3451,28 +3555,11 @@ function mapLockRow(row: ResourceLockRow) {
   };
 }
 
-/** Identify which VM/LXC/Docker resource (if any) a request path acts on. */
-function lockTargetFromPath(pathname: string): { type: ResourceAclType; id: string; rest: string[] } | null {
-  const seg = pathname.split("/").filter(Boolean);
-  if (seg[0] !== "api") return null;
-  let i = seg[1] === "internal" ? 2 : 1;
-  const kind = seg[i];
-  if (kind === "vms") {
-    if (!seg[i + 1]) return null;
-    return { type: "vm", id: decodeURIComponent(seg[i + 1]), rest: seg.slice(i + 2) };
-  }
-  if (kind === "lxc") {
-    if (!seg[i + 1] || seg[i + 1] === "templates") return null;
-    return { type: "lxc", id: decodeURIComponent(seg[i + 1]), rest: seg.slice(i + 2) };
-  }
-  if (kind === "docker") {
-    if (seg[i + 1] !== "containers" || !seg[i + 2]) return null; // images/networks aren't resources
-    return { type: "docker", id: decodeURIComponent(seg[i + 2]), rest: seg.slice(i + 3) };
-  }
-  return null;
-}
-
-const LOCK_BLOCKED_POST = new Set(["config", "rename", "repair-disk", "disk", "network", "networks", "iso"]);
+// The lock target comes from lockTargetFromRoute (security.ts).
+const LOCK_BLOCKED_POST = new Set([
+  "config", "rename", "repair-disk", "disk", "network", "networks", "iso",
+  "floppy", "usb", "gpu", "guest-tools", "make-unprivileged",
+]);
 
 /** Whether a method+sub-path on a LOCKED resource must be refused. */
 function lockBlocksMutation(method: string, rest: string[]): boolean {
@@ -3504,12 +3591,23 @@ app.addHook("preHandler", async (req, reply) => {
   await app.csrfProtection(req, reply, () => {});
 });
 
+// Snapshot names from the URL (rollback/delete) reach virsh / lxc-snapshot
+// argv: one starting with "-" would be read as an option.
+app.addHook("preHandler", async (req, reply) => {
+  const route = req.routeOptions?.url;
+  if (!route || !route.includes("/snapshot/:snap")) return;
+  const snap = (req.params as { snap?: unknown } | undefined)?.snap;
+  if (!isSafeSnapshotRef(snap)) return reply.status(400).send({ error: "Invalid snapshot name" });
+});
+
 // Global guard: refuse modifying/deleting a locked resource (covers session,
 // internal/VDM and any future route hitting /api/(vms|lxc|docker)).
 app.addHook("preHandler", async (req, reply) => {
   const method = req.method;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
-  const target = lockTargetFromPath((req.url || "").split("?")[0]);
+  // The ROUTED template + Fastify's decoded params, not the raw URL: an
+  // encoded path (/api/%76ms/…) reached the handler but dodged this check.
+  const target = lockTargetFromRoute(req.routeOptions?.url, req.params as Record<string, unknown> | undefined);
   if (!target) return;
   if (!lockBlocksMutation(method, target.rest)) return;
   if (!isResourceLocked(target.type, target.id)) return;
@@ -4624,79 +4722,6 @@ async function deletePoolContentItem(poolName: string, item: StoragePoolContentI
   return { ok: true };
 }
 
-async function saveManagedDownload(url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string) {
-  validateDownloadUrl(url);
-  const parsedUrl = new URL(url);
-  const fallbackName = sanitizeManagedFilename(path.basename(parsedUrl.pathname) || `${fileType}-download`);
-  const requestedName = displayName ? sanitizeManagedFilename(displayName) : fallbackName;
-  const extensionSource = path.extname(fallbackName) ? fallbackName : path.basename(parsedUrl.pathname);
-  let filename = requestedName;
-  if (!isAllowedManagedFile(filename, fileType)) {
-    if (fileType === "iso" && (extensionSource.toLowerCase().endsWith(".iso") || extensionSource.toLowerCase().endsWith(".img"))) {
-      filename = `${requestedName}${path.extname(extensionSource)}`;
-    } else if (fileType === "floppy" && isFloppyFilename(extensionSource)) {
-      filename = `${requestedName}${path.extname(extensionSource)}`;
-    } else if (fileType === "vm_disk") {
-      if (extensionSource.toLowerCase().endsWith(".qcow2")) filename = `${requestedName}.qcow2`;
-      else if (extensionSource.toLowerCase().endsWith(".img")) filename = `${requestedName}.img`;
-      else if (extensionSource.toLowerCase().endsWith(".raw")) filename = `${requestedName}.raw`;
-      else if (extensionSource.toLowerCase().endsWith(".vmdk")) filename = `${requestedName}.vmdk`;
-      else if (extensionSource.toLowerCase().endsWith(".vhd")) filename = `${requestedName}.vhd`;
-      else if (extensionSource.toLowerCase().endsWith(".vhdx")) filename = `${requestedName}.vhdx`;
-    } else if (fileType === "docker_image" && extensionSource.toLowerCase().endsWith(".tar")) {
-      filename = `${requestedName}.tar`;
-    } else if (fileType === "lxc_template") {
-      if (extensionSource.toLowerCase().endsWith(".tar.gz")) filename = `${requestedName}.tar.gz`;
-      else if (extensionSource.toLowerCase().endsWith(".tar.xz")) filename = `${requestedName}.tar.xz`;
-      else if (extensionSource.toLowerCase().endsWith(".tar.zst")) filename = `${requestedName}.tar.zst`;
-      else if (extensionSource.toLowerCase().endsWith(".tar")) filename = `${requestedName}.tar`;
-    }
-  }
-
-  if (!isAllowedManagedFile(filename, fileType)) {
-    throw new Error(`Unsupported file extension for ${fileType}`);
-  }
-
-  let targetDir = getManagedStorageDir(fileType);
-  if (storagePool) {
-    const pool = resolveManagedStoragePool(storagePool);
-    if (!pool) throw new Error("Storage pool not found");
-    targetDir = pool.path;
-  }
-  await fs.promises.mkdir(targetDir, { recursive: true });
-  const destination = path.join(targetDir, filename);
-  const temporary = `${destination}.part`;
-
-  const response = await fetch(url);
-  if (!response.ok || !response.body) {
-    throw new Error(`Download failed: HTTP ${response.status}`);
-  }
-
-  try {
-    if (fileType === "floppy") {
-      await pipeline(
-        Readable.fromWeb(response.body as unknown as import("stream/web").ReadableStream),
-        byteLimit(FLOPPY_MAX_BYTES, "Floppy image too large (maximum 2.88 MB)"),
-        fs.createWriteStream(temporary),
-      );
-      await assertFloppyImageFile(temporary);
-    } else {
-      await pipeline(
-        Readable.fromWeb(response.body as unknown as import("stream/web").ReadableStream),
-        fs.createWriteStream(temporary),
-      );
-    }
-    await fs.promises.rename(temporary, destination);
-    await ensureLibvirtManagedFileAccess(destination, fileType);
-  } catch (error) {
-    await fs.promises.unlink(temporary).catch(() => {});
-    throw error;
-  }
-
-  const stat = await fs.promises.stat(destination);
-  return { filename, sizeBytes: stat.size };
-}
-
 let activeUrlDownloads = 0;
 const pendingUrlDownloads: Array<() => void> = [];
 
@@ -4731,9 +4756,25 @@ async function getRemoteContentLength(url: string): Promise<number | undefined> 
   }
 }
 
-async function downloadUrlToFileWithProgress(taskId: string, url: string, temporary: string) {
+/**
+ * Download with curl, reporting progress on the task. `pinned` (user-supplied
+ * URLs) = an SSRF-vetted target: curl connects only to its address and never
+ * follows a redirect. Depot/catalog URLs (admin-configured) keep following
+ * redirects as before.
+ */
+async function downloadUrlToFileWithProgress(
+  taskId: string,
+  url: string,
+  temporary: string,
+  options: { pinned?: SafeDownloadTarget; maxBytes?: number } = {},
+) {
   await fs.promises.unlink(temporary).catch(() => {});
-  const totalBytes = await getRemoteContentLength(url);
+  const { pinned, maxBytes } = options;
+  if (pinned) url = pinned.url;
+  const totalBytes = pinned ? pinned.contentLength : await getRemoteContentLength(url);
+  if (maxBytes !== undefined && totalBytes !== undefined && totalBytes > maxBytes) {
+    throw Object.assign(new Error("Storage quota exceeded: this file is larger than the space left"), { statusCode: 403 });
+  }
   updateTask(taskId, {
     status: "running",
     progressPercent: 0,
@@ -4761,7 +4802,10 @@ async function downloadUrlToFileWithProgress(taskId: string, url: string, tempor
   progressTimer.unref();
 
   const args = [
-    "--location",
+    ...(pinned
+      ? ["--max-redirs", "0", "--proto", "=http,https", "--resolve", curlResolveArg(pinned)]
+      : ["--location"]),
+    ...(maxBytes !== undefined && Number.isFinite(maxBytes) ? ["--max-filesize", String(Math.floor(maxBytes))] : []),
     "--fail",
     "--show-error",
     "--silent",
@@ -4799,6 +4843,10 @@ async function downloadUrlToFileWithProgress(taskId: string, url: string, tempor
   }).finally(() => clearInterval(progressTimer));
 
   const stat = await fs.promises.stat(temporary);
+  if (maxBytes !== undefined && stat.size > maxBytes) {
+    await fs.promises.unlink(temporary).catch(() => {});
+    throw Object.assign(new Error("Storage quota exceeded: this file is larger than the space left"), { statusCode: 403 });
+  }
   updateTask(taskId, {
     status: "running",
     bytesCurrent: stat.size || lastSize,
@@ -4808,9 +4856,14 @@ async function downloadUrlToFileWithProgress(taskId: string, url: string, tempor
   });
 }
 
-async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string) {
-  validateDownloadUrl(url);
-  const parsedUrl = new URL(url);
+async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string, maxBytes?: number) {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new Error("Invalid URL");
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new Error("Only HTTP and HTTPS protocols are allowed for downloads");
   const fallbackName = sanitizeManagedFilename(path.basename(parsedUrl.pathname) || `${fileType}-download`);
   const requestedName = displayName ? sanitizeManagedFilename(displayName) : fallbackName;
   const extensionSource = path.extname(fallbackName) ? fallbackName : path.basename(parsedUrl.pathname);
@@ -4850,7 +4903,11 @@ async function saveManagedDownloadWithProgress(taskId: string, url: string, file
   const temporary = `${destination}.part`;
 
   try {
-    await withUrlDownloadSlot(taskId, () => downloadUrlToFileWithProgress(taskId, url, temporary));
+    await withUrlDownloadSlot(taskId, async () => {
+      // Resolved inside the slot so the vetted address is used right away.
+      const pinned = await resolveUserDownloadUrl(url);
+      await downloadUrlToFileWithProgress(taskId, url, temporary, { pinned, maxBytes: fileType === "floppy" ? Math.min(maxBytes ?? Infinity, FLOPPY_MAX_BYTES) : maxBytes });
+    });
     if (fileType === "floppy") await assertFloppyImageFile(temporary);
     await fs.promises.rename(temporary, destination);
     await ensureLibvirtManagedFileAccess(destination, fileType);
@@ -4984,6 +5041,19 @@ function recordLoginFailure(req: FastifyRequest, username: string) {
   }
 }
 
+// Failed sign-ins are written to the (never-cleared) security log: cap them per
+// client address so nobody can flood it, with one summary line per window.
+const failedAuthLogThrottle = new LogThrottle({ max: 20, windowMs: 10 * 60_000 });
+
+function logFailedAuth(req: FastifyRequest, entry: Parameters<typeof securityLog>[1]) {
+  const address = loginAddress(req);
+  const { allowed, suppressed } = failedAuthLogThrottle.allow(address);
+  if (suppressed > 0) {
+    securityLog(db, { userId: null, username: "system", ip: getClientIp(req), action: "auth.login.suppressed", result: "error", details: `${suppressed} failed sign-in entries from this address not logged` });
+  }
+  if (allowed) securityLog(db, entry);
+}
+
 function recordLoginSuccess(req: FastifyRequest, username: string, userId: number) {
   loginGuard.recordSuccess(username, loginAddress(req));
   // Legacy account-wide lock columns (≤ 0.8.17): keep them cleared.
@@ -5004,18 +5074,18 @@ app.post("/api/auth/login", {
   if (!body.success) return reply.status(400).send({ error: "Invalid input" });
   const { username, password } = body.data;
 
-  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as { id: number; username: string; password_hash: string; role: string; suspended: number; must_change_password: number } | undefined;
+  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username) as { id: number; username: string; password_hash: string; role: string; suspended: number; must_change_password: number; session_version: number } | undefined;
 
   const retryAfterSec = loginGuard.lockedFor(username, loginAddress(req));
   if (retryAfterSec > 0) {
-    securityLog(db, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Locked for this address" });
+    logFailedAuth(req, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Locked for this address" });
     reply.header("Retry-After", String(retryAfterSec));
     return reply.status(423).send({ error: "Too many failed attempts from your address. Try again later.", retryAfterSec });
   }
 
   if (!user || !await argon2.verify(user.password_hash, password)) {
     recordLoginFailure(req, username);
-    securityLog(db, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Invalid credentials" });
+    logFailedAuth(req, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Invalid credentials" });
     return reply.status(401).send({ error: "Invalid credentials" });
   }
   if (user.suspended) return reply.status(403).send({ error: "Account suspended" });
@@ -5038,9 +5108,9 @@ app.post("/api/auth/login", {
       securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login.mfa-send", result: "error", details: (err as Error).message });
       return reply.status(502).send({ error: `Could not send the verification code: ${(err as Error).message}` });
     }
-    // Reset any prior identity on the session; only the pending marker is set.
-    req.session.userId = undefined;
-    req.session.role = undefined;
+    // Fresh session id (no fixation) carrying only the CSRF secret and the
+    // pending marker: no identity until the second factor is verified.
+    await req.session.regenerate(["_csrf"]);
     req.session.pendingMfaUserId = user.id;
     req.session.pendingMfaMethod = method;
     await req.session.save();
@@ -5054,12 +5124,7 @@ app.post("/api/auth/login", {
     };
   }
 
-  req.session.userId = user.id;
-  req.session.username = user.username;
-  req.session.role = user.role;
-  req.session.mustChangePassword = !!user.must_change_password;
-  req.session.pendingMfaUserId = undefined;
-  await req.session.save();
+  await beginUserSession(req, user);
 
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: "mfa:off" });
   void trustAuthenticatedSource(req, user.role);
@@ -5077,18 +5142,12 @@ app.post("/api/auth/mfa/verify", { config: { rateLimit: { max: 10, timeWindow: 1
   if (!result.ok) {
     const pendingName = (db.prepare("SELECT username FROM users WHERE id = ?").get(pendingUserId) as { username: string } | undefined)?.username ?? `#${pendingUserId}`;
     recordLoginFailure(req, pendingName);
-    securityLog(db, { userId: pendingUserId, ip: getClientIp(req), action: "auth.login.mfa-verify", result: "error", details: result.reason });
+    logFailedAuth(req, { userId: pendingUserId, ip: getClientIp(req), action: "auth.login.mfa-verify", result: "error", details: result.reason });
     return reply.status(401).send({ error: result.reason });
   }
-  const user = db.prepare("SELECT id, username, role, suspended, must_change_password FROM users WHERE id = ?").get(pendingUserId) as { id: number; username: string; role: string; suspended: number; must_change_password: number } | undefined;
+  const user = db.prepare("SELECT id, username, role, suspended, must_change_password, session_version FROM users WHERE id = ?").get(pendingUserId) as { id: number; username: string; role: string; suspended: number; must_change_password: number; session_version: number } | undefined;
   if (!user || user.suspended) return reply.status(403).send({ error: "Account unavailable" });
-  req.session.pendingMfaUserId = undefined;
-  req.session.pendingMfaMethod = undefined;
-  req.session.userId = user.id;
-  req.session.username = user.username;
-  req.session.role = user.role;
-  req.session.mustChangePassword = !!user.must_change_password;
-  await req.session.save();
+  await beginUserSession(req, user);
   securityLog(db, { userId: user.id, username: user.username, ip: getClientIp(req), action: "auth.login", result: "success", details: `mfa:${method}` });
   void trustAuthenticatedSource(req, user.role);
   return { ok: true, user: { id: user.id, username: user.username, role: user.role, mustChangePassword: !!user.must_change_password } };
@@ -5103,7 +5162,9 @@ app.post("/api/auth/mfa/resend", { config: { rateLimit: { max: 6, timeWindow: 60
   if (!u) return reply.status(404).send({ error: "Not found" });
   const destination = method === "sms" ? (u.phone_number ?? "") : (u.email ?? "");
   try {
-    await issueMfaCode({ userId: pendingUserId, purpose: method === "sms" ? "login-sms" : "login-email", channel: method, destination });
+    // A resend must not hand out a fresh batch of guesses: the new code keeps
+    // the failed attempts of the one it replaces (signing in again resets them).
+    await issueMfaCode({ userId: pendingUserId, purpose: method === "sms" ? "login-sms" : "login-email", channel: method, destination, carryAttempts: true });
   } catch (err) {
     return reply.status(502).send({ error: (err as Error).message });
   }
@@ -5119,14 +5180,14 @@ app.post("/api/auth/logout", async (req, reply) => {
 });
 
 app.get("/api/auth/me", async (req, reply) => {
-  if (!req.session.userId) return reply.status(401).send({ error: "Unauthorized" });
+  resolveSessionUser(req); // 401 when signed out, suspended or revoked
   const user = db.prepare("SELECT id, username, role, display_name, email, must_change_password FROM users WHERE id = ?").get(req.session.userId) as { id: number; username: string; role: string; display_name: string | null; email: string | null; must_change_password: number };
   if (!user) return reply.status(404).send({ error: "Not found" });
   return { id: user.id, username: user.username, role: user.role, displayName: user.display_name, email: user.email, mustChangePassword: !!user.must_change_password };
 });
 
 app.get("/api/auth/capabilities", async (req, reply) => {
-  if (!req.session.userId) return reply.status(401).send({ error: "Unauthorized" });
+  resolveSessionUser(req); // 401 when signed out, suspended or revoked
   await reconcileResourceMetadata();
   const user = db.prepare("SELECT id, username, role, display_name, email, must_change_password FROM users WHERE id = ?").get(req.session.userId) as {
     id: number;
@@ -5157,6 +5218,8 @@ app.post("/api/auth/change-password", async (req, reply) => {
   const hash = await argon2.hash(newPassword);
   db.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").run(hash, req.session.userId!);
   if (req.session.role === "ADMIN") removeInitialAdminPasswordFile();
+  // Sign out the account's other sessions; this one stays valid.
+  req.session.sessionVersion = revokeUserSessions(req.session.userId!);
   req.session.mustChangePassword = false;
   await req.session.save();
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "auth.change-password", result: "success" });
@@ -5204,14 +5267,23 @@ async function issueMfaCode(opts: {
   channel: "sms" | "email";
   destination: string;
   username?: string;
+  /** Keep the failed-attempt count of the code being replaced (resend). */
+  carryAttempts?: boolean;
 }): Promise<void> {
   const code = generateNumericCode(6);
   const ttl = opts.purpose.startsWith("login-") ? MFA_LOGIN_TTL_MS : MFA_VERIFY_TTL_MS;
-  // Invalidate any previous un-consumed code for the same (user,purpose).
-  db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL").run(opts.userId, opts.purpose);
   const hash = await argon2.hash(code);
-  db.prepare("INSERT INTO mfa_codes (id, user_id, purpose, channel, destination, code_hash, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(randomUUID(), opts.userId, opts.purpose, opts.channel, opts.destination, hash, new Date(Date.now() + ttl).toISOString());
+  const issue = db.transaction(() => {
+    const previous = opts.carryAttempts
+      ? db.prepare("SELECT attempts FROM mfa_codes WHERE user_id = ? AND purpose = ? AND expires_at > ? ORDER BY rowid DESC LIMIT 1")
+        .get(opts.userId, opts.purpose, new Date().toISOString()) as { attempts: number } | undefined
+      : undefined;
+    // Invalidate any previous un-consumed code for the same (user,purpose).
+    db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL").run(opts.userId, opts.purpose);
+    db.prepare("INSERT INTO mfa_codes (id, user_id, purpose, channel, destination, code_hash, expires_at, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(randomUUID(), opts.userId, opts.purpose, opts.channel, opts.destination, hash, new Date(Date.now() + ttl).toISOString(), previous?.attempts ?? 0);
+  });
+  issue();
 
   const minutes = Math.round(ttl / 60_000);
   const text = `AuxiNux Virtua: votre code de vérification est ${code}. Il expire dans ${minutes} minutes.`;
@@ -5231,16 +5303,19 @@ async function verifyMfaCode(userId: number, purpose: string, code: string): Pro
     db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE id = ?").run(row.id);
     return { ok: false, reason: "Code expired. Request a new one." };
   }
-  if (row.attempts >= MFA_MAX_ATTEMPTS) {
-    db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE id = ?").run(row.id);
+  // Count the attempt BEFORE the (slow, async) hash check, atomically: parallel
+  // submissions can no longer all read the same counter and get extra guesses.
+  const claimed = db.prepare("UPDATE mfa_codes SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND attempts < ?")
+    .run(row.id, MFA_MAX_ATTEMPTS);
+  if (claimed.changes === 0) {
+    db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE id = ? AND consumed_at IS NULL").run(row.id);
     return { ok: false, reason: "Too many attempts. Request a new code." };
   }
   const valid = await argon2.verify(row.code_hash, code).catch(() => false);
-  if (!valid) {
-    db.prepare("UPDATE mfa_codes SET attempts = attempts + 1 WHERE id = ?").run(row.id);
-    return { ok: false, reason: "Invalid code." };
-  }
-  db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE id = ?").run(row.id);
+  if (!valid) return { ok: false, reason: "Invalid code." };
+  // Single use: only one concurrent request can consume it.
+  const consumed = db.prepare("UPDATE mfa_codes SET consumed_at = datetime('now') WHERE id = ? AND consumed_at IS NULL").run(row.id);
+  if (consumed.changes === 0) return { ok: false, reason: "Code already used. Request a new one." };
   return { ok: true };
 }
 
@@ -5781,7 +5856,7 @@ app.post("/api/internal/storage/isos/from-url", async (req, reply) => {
   const ip = getClientIp(req);
   void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined)
     .then((download) => {
-      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, 0, 0, ?)").run(
+      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, NULL, 0, ?)").run(
         download.filename, displayName || download.filename, fileType, download.sizeBytes, storagePool?.trim() || null,
       );
       updateTask(task.id, { status: "completed", progressPercent: 100, bytesCurrent: download.sizeBytes, bytesTotal: download.sizeBytes, message: "Download completed", detail: download.filename, result: { ...download, type: fileType } });
@@ -5846,7 +5921,7 @@ app.post("/api/internal/templates/depot/import", async (req, reply) => {
       throw err;
     }
     const stat = await fs.promises.stat(destPath);
-    db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, 0, ?, ?)").run(
+    db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, NULL, ?, ?)").run(
       item.filename, item.name, item.type === "iso" ? "iso" : "lxc_template", stat.size,
       visibility === "public" ? 1 : 0, poolName ?? null,
     );
@@ -5898,7 +5973,7 @@ app.post("/api/internal/vms", async (req, reply) => {
   requireInternalNodeToken(req);
   const parsed = CreateVmSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  const result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data));
+  const result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data), LONG_RUNNER_TIMEOUT_MS);
   db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, NULL, ?, ?, ?)")
     .run(parsed.data.name, parsed.data.description ?? null, JSON.stringify(parsed.data.tags ?? []), getLocalNodeName());
   return result;
@@ -5908,7 +5983,7 @@ app.post("/api/internal/lxc", async (req, reply) => {
   requireInternalNodeToken(req);
   const parsed = CreateLxcSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  const result = await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)));
+  const result = await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)), LONG_RUNNER_TIMEOUT_MS);
   db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, NULL, ?, ?)")
     .run(parsed.data.name, parsed.data.description ?? null, getLocalNodeName());
   return result;
@@ -5919,7 +5994,7 @@ app.post("/api/internal/docker/containers", async (req, reply) => {
   const parsed = RunDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const dockerPayload = await prepareDockerRunPayload(parsed.data);
-  const result = await callRunner<{ ok: boolean; id: string }>("docker_run", dockerPayload);
+  const result = await callRunner<{ ok: boolean; id: string }>("docker_run", dockerPayload, LONG_RUNNER_TIMEOUT_MS);
   db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, NULL, ?)")
     .run(result.id, parsed.data.name, parsed.data.image, getLocalNodeName());
   await syncFirewallState();
@@ -6036,13 +6111,13 @@ app.post("/api/internal/vms/:name/snapshot/create", async (req, reply) => {
 app.post("/api/internal/vms/:name/snapshot/:snap/rollback", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name, snap } = req.params as { name: string; snap: string };
-  return callRunner("qemu_snapshot_rollback", { name, snapName: snap }, 15 * 60_000);
+  return callRunner("qemu_snapshot_rollback", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
 });
 
 app.delete("/api/internal/vms/:name/snapshot/:snap", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name, snap } = req.params as { name: string; snap: string };
-  await callRunner("qemu_snapshot_delete", { name, snapName: snap }, 15 * 60_000);
+  await callRunner("qemu_snapshot_delete", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
   db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ? AND snapshot_name = ?").run(name, snap);
   return { ok: true };
 });
@@ -6156,18 +6231,17 @@ app.post("/api/internal/vms/:name/disk/attach", async (req, reply) => {
 app.post("/api/internal/vms/:name/disk/detach", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name } = req.params as { name: string };
-  const { device } = (req.body ?? {}) as { device?: string };
-  if (!device) return reply.status(400).send({ error: "device is required" });
-  return callRunner("qemu_detach_disk", { name, device });
+  const parsed = DetachDiskSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  return callRunner("qemu_detach_disk", { name, device: parsed.data.device });
 });
 
 app.post("/api/internal/vms/:name/disk/resize", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name } = req.params as { name: string };
-  const { device, sizeGb } = (req.body ?? {}) as { device?: string; sizeGb?: number };
-  if (!device) return reply.status(400).send({ error: "device is required" });
-  if (!Number.isFinite(sizeGb) || (sizeGb as number) <= 0) return reply.status(400).send({ error: "sizeGb must be a positive number" });
-  return callRunner("qemu_resize_disk", { name, device, sizeGb });
+  const parsed = ResizeDiskSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  return callRunner("qemu_resize_disk", { name, device: parsed.data.device, sizeGb: parsed.data.sizeGb }, LONG_RUNNER_TIMEOUT_MS);
 });
 
 app.post("/api/internal/vms/:name/network/attach", async (req, reply) => {
@@ -6211,9 +6285,10 @@ app.post("/api/internal/vms/:name/usb/detach", async (req, reply) => {
 app.post("/api/internal/vms/:name/clone", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name } = req.params as { name: string };
-  const { newName } = req.body as { newName: string };
-  if (!newName) return reply.status(400).send({ error: "newName required" });
-  const result = await callRunner("qemu_clone", { name, newName }, 10 * 60_000);
+  const parsed = CloneVmSchema.safeParse(req.body ?? {});
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const { newName } = parsed.data;
+  const result = await callRunner("qemu_clone", { name, newName }, LONG_RUNNER_TIMEOUT_MS);
   db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name) VALUES (?)").run(newName);
   return result;
 });
@@ -6310,13 +6385,13 @@ app.post("/api/internal/lxc/:name/snapshot/create", async (req, reply) => {
 app.post("/api/internal/lxc/:name/snapshot/:snap/rollback", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name, snap } = req.params as { name: string; snap: string };
-  return callRunner("lxc_snapshot_rollback", { name, snapName: snap });
+  return callRunner("lxc_snapshot_rollback", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
 });
 
 app.delete("/api/internal/lxc/:name/snapshot/:snap", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name, snap } = req.params as { name: string; snap: string };
-  await callRunner("lxc_snapshot_delete", { name, snapName: snap });
+  await callRunner("lxc_snapshot_delete", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
   db.prepare("DELETE FROM snapshots WHERE resource_type = 'lxc' AND resource_name = ? AND snapshot_name = ?").run(name, snap);
   return { ok: true };
 });
@@ -6340,11 +6415,37 @@ app.post("/api/internal/lxc/:name/backup", async (req, reply) => {
   return result;
 });
 
+/**
+ * LXC port forwards become host DNAT rules. Nobody may forward the web
+ * interface (or SSH while it is protected) — same rule as the firewall page —
+ * and a non-admin container owner may not take privileged ports (< 1024) or
+ * the host's web/SSH ports either.
+ */
+async function lxcPortForwardConflict(forwards: Array<{ hostPort: number; protocol: string }>, role: string | undefined): Promise<string | null> {
+  let reserved: number[] | null = null;
+  for (const forward of forwards) {
+    const conflict = await firewallRuleConflict({ type: "forward", protocol: forward.protocol, hostPort: forward.hostPort });
+    if (conflict) return conflict;
+    if (role === "ADMIN") continue;
+    if (!reserved) {
+      const status = await callRunner<{ sshPorts?: number[]; detectedSshPorts?: number[] }>("network_firewall_status").catch(() => null);
+      reserved = [22, 80, 443, 8441, PORT, HTTP_REDIRECT_PORT, ...firewallWebPorts().map((w) => w.port), ...(status?.sshPorts ?? []), ...(status?.detectedSshPorts ?? [])];
+    }
+    const violation = nonAdminForwardPortViolation(forward.hostPort, reserved);
+    if (violation) return violation;
+  }
+  return null;
+}
+
 app.put("/api/internal/lxc/:name/config", async (req, reply) => {
   requireInternalNodeToken(req);
   const { name } = req.params as { name: string };
   const parsed = UpdateLxcConfigSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  if (parsed.data.portForwards) {
+    const conflict = await lxcPortForwardConflict(parsed.data.portForwards, "ADMIN");
+    if (conflict) return reply.status(400).send({ error: conflict });
+  }
   let lxcForwardTargetIp: string | undefined;
   if (parsed.data.portForwards) {
     const info = await callRunner<{ ipAddress?: string }>("lxc_info", { name }).catch(() => ({ ipAddress: undefined }));
@@ -6581,7 +6682,7 @@ app.put("/api/internal/docker/containers/:id/recreate", async (req, reply) => {
   const { id } = req.params as { id: string };
   const parsed = RecreateDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  return callRunner("docker_recreate", { id, ...parsed.data });
+  return callRunner("docker_recreate", { id, ...parsed.data }, LONG_RUNNER_TIMEOUT_MS);
 });
 
 app.get("/api/internal/docker/containers/:id/details", async (req, reply) => {
@@ -7459,21 +7560,27 @@ app.post("/api/vms", async (req, reply) => {
   if (!quotaCheck.ok) return replyQuotaError(reply, quotaCheck);
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_create");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  if (parsed.data.diskGb) {
+    const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.diskGb * 1024 ** 3);
+    if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  }
+  if (parsed.data.isoFile) assertManagedFileUsable(req, parsed.data.isoFile, "iso");
+  if (parsed.data.floppyFile) assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.create", label: `Create VM ${parsed.data.name}`, resourceType: "vm", resourceName: parsed.data.name, message: "Creating virtual machine" });
   return runInstantTask(task, ip, async () => {
     let result: unknown;
     if (targetNode.isLocal) {
-      result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data));
+      result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data), LONG_RUNNER_TIMEOUT_MS);
     } else {
       result = await fetchRemoteNode(targetNode, "/api/internal/vms", {
         method: "POST",
         body: JSON.stringify(parsed.data),
       });
     }
-    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-      .run(parsed.data.name, req.session.userId!, parsed.data.description ?? null, JSON.stringify(parsed.data.tags ?? []), targetNode.name);
+    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name, disk_gb) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+      .run(parsed.data.name, req.session.userId!, parsed.data.description ?? null, JSON.stringify(parsed.data.tags ?? []), targetNode.name, parsed.data.diskGb ?? null);
     return result;
   });
 });
@@ -7700,8 +7807,10 @@ app.post("/api/vms/:name/disk/attach", async (req, reply) => {
 app.post("/api/vms/:name/disk/detach", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
-  const { device } = req.body as { device: string };
   requireResourcePermission(req, "vm", name, "modify");
+  const parsed = DetachDiskSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const { device } = parsed.data;
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
@@ -7712,8 +7821,12 @@ app.post("/api/vms/:name/disk/detach", async (req, reply) => {
 app.post("/api/vms/:name/disk/resize", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
-  const { device, sizeGb } = req.body as { device: string; sizeGb: number };
   requireResourcePermission(req, "vm", name, "modify");
+  const parsed = ResizeDiskSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const { device, sizeGb } = parsed.data;
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.resize", label: `Resize disk ${device} on VM ${name}`, resourceType: "vm", resourceName: name, message: `Resize to ${sizeGb} GB` });
   return runInstantTask(task, ip, () => callRunner("qemu_resize_disk", { name, device, sizeGb }));
@@ -7725,6 +7838,8 @@ app.post("/api/vms/:name/network/attach", async (req, reply) => {
   requireResourcePermission(req, "vm", name, "modify");
   const parsed = AttachNetworkSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.network.attach", label: `Attach network to VM ${name}`, resourceType: "vm", resourceName: name, message: `Bridge: ${parsed.data.bridge ?? "default"}` });
   return runInstantTask(task, ip, () => callRunner("qemu_attach_network", { name, ...parsed.data }));
@@ -7736,6 +7851,8 @@ app.put("/api/vms/:name/network/:mac", async (req, reply) => {
   requireResourcePermission(req, "vm", name, "modify");
   const parsed = UpdateNetworkSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.network.update", label: `Update network ${mac} on VM ${name}`, resourceType: "vm", resourceName: name, message: "Updating network adapter" });
   return runInstantTask(task, ip, () => callRunner("qemu_update_network", { name, mac, newMac: parsed.data.mac, bridge: parsed.data.bridge, model: parsed.data.model }));
@@ -7745,6 +7862,8 @@ app.delete("/api/vms/:name/network/:mac", async (req, reply) => {
   requireAuth(req, reply);
   const { name, mac } = req.params as { name: string; mac: string };
   requireResourcePermission(req, "vm", name, "modify");
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.network.detach", label: `Detach network ${mac} from VM ${name}`, resourceType: "vm", resourceName: name, message: "Detaching network adapter" });
   return runInstantTask(task, ip, () => callRunner("qemu_detach_network", { name, mac }));
@@ -7757,6 +7876,7 @@ app.post("/api/vms/:name/iso/attach", async (req, reply) => {
   const { isoPath, isoFile } = req.body as { isoPath?: string; isoFile?: string };
   const requestedIso = isoPath ?? isoFile;
   if (!requestedIso) return reply.status(400).send({ error: "ISO file is required" });
+  assertManagedFileUsable(req, requestedIso, "iso");
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.iso.attach", label: `Attach ISO to VM ${name}`, resourceType: "vm", resourceName: name, message: path.basename(requestedIso) });
   return runInstantTask(task, ip, async () => {
@@ -7819,6 +7939,7 @@ app.post("/api/vms/:name/floppy/attach", async (req, reply) => {
   requireResourcePermission(req, "vm", name, "media");
   const parsed = AttachFloppySchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.floppy.attach", label: `Insert floppy into VM ${name}`, resourceType: "vm", resourceName: name, message: path.basename(parsed.data.floppyFile) });
   return runInstantTask(task, ip, () => attachVmFloppy(name, parsed.data));
@@ -8032,6 +8153,8 @@ app.post("/api/vms/:name/usb/attach", async (req, reply) => {
   requireResourcePermission(req, "vm", name, "modify");
   const parsed = UsbDeviceAssignmentSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const label = `${parsed.data.vendorId}:${parsed.data.productId}`;
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "config", action: "vm.usb.attach", label: `Attach USB ${label} to VM ${name}`, resourceType: "vm", resourceName: name, message: "Attaching USB device" });
@@ -8049,6 +8172,8 @@ app.post("/api/vms/:name/usb/detach", async (req, reply) => {
   requireResourcePermission(req, "vm", name, "modify");
   const parsed = UsbDeviceAssignmentSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const label = `${parsed.data.vendorId}:${parsed.data.productId}`;
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "config", action: "vm.usb.detach", label: `Detach USB ${label} from VM ${name}`, resourceType: "vm", resourceName: name, message: "Detaching USB device" });
@@ -8126,7 +8251,7 @@ app.post("/api/vms/:name/snapshot/:snap/rollback", async (req, reply) => {
     const node = await getResourceNodeAsync("vm", name);
     const result = node && !node.isLocal
       ? await fetchRemoteNode(node, `/api/internal/vms/${encodeURIComponent(name)}/snapshot/${encodeURIComponent(snap)}/rollback`, { method: "POST" })
-      : await callRunner("qemu_snapshot_rollback", { name, snapName: snap }, 15 * 60_000);
+      : await callRunner("qemu_snapshot_rollback", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
     update({ progressPercent: 100, message: "VM snapshot rollback completed", detail: snap });
     return result;
   });
@@ -8152,7 +8277,7 @@ app.delete("/api/vms/:name/snapshot/:snap", async (req, reply) => {
     if (node && !node.isLocal) {
       await fetchRemoteNode(node, `/api/internal/vms/${encodeURIComponent(name)}/snapshot/${encodeURIComponent(snap)}`, { method: "DELETE" });
     } else {
-      await callRunner("qemu_snapshot_delete", { name, snapName: snap }, 15 * 60_000);
+      await callRunner("qemu_snapshot_delete", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
       db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ? AND snapshot_name = ?").run(name, snap);
     }
     update({ progressPercent: 100, message: "VM snapshot deleted", detail: snap });
@@ -8212,14 +8337,24 @@ app.post("/api/vms/:name/clone", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
   requireResourcePermission(req, "vm", name, "modify");
-  const { newName } = req.body as { newName: string };
+  const parsed = CloneVmSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const { newName } = parsed.data;
+  // A clone is a new VM: same rights and quotas as creating one.
+  const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_create");
+  if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const quotaCheck = checkQuota(db, req.session.userId!, req.session.role!, "vms");
   if (!quotaCheck.ok) return replyQuotaError(reply, quotaCheck);
+  const sourceDiskGb = (db.prepare("SELECT disk_gb FROM qemu_vms WHERE vm_name = ?").get(name) as { disk_gb: number | null } | undefined)?.disk_gb ?? null;
+  if (sourceDiskGb) {
+    const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, sourceDiskGb * 1024 ** 3);
+    if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.clone", label: `Clone VM ${name} → ${newName}`, resourceType: "vm", resourceName: name, message: `Cloning to ${newName}` });
   return runInstantTask(task, ip, async () => {
-    const result = await callRunner("qemu_clone", { name, newName });
-    db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?)").run(newName, req.session.userId!, getLocalNodeName());
+    const result = await callRunner("qemu_clone", { name, newName }, LONG_RUNNER_TIMEOUT_MS);
+    db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?)").run(newName, req.session.userId!, getLocalNodeName(), sourceDiskGb);
     return result;
   });
 });
@@ -8595,15 +8730,17 @@ app.post("/api/lxc", async (req, reply) => {
   if (!quotaCheck.ok) return replyQuotaError(reply, quotaCheck);
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_lxc_create");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.diskGb * 1024 ** 3);
+  if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "lxc.create", label: `Create LXC ${parsed.data.name}`, resourceType: "lxc", resourceName: parsed.data.name, message: "Creating container" });
   return runInstantTask(task, ip, async () => {
     const result = targetNode.isLocal
-      ? await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)))
+      ? await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)), LONG_RUNNER_TIMEOUT_MS)
       : await fetchRemoteNode(targetNode, "/api/internal/lxc", { method: "POST", body: JSON.stringify(parsed.data) });
-    db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, ?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, node_name = excluded.node_name")
-      .run(parsed.data.name, req.session.userId!, parsed.data.description ?? null, targetNode.name);
+    db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name, disk_gb) VALUES (?, ?, ?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+      .run(parsed.data.name, req.session.userId!, parsed.data.description ?? null, targetNode.name, parsed.data.diskGb);
     return result;
   });
 });
@@ -8715,6 +8852,10 @@ app.put("/api/lxc/:name/config", async (req, reply) => {
   requireResourcePermission(req, "lxc", name, "modify");
   const parsed = UpdateLxcConfigSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  if (parsed.data.portForwards) {
+    const conflict = await lxcPortForwardConflict(parsed.data.portForwards, req.session.role);
+    if (conflict) return reply.status(400).send({ error: conflict });
+  }
   const node = await getResourceNodeAsync("lxc", name);
   if (node && !node.isLocal) {
     return fetchRemoteNode(node, `/api/internal/lxc/${encodeURIComponent(name)}/config`, {
@@ -8975,7 +9116,7 @@ app.post("/api/lxc/:name/snapshot/:snap/rollback", async (req, reply) => {
     const node = await getResourceNodeAsync("lxc", name);
     const result = node && !node.isLocal
       ? await fetchRemoteNode(node, `/api/internal/lxc/${encodeURIComponent(name)}/snapshot/${encodeURIComponent(snap)}/rollback`, { method: "POST" })
-      : await callRunner("lxc_snapshot_rollback", { name, snapName: snap });
+      : await callRunner("lxc_snapshot_rollback", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
     update({ progressPercent: 100, message: "LXC snapshot rollback completed", detail: snap });
     return result;
   });
@@ -9001,7 +9142,7 @@ app.delete("/api/lxc/:name/snapshot/:snap", async (req, reply) => {
     if (node && !node.isLocal) {
       await fetchRemoteNode(node, `/api/internal/lxc/${encodeURIComponent(name)}/snapshot/${encodeURIComponent(snap)}`, { method: "DELETE" });
     } else {
-      await callRunner("lxc_snapshot_delete", { name, snapName: snap });
+      await callRunner("lxc_snapshot_delete", { name, snapName: snap }, LONG_RUNNER_TIMEOUT_MS);
       db.prepare("DELETE FROM snapshots WHERE resource_type = 'lxc' AND resource_name = ? AND snapshot_name = ?").run(name, snap);
     }
     update({ progressPercent: 100, message: "LXC snapshot deleted", detail: snap });
@@ -9150,12 +9291,18 @@ app.post("/api/docker/containers", async (req, reply) => {
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_docker_create");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
 
+  // Non-admins: relative volumes confined to <pool>/docker/, then the final
+  // (resolved) spec is checked before anything runs.
+  const requested = req.session.role === "ADMIN" ? parsed.data : confineDockerVolumesForUser(parsed.data);
+  const localPayload = targetNode.isLocal ? await prepareDockerRunPayload(requested) : undefined;
+  await assertDockerSpecAllowed(req.session.role, localPayload ?? requested);
+
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "docker.create", label: `Create container ${parsed.data.name}`, resourceType: "docker", resourceName: parsed.data.name, message: `Image: ${parsed.data.image}` });
   return runInstantTask(task, ip, async () => {
-    const result = targetNode.isLocal
-      ? await callRunner<{ ok: boolean; id: string }>("docker_run", await prepareDockerRunPayload(parsed.data))
-      : await fetchRemoteNode<{ ok: boolean; id: string }>(targetNode, "/api/internal/docker/containers", { method: "POST", body: JSON.stringify(parsed.data) });
+    const result = localPayload
+      ? await callRunner<{ ok: boolean; id: string }>("docker_run", localPayload, LONG_RUNNER_TIMEOUT_MS)
+      : await fetchRemoteNode<{ ok: boolean; id: string }>(targetNode, "/api/internal/docker/containers", { method: "POST", body: JSON.stringify(requested) });
     db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, ?, ?)")
       .run(result.id, parsed.data.name, parsed.data.image, req.session.userId!, targetNode.name);
     if (targetNode.isLocal) await syncFirewallState();
@@ -9232,16 +9379,29 @@ app.put("/api/docker/containers/:id/recreate", async (req, reply) => {
   requireResourcePermission(req, "docker", id, "modify");
   const parsed = RecreateDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const node = await getResourceNodeAsync("docker", id);
+  if (req.session.role !== "ADMIN") {
+    // The runner keeps every field left out of the request: check the
+    // EFFECTIVE result, so an edit cannot re-run an admin-made privileged
+    // container (or one with host mounts) with a new image or command.
+    const current = (node && !node.isLocal
+      ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/details`)
+      : await callRunner("docker_inspect", { id })) as { privileged?: boolean; networks?: string[]; mounts?: Array<{ type?: string; source?: string }> };
+    await assertDockerSpecAllowed(req.session.role, {
+      privileged: parsed.data.privileged ?? current.privileged,
+      network: parsed.data.network !== undefined ? parsed.data.network : current.networks?.[0],
+      volumes: parsed.data.volumes ?? (current.mounts ?? []).filter((m) => m.type === "bind" && m.source).map((m) => ({ hostPath: m.source! })),
+    });
+  }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "docker.recreate", label: `Edit container ${id.slice(0, 12)}`, resourceType: "docker", resourceName: id, message: "Recreating container" });
   return runInstantTask(task, ip, async () => {
-    const node = await getResourceNodeAsync("docker", id);
     const result = node && !node.isLocal
       ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/recreate`, {
           method: "PUT",
           body: JSON.stringify(parsed.data),
         })
-      : await callRunner("docker_recreate", { id, ...parsed.data });
+      : await callRunner("docker_recreate", { id, ...parsed.data }, LONG_RUNNER_TIMEOUT_MS);
     // If the container was renamed, keep the DB metadata in sync.
     if (parsed.data.name && parsed.data.name !== id) {
       db.prepare("UPDATE docker_containers SET container_name = ? WHERE container_id = ?").run(parsed.data.name, id);
@@ -9870,17 +10030,35 @@ app.get("/api/storage/vm-disks/available", async (req, reply) => {
  * Library files a user may see and use: ADMIN all; otherwise unowned, own or
  * public files, plus every ISO/floppy once the user has media rights on a VM.
  */
+function adminUserIds(): Set<number> {
+  return new Set((db.prepare("SELECT id FROM users WHERE role = 'ADMIN'").all() as Array<{ id: number }>).map((row) => row.id));
+}
+
+// Library files: unowned (system imports) and public ones are visible to
+// everyone; installation media (ISO/floppy) uploaded by an administrator stay
+// usable by anyone with media access on a VM, as before. A private upload of
+// a regular user is only visible to that user and admins — media access on
+// some VM used to reveal every user's private ISOs.
 function visibleManagedFiles<T extends { type: string; ownerId?: number; isPublic: boolean }>(userId: number, role: string, files: T[]): T[] {
-  const hasVmMediaAccess = role === "ADMIN"
-    || (db.prepare("SELECT vm_name FROM qemu_vms ORDER BY vm_name").all() as Array<{ vm_name: string }>)
-      .some((row) => hasResourcePermission(userId, role, "vm", row.vm_name, "media"));
+  if (role === "ADMIN") return files;
+  const admins = adminUserIds();
+  const hasVmMediaAccess = (db.prepare("SELECT vm_name FROM qemu_vms ORDER BY vm_name").all() as Array<{ vm_name: string }>)
+    .some((row) => hasResourcePermission(userId, role, "vm", row.vm_name, "media"));
   return files.filter((entry) =>
-    role === "ADMIN"
-    || ((entry.type === "iso" || entry.type === "floppy") && hasVmMediaAccess)
-    || !entry.ownerId
+    !entry.ownerId
     || entry.ownerId === userId
     || entry.isPublic
+    || ((entry.type === "iso" || entry.type === "floppy") && hasVmMediaAccess && admins.has(entry.ownerId))
   );
+}
+
+/** 403 when a non-admin references another (non-admin) user's private library file. */
+function assertManagedFileUsable(req: FastifyRequest, fileRef: string, type: ManagedFileType) {
+  if (req.session.role === "ADMIN") return;
+  const filename = path.basename(fileRef);
+  const row = db.prepare("SELECT owner_id, is_public FROM iso_files WHERE filename = ? AND type = ?").get(filename, type) as { owner_id: number | null; is_public: number } | undefined;
+  if (!row || !row.owner_id || row.is_public || row.owner_id === req.session.userId || adminUserIds().has(row.owner_id)) return;
+  throw Object.assign(new Error("This file is private to another user"), { statusCode: 403 });
 }
 
 app.get("/api/storage/isos", async (req, reply) => {
@@ -9902,6 +10080,18 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
   if (!isAllowedManagedFile(filename, fileType)) {
     await data.file.resume(); // drain body before sending error response
     return reply.status(400).send({ error: `Unsupported file type for ${fileType}` });
+  }
+  // Per-user storage quota (max_storage_gb): the upload is cut off past it.
+  const remainingBytes = storageRemainingBytes(db, req.session.userId!, req.session.role!);
+  if (remainingBytes <= 0) {
+    await data.file.resume();
+    return reply.status(403).send({ error: "Storage quota exceeded" });
+  }
+  // A non-admin may not overwrite somebody else's library file of the same name.
+  const existingOwner = db.prepare("SELECT owner_id FROM iso_files WHERE filename = ? AND type = ?").get(filename, fileType) as { owner_id: number | null } | undefined;
+  if (req.session.role !== "ADMIN" && existingOwner && existingOwner.owner_id !== req.session.userId) {
+    await data.file.resume();
+    return reply.status(409).send({ error: "A file with this name already exists in the library" });
   }
 
   const ip = getClientIp(req);
@@ -9942,6 +10132,8 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
       if (fileType === "floppy") {
         await pipeline(data.file, byteLimit(FLOPPY_MAX_BYTES, "Floppy image too large (maximum 2.88 MB = 2 949 120 bytes)"), stream);
         await assertFloppyImageFile(destPath);
+      } else if (Number.isFinite(remainingBytes)) {
+        await pipeline(data.file, byteLimit(remainingBytes, "Storage quota exceeded"), stream);
       } else {
         await pipeline(data.file, stream);
       }
@@ -9983,7 +10175,8 @@ app.post("/api/storage/isos/from-url", async (req, reply) => {
       detail: displayName || url,
     });
     const ip = getClientIp(req);
-    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined)
+    const remainingBytes = storageRemainingBytes(db, req.session.userId!, req.session.role!);
+    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined, Number.isFinite(remainingBytes) ? remainingBytes : undefined)
       .then((download) => {
         db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
           download.filename,
@@ -10610,6 +10803,9 @@ app.put("/api/users/:id", async (req, reply) => {
   const userId = parseInt(id, 10);
   const parsed = UpdateUserSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  if (parsed.data.role && parsed.data.role !== "ADMIN" && wouldRemoveLastAdmin(db, userId)) {
+    return reply.status(409).send({ error: "This is the last active administrator: promote another account first." });
+  }
   db.prepare(`
     UPDATE users
     SET
@@ -10637,11 +10833,18 @@ app.put("/api/users/:id", async (req, reply) => {
 app.delete("/api/users/:id", async (req, reply) => {
   requireAdmin(req, reply);
   const { id } = req.params as { id: string };
-  if (parseInt(id) === req.session.userId!) return reply.status(400).send({ error: "Cannot delete yourself" });
-  const targetUsername = (db.prepare("SELECT username FROM users WHERE id = ?").get(parseInt(id)) as { username?: string } | undefined)?.username;
-  db.prepare("DELETE FROM users WHERE id = ?").run(parseInt(id));
-  securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "user.delete", resourceType: "user", resourceName: targetUsername ?? String(id), result: "success" });
-  return { ok: true };
+  const targetId = parseInt(id, 10);
+  if (targetId === req.session.userId!) return reply.status(400).send({ error: "Cannot delete yourself" });
+  const targetUsername = (db.prepare("SELECT username FROM users WHERE id = ?").get(targetId) as { username?: string } | undefined)?.username;
+  if (!targetUsername) return reply.status(404).send({ error: "User not found" });
+  if (wouldRemoveLastAdmin(db, targetId)) {
+    return reply.status(409).send({ error: "This is the last active administrator: it cannot be deleted." });
+  }
+  // What the account owns (VMs, containers, files, templates) goes to the
+  // administrator deleting it; nothing is destroyed on the host.
+  const { reassigned } = deleteUserReassigning(db, targetId, req.session.userId!);
+  securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "user.delete", resourceType: "user", resourceName: targetUsername, result: "success", details: reassigned ? `${reassigned} owned item(s) reassigned to ${req.session.username}` : undefined });
+  return { ok: true, reassigned };
 });
 
 app.put("/api/users/:id/password", async (req, reply) => {
@@ -10654,7 +10857,16 @@ app.put("/api/users/:id/password", async (req, reply) => {
     return reply.status(400).send({ error: policyCheck.error });
   }
   const hash = await argon2.hash(password!);
-  db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?").run(hash, parseInt(id, 10));
+  const targetId = parseInt(id, 10);
+  db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?").run(hash, targetId);
+  // Whoever knew the old password is signed out everywhere (the admin doing a
+  // reset of their own account keeps this session).
+  const version = revokeUserSessions(targetId);
+  if (targetId === req.session.userId) {
+    req.session.sessionVersion = version;
+    req.session.mustChangePassword = true;
+    await req.session.save();
+  }
   const targetUsername = (db.prepare("SELECT username FROM users WHERE id = ?").get(parseInt(id, 10)) as { username?: string } | undefined)?.username;
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "user.password-reset", resourceType: "user", resourceName: targetUsername ?? String(id), result: "success" });
   return { ok: true };
@@ -10663,8 +10875,16 @@ app.put("/api/users/:id/password", async (req, reply) => {
 app.put("/api/users/:id/suspend", async (req, reply) => {
   requireAdmin(req, reply);
   const { id } = req.params as { id: string };
-  const { suspended } = req.body as { suspended: boolean };
-  db.prepare("UPDATE users SET suspended = ? WHERE id = ?").run(suspended ? 1 : 0, parseInt(id));
+  const { suspended } = (req.body ?? {}) as { suspended?: boolean };
+  const targetId = parseInt(id, 10);
+  if (suspended) {
+    if (targetId === req.session.userId) return reply.status(400).send({ error: "You cannot suspend your own account." });
+    if (wouldRemoveLastAdmin(db, targetId)) {
+      return reply.status(409).send({ error: "This is the last active administrator: it cannot be suspended." });
+    }
+  }
+  db.prepare("UPDATE users SET suspended = ? WHERE id = ?").run(suspended ? 1 : 0, targetId);
+  if (suspended) revokeUserSessions(targetId);
   const targetUsername = (db.prepare("SELECT username FROM users WHERE id = ?").get(parseInt(id)) as { username?: string } | undefined)?.username;
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: suspended ? "user.suspend" : "user.unsuspend", resourceType: "user", resourceName: targetUsername ?? String(id), result: "success" });
   return { ok: true };
@@ -13185,7 +13405,7 @@ registerDesktopApi({
       const parsedVm = desktopVmCreateInput(input, defaultStoragePoolName());
       if (!parsedVm.ok) desktopErr(parsedVm.error, 400);
       const payload = parsedVm.data;
-      if (targetNode.isLocal) await callRunner("qemu_create", await prepareVmCreatePayload(payload));
+      if (targetNode.isLocal) await callRunner("qemu_create", await prepareVmCreatePayload(payload), LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/vms", { method: "POST", body: JSON.stringify(payload) });
       db.prepare("INSERT INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
         .run(payload.name, ctx.userId, targetNode.name);
@@ -13206,7 +13426,7 @@ registerDesktopApi({
       });
       // nesting is an LXC-only runner extension (not part of CreateLxcSchema).
       const lxcPayload = { ...payload, ...(input.nesting !== undefined ? { nesting: input.nesting } : {}) };
-      if (targetNode.isLocal) await callRunner("lxc_create", lxcPayload);
+      if (targetNode.isLocal) await callRunner("lxc_create", lxcPayload, LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/lxc", { method: "POST", body: JSON.stringify(lxcPayload) });
       db.prepare("INSERT INTO lxc_containers (container_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
         .run(payload.name, ctx.userId, targetNode.name);
@@ -13225,8 +13445,9 @@ registerDesktopApi({
       ...(input.privileged !== undefined ? { privileged: input.privileged } : {}),
       ...(input.ports ? { ports: parseDesktopPorts(input.ports) } : {}),
     });
+    await assertDockerSpecAllowed(ctx.role, payload).catch((err: Error) => desktopErr(err.message, 403));
     const result = targetNode.isLocal
-      ? await callRunner<{ ok: boolean; id: string }>("docker_run", await prepareDockerRunPayload(payload))
+      ? await callRunner<{ ok: boolean; id: string }>("docker_run", await prepareDockerRunPayload(payload), LONG_RUNNER_TIMEOUT_MS)
       : await fetchRemoteNode<{ ok: boolean; id: string }>(targetNode, "/api/internal/docker/containers", { method: "POST", body: JSON.stringify(payload) });
     db.prepare("INSERT OR IGNORE INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, ?, ?, ?, ?)")
       .run(result.id, payload.name, payload.image, ctx.userId, targetNode.name);
