@@ -29,8 +29,8 @@ MODE="node"
 VERSION=""
 BUILD_DONE=0
 
-node_ver="0.8.18"
-vdm_ver="0.8.18"
+node_ver="0.8.19"
+vdm_ver="0.8.19"
 
 show_help() {
     cat <<'EOF'
