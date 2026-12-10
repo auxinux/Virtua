@@ -15,54 +15,51 @@ export async function apiGet<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  if (!csrfToken) await fetchCsrf();
-  const headers: Record<string, string> = { "X-CSRF-Token": csrfToken! };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, {
-    method: "POST",
-    headers,
-    credentials: "include",
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 403 && (await res.clone().json().catch(() => ({}))).error?.includes("CSRF")) {
-    csrfToken = null;
-    return apiPost(path, body);
-  }
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
-    throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
-  }
-  return res.json() as Promise<T>;
+/** 403 from the CSRF check ("Invalid csrf token", "Missing csrf secret"…). */
+async function isCsrfRejection(res: Response): Promise<boolean> {
+  if (res.status !== 403) return false;
+  const body = await res.clone().json().catch(() => ({})) as { error?: string; message?: string };
+  return /csrf/i.test(`${body.error ?? ""} ${body.message ?? ""}`);
 }
 
-export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
-  if (!csrfToken) await fetchCsrf();
-  const res = await fetch(path, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken! },
-    credentials: "include",
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
-    throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
+/**
+ * Mutating request carrying the CSRF token. A stale token (API restarted,
+ * session expired) is refreshed and the request retried ONCE — apiPost used to
+ * recurse without limit when the token could not be renewed.
+ */
+async function apiMutate<T>(method: "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    if (!csrfToken) await fetchCsrf();
+    const headers: Record<string, string> = { "X-CSRF-Token": csrfToken! };
+    if (body !== undefined || method === "PUT") headers["Content-Type"] = "application/json";
+    const res = await fetch(path, {
+      method,
+      headers,
+      credentials: "include",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (attempt === 0 && await isCsrfRejection(res)) {
+      csrfToken = null;
+      continue;
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
+      throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
+    }
+    return res.json() as Promise<T>;
   }
-  return res.json() as Promise<T>;
 }
 
-export async function apiDelete<T>(path: string): Promise<T> {
-  if (!csrfToken) await fetchCsrf();
-  const res = await fetch(path, {
-    method: "DELETE",
-    headers: { "X-CSRF-Token": csrfToken! },
-    credentials: "include",
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
-    throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
-  }
-  return res.json() as Promise<T>;
+export function apiPost<T>(path: string, body?: unknown): Promise<T> {
+  return apiMutate<T>("POST", path, body);
+}
+
+export function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  return apiMutate<T>("PUT", path, body);
+}
+
+export function apiDelete<T>(path: string): Promise<T> {
+  return apiMutate<T>("DELETE", path);
 }
 
 export async function apiUpload<T>(
