@@ -763,20 +763,22 @@ async function getRebootSafety(): Promise<RebootSafetyReport> {
     });
   }
 
-  const firewall = await execText("iptables", ["-S", "AUXINUX_INPUT"]).catch(() => "");
+  // 0.8.16: the default deny lives in the nftables table inet auxinux_virtua
+  // (IPv4 + IPv6), no longer in the iptables AUXINUX_INPUT chain.
+  const firewall = await execText("nft", ["list", "chain", "inet", "auxinux_virtua", "input"]).catch(() => "");
   const sshPort = await fs.readFile("/etc/ssh/sshd_config", "utf8")
     .then((content) => Number(content.match(/^\s*Port\s+(\d+)\s*$/m)?.[1] ?? 22))
     .catch(() => 22);
-  const firewallEnabled = firewall.includes("-j DROP");
-  const sshProtected = !firewallEnabled || firewall.includes(`--dport ${sshPort} -j ACCEPT`);
+  const firewallEnabled = /policy drop;/.test(firewall);
+  const sshProtected = !firewallEnabled || firewall.includes(`tcp dport ${sshPort} accept comment "virtua:admin:ssh"`);
   checks.push({
     id: "firewall-ssh",
     label: "Firewall SSH protection",
     ok: sshProtected,
     blocking: true,
     detail: firewallEnabled
-      ? `AuxiNux firewall enabled; SSH port ${sshPort} ${sshProtected ? "is allowed" : "is not allowed"}`
-      : "AuxiNux firewall is disabled or not enforcing DROP",
+      ? `AuxiNux firewall enabled (nftables, IPv4+IPv6); SSH port ${sshPort} ${sshProtected ? "is allowed" : "is not allowed"}`
+      : "AuxiNux firewall is disabled (no default-deny table loaded)",
   });
 
   const systemState = await execText("systemctl", ["is-system-running"]).catch((error) => (

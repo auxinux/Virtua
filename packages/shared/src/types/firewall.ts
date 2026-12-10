@@ -18,18 +18,71 @@ export interface FirewallRule {
   linkedResourceName?: string;
   relation?: string;
   status?: FirewallRuleState;
+  /**
+   * Read back from the kernel (0.8.16): "applied" = the rule is in the live
+   * ruleset, "missing" = enabled but NOT in the kernel, "inactive" = the rule
+   * or the whole firewall is disabled.
+   */
+  appliedState?: "applied" | "missing" | "inactive";
   createdAt?: string;
   updatedAt?: string;
 }
 
+export interface FirewallPort {
+  key: string;
+  port: number;
+  protocol: FirewallProtocol;
+  label: string;
+}
+
+export interface FirewallEffectiveRule {
+  comment: string;
+  kind: string;
+  key: string;
+  expression: string;
+  action: "accept" | "drop" | "other";
+  packets?: number;
+}
+
+export interface FirewallThirdPartyRule {
+  family: "ipv4" | "ipv6";
+  rule: string;
+  opens: boolean;
+  legacyInstaller: boolean;
+}
+
 export interface FirewallStatus {
+  /** Setting stored in Virtua. */
   enabled: boolean;
-  backend: "iptables";
-  protectedPorts: number[];
+  /** What the kernel really enforces (default-deny table loaded). */
+  enforced: boolean;
+  /** Kernel rules match the Virtua configuration exactly. */
+  inSync: boolean;
+  backend: "nftables";
+  families: Array<"ipv4" | "ipv6">;
+  protectedPorts: FirewallPort[];
   sshPort: number;
   protectSsh: boolean;
+  trustedInterfaces: string[];
+  guestBridges: string[];
   rulesCount: number;
   autoRulesCount: number;
   manualRulesCount: number;
   lastAppliedAt?: string;
+  effectiveInputRules: FirewallEffectiveRule[];
+  defaultDenyPackets: number;
+  thirdPartyInputRules: FirewallThirdPartyRule[];
+  inputPolicy: { ipv4: string | null; ipv6: string | null };
+  otherNftTables: string[];
+  pendingConfirm: { changeId: string; expiresAt: string } | null;
+  lastRollback: { changeId: string; at: string; reason: string } | null;
+  migrationLog: string | null;
+  warnings: string[];
+}
+
+export interface FirewallChangeResult {
+  ok: boolean;
+  /** Present when the change must be confirmed (auto-rollback otherwise). */
+  changeId?: string;
+  confirmBy?: string;
 }

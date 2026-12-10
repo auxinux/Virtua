@@ -2,6 +2,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as path from "path";
+import { handleFirewall } from "./firewall";
 
 const execFileAsync = promisify(execFile);
 const INTERFACES_DIR = "/etc/network/interfaces.d";
@@ -57,161 +58,13 @@ export async function handleNetwork(action: string, params: unknown): Promise<un
     case "network_nat_create": return createVirtualNetwork(p);
     case "network_nat_delete": return deleteVirtualNetwork(p.name as string);
     case "network_interfaces_list": return listInterfaces();
-    case "network_firewall_status": return getFirewallStatus();
-    case "network_firewall_apply": return applyFirewall(p);
+    case "network_firewall_status":
+    case "network_firewall_apply":
+    case "network_firewall_confirm":
+    case "network_firewall_preview":
+      return handleFirewall(action, p);
     default: throw new Error(`Unknown network action: ${action}`);
   }
-}
-
-type FirewallRuleType = "allow" | "forward";
-type FirewallProtocol = "tcp" | "udp";
-
-interface FirewallRuleParams {
-  enabled: boolean;
-  type: FirewallRuleType;
-  protocol: FirewallProtocol;
-  hostPort: number;
-  targetIp?: string;
-  targetPort?: number;
-  sourceCidr?: string;
-}
-
-const FIREWALL_INPUT_CHAIN = "AUXINUX_INPUT";
-const FIREWALL_FORWARD_CHAIN = "AUXINUX_FORWARD";
-const FIREWALL_NAT_CHAIN = "AUXINUX_PREROUTING";
-const FIREWALL_NAT_OUTPUT_CHAIN = "AUXINUX_OUTPUT";
-
-async function iptables(table: "filter" | "nat", ...args: string[]) {
-  const base = table === "nat" ? ["-t", "nat"] : [];
-  await execFileAsync("iptables", [...base, ...args]);
-}
-
-async function iptablesTry(table: "filter" | "nat", ...args: string[]) {
-  try {
-    await iptables(table, ...args);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function ensureChain(table: "filter" | "nat", chain: string) {
-  const exists = await iptablesTry(table, "-S", chain);
-  if (!exists) {
-    await iptables(table, "-N", chain);
-  }
-}
-
-async function ensureJump(table: "filter" | "nat", parent: string, chain: string) {
-  const exists = await iptablesTry(table, "-C", parent, "-j", chain);
-  if (!exists) {
-    await iptables(table, "-I", parent, "1", "-j", chain);
-  }
-}
-
-async function removeJump(table: "filter" | "nat", parent: string, chain: string) {
-  while (await iptablesTry(table, "-C", parent, "-j", chain)) {
-    await iptables(table, "-D", parent, "-j", chain);
-  }
-}
-
-async function flushAndDeleteChain(table: "filter" | "nat", chain: string) {
-  const exists = await iptablesTry(table, "-S", chain);
-  if (!exists) return;
-  await iptables(table, "-F", chain).catch(() => {});
-  await iptables(table, "-X", chain).catch(() => {});
-}
-
-async function readSshPort() {
-  const sshdConfig = await fs.readFile("/etc/ssh/sshd_config", "utf8").catch(() => "");
-  const match = sshdConfig.match(/^\s*Port\s+(\d+)\s*$/m);
-  return match ? parseInt(match[1], 10) : 22;
-}
-
-async function getFirewallStatus() {
-  const sshPort = await readSshPort();
-  const inputExists = await iptablesTry("filter", "-S", FIREWALL_INPUT_CHAIN);
-  const { stdout } = await execFileAsync("iptables", ["-S", FIREWALL_INPUT_CHAIN]).catch(() => ({ stdout: "" }));
-  const enabled = inputExists && stdout.includes("-j DROP");
-  const protectSsh = stdout.includes(`--dport ${sshPort} -j ACCEPT`);
-  return {
-    backend: "iptables",
-    enabled,
-    sshPort,
-    protectSsh,
-    protectedPorts: [8441, sshPort],
-  };
-}
-
-function buildSourceArgs(rule: FirewallRuleParams) {
-  return rule.sourceCidr ? ["-s", rule.sourceCidr] : [];
-}
-
-async function applyFirewall(params: Record<string, unknown>) {
-  const enabled = Boolean(params.enabled);
-  const apiPort = Math.max(1, Math.min(65535, Number(params.apiPort ?? 8441)));
-  const sshPort = Math.max(1, Math.min(65535, Number(params.sshPort ?? 22)));
-  const protectSsh = params.protectSsh !== false;
-  const rawRules = (params.rules as FirewallRuleParams[] | undefined) ?? [];
-  const rules = rawRules.filter((rule) => rule.enabled);
-
-  await ensureChain("filter", FIREWALL_INPUT_CHAIN);
-  await ensureChain("filter", FIREWALL_FORWARD_CHAIN);
-  await ensureChain("nat", FIREWALL_NAT_CHAIN);
-  await ensureChain("nat", FIREWALL_NAT_OUTPUT_CHAIN);
-
-  if (!enabled) {
-    await removeJump("filter", "INPUT", FIREWALL_INPUT_CHAIN);
-    await removeJump("filter", "FORWARD", FIREWALL_FORWARD_CHAIN);
-    await removeJump("nat", "PREROUTING", FIREWALL_NAT_CHAIN);
-    await removeJump("nat", "OUTPUT", FIREWALL_NAT_OUTPUT_CHAIN);
-    await flushAndDeleteChain("filter", FIREWALL_INPUT_CHAIN);
-    await flushAndDeleteChain("filter", FIREWALL_FORWARD_CHAIN);
-    await flushAndDeleteChain("nat", FIREWALL_NAT_CHAIN);
-    await flushAndDeleteChain("nat", FIREWALL_NAT_OUTPUT_CHAIN);
-    return { ok: true, enabled: false, appliedRules: 0 };
-  }
-
-  await ensureJump("filter", "INPUT", FIREWALL_INPUT_CHAIN);
-  await ensureJump("filter", "FORWARD", FIREWALL_FORWARD_CHAIN);
-  await ensureJump("nat", "PREROUTING", FIREWALL_NAT_CHAIN);
-  await ensureJump("nat", "OUTPUT", FIREWALL_NAT_OUTPUT_CHAIN);
-
-  await iptables("filter", "-F", FIREWALL_INPUT_CHAIN);
-  await iptables("filter", "-F", FIREWALL_FORWARD_CHAIN);
-  await iptables("nat", "-F", FIREWALL_NAT_CHAIN);
-  await iptables("nat", "-F", FIREWALL_NAT_OUTPUT_CHAIN);
-
-  await execFileAsync("sysctl", ["-w", "net.ipv4.ip_forward=1"]).catch(() => {});
-
-  await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT");
-  await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-i", "lo", "-j", "ACCEPT");
-  await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-p", "icmp", "-j", "ACCEPT");
-  for (const bridgePattern of ["lxcbr+", "virbr+"]) {
-    await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-i", bridgePattern, "-p", "udp", "--dport", "67", "-j", "ACCEPT");
-    await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-i", bridgePattern, "-p", "udp", "--dport", "53", "-j", "ACCEPT");
-    await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-i", bridgePattern, "-p", "tcp", "--dport", "53", "-j", "ACCEPT");
-  }
-  if (protectSsh) {
-    await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-p", "tcp", "--dport", String(sshPort), "-j", "ACCEPT");
-  }
-  await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-p", "tcp", "--dport", String(apiPort), "-j", "ACCEPT");
-
-  await iptables("filter", "-A", FIREWALL_FORWARD_CHAIN, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT");
-
-  for (const rule of rules) {
-    if (rule.type === "allow") {
-      await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, ...buildSourceArgs(rule), "-p", rule.protocol, "--dport", String(rule.hostPort), "-j", "ACCEPT");
-      continue;
-    }
-    if (!rule.targetIp || !rule.targetPort) continue;
-    await iptables("nat", "-A", FIREWALL_NAT_CHAIN, ...buildSourceArgs(rule), "-p", rule.protocol, "--dport", String(rule.hostPort), "-j", "DNAT", "--to-destination", `${rule.targetIp}:${rule.targetPort}`);
-    await iptables("nat", "-A", FIREWALL_NAT_OUTPUT_CHAIN, "-m", "addrtype", "--dst-type", "LOCAL", ...buildSourceArgs(rule), "-p", rule.protocol, "--dport", String(rule.hostPort), "-j", "DNAT", "--to-destination", `${rule.targetIp}:${rule.targetPort}`);
-    await iptables("filter", "-A", FIREWALL_FORWARD_CHAIN, ...buildSourceArgs(rule), "-p", rule.protocol, "-d", rule.targetIp, "--dport", String(rule.targetPort), "-j", "ACCEPT");
-  }
-
-  await iptables("filter", "-A", FIREWALL_INPUT_CHAIN, "-j", "DROP");
-  return { ok: true, enabled: true, appliedRules: rules.length };
 }
 
 async function listBridges() {

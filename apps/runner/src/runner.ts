@@ -5,6 +5,7 @@ import { handleLxc, logLxcRootfsAudit } from "./handlers/lxc";
 import { handleQemu } from "./handlers/qemu";
 import { handleStorage } from "./handlers/storage";
 import { handleNetwork } from "./handlers/network";
+import { startFirewallWatchdog } from "./handlers/firewall";
 import { handleSystem } from "./handlers/system";
 import { handleVirtuaOs } from "./handlers/virtuaos";
 import { handlePbs } from "./handlers/pbs";
@@ -105,6 +106,9 @@ function startServer() {
 }
 
 startServer();
+
+// Keep the host firewall deny layer loaded (reboot, `nft flush ruleset`, nftables restart).
+startFirewallWatchdog();
 
 // Surface, in the journal, containers damaged by the pre-0.8.3 installer.
 logLxcRootfsAudit().catch((err) => {

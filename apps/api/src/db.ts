@@ -566,7 +566,12 @@ function migrate(db: Database.Database) {
 
   const firewallEnabled = db.prepare("SELECT value FROM settings WHERE key = 'firewall.enabled'").get() as { value?: string } | undefined;
   if (!firewallEnabled) {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('firewall.enabled', '0')").run();
+    // Security (0.8.16): a NEW installation starts with the host firewall on
+    // (default-deny IPv4+IPv6; SSH and the web UI always stay reachable).
+    // An existing database keeps the admin's previous choice (off by default
+    // before 0.8.16) so an update never cuts services on its own.
+    const freshInstall = (db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n === 0;
+    db.prepare("INSERT INTO settings (key, value) VALUES ('firewall.enabled', ?)").run(freshInstall ? "1" : "0");
   }
   const firewallProtectSsh = db.prepare("SELECT value FROM settings WHERE key = 'firewall.protectSsh'").get() as { value?: string } | undefined;
   if (!firewallProtectSsh) {

@@ -1838,24 +1838,56 @@ EOF
 configure_firewall() {
     step "Configure firewall"
 
+    # SECURITY (0.8.16): the installer no longer opens ANY port by itself.
+    # It used to `iptables -I INPUT` ACCEPT rules for the panel port, 80, 443
+    # and 3389 at the TOP of INPUT on every install/update (this function runs
+    # on each `apt upgrade`). Placed before the AUXINUX_INPUT jump they bypassed
+    # the Virtua firewall entirely and exposed ports the web UI never showed.
+    # The host firewall is now owned by the runner (nftables table
+    # inet auxinux_virtua, default-deny IPv4+IPv6, applied at API start and at
+    # boot by auxinux-virtua-firewall.service). The leftover ACCEPTs of older
+    # versions are removed once by the runner and logged in
+    # ${AUXINUX_DATA_DIR}/firewall/migration-0.8.16.log.
     if command -v ufw >/dev/null 2>&1; then
+        # ufw is the admin's tool: only make sure the panel and SSH stay reachable
+        # through it (admin access), never anything else.
         ufw allow "${AUXINUX_PORT}/tcp" comment "AuxiNux Web UI" >/dev/null 2>&1 || true
         ufw allow 22/tcp comment "SSH" >/dev/null 2>&1 || true
-        ufw allow 80/tcp comment "AuxiNux HTTP (Let's Encrypt challenge + redirect)" >/dev/null 2>&1 || true
-        ufw allow 443/tcp comment "AuxiNux HTTPS" >/dev/null 2>&1 || true
-        ufw allow 3389/tcp comment "AuxiNux RDP Remote console" >/dev/null 2>&1 || true
-        info "Opened ${AUXINUX_PORT}/tcp, 80/tcp, 443/tcp, 3389/tcp via ufw"
-    else
-        iptables -C INPUT -p tcp --dport "${AUXINUX_PORT}" -j ACCEPT >/dev/null 2>&1 \
-            || iptables -I INPUT -p tcp --dport "${AUXINUX_PORT}" -j ACCEPT >/dev/null 2>&1 || true
-        iptables -C INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 \
-            || iptables -I INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
-        iptables -C INPUT -p tcp --dport 443 -j ACCEPT >/dev/null 2>&1 \
-            || iptables -I INPUT -p tcp --dport 443 -j ACCEPT >/dev/null 2>&1 || true
-        iptables -C INPUT -p tcp --dport 3389 -j ACCEPT >/dev/null 2>&1 \
-            || iptables -I INPUT -p tcp --dport 3389 -j ACCEPT >/dev/null 2>&1 || true
-        info "Added iptables rules for ${AUXINUX_PORT}/tcp, 80/tcp, 443/tcp, 3389/tcp"
+        # Remove the rules older installers added without being asked (matched on
+        # our own comments, so an admin's rule for the same port is left alone).
+        local added spec port comment
+        added="$(ufw show added 2>/dev/null || true)"
+        for spec in "3389/tcp|AuxiNux RDP Remote console" \
+                    "80/tcp|AuxiNux HTTP (Let's Encrypt challenge + redirect)" \
+                    "443/tcp|AuxiNux HTTPS"; do
+            port="${spec%%|*}"; comment="${spec#*|}"
+            if grep -qF "ufw allow ${port} comment '${comment}'" <<<"$added"; then
+                ufw delete allow "${port}" >/dev/null 2>&1 || true
+                info "Removed ufw rule ${port} added by an older installer (${comment})"
+            fi
+        done
+        info "ufw: only ${AUXINUX_PORT}/tcp (web UI) and 22/tcp (SSH) are ensured"
     fi
+    info "Host ports are opened only by explicit Virtua firewall rules (Network → Firewall)"
+}
+
+# The Debian xrdp package (pulled for the per-VM RDP console gateways) enables
+# its own xrdp.service on 3389 with a PAM login for every host account. Virtua
+# does not use it: each VM console runs in its own virtua-rdp@<vm> unit on
+# 3390-3489, only opened by an explicit per-VM firewall rule. A public 3389
+# with PAM login draws brute-force bots (one xrdp/sesman process per attempt,
+# heavy disk I/O). Disable it once; an admin who re-enables it is respected.
+disable_system_xrdp_once() {
+    local marker="${AUXINUX_DATA_DIR}/.system-xrdp-disabled-0.8.16"
+    [[ -f "$marker" ]] && return 0
+    if systemctl cat xrdp.service >/dev/null 2>&1; then
+        if systemctl is-enabled xrdp.service >/dev/null 2>&1 || systemctl is-active xrdp.service >/dev/null 2>&1; then
+            systemctl disable --now xrdp.service xrdp-sesman.service >/dev/null 2>&1 || true
+            warn "Disabled the distribution xrdp service (port 3389, not used by Virtua). Re-enable with: systemctl enable --now xrdp"
+        fi
+    fi
+    mkdir -p "$AUXINUX_DATA_DIR"
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$marker"
 }
 
 start_auxinux_services() {
@@ -1947,6 +1979,7 @@ main() {
     write_env_file
     write_systemd_units
     configure_firewall
+    disable_system_xrdp_once
     start_auxinux_services
     final_summary
     write_install_completion_marker

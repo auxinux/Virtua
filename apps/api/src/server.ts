@@ -25,6 +25,7 @@ import {
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { callRunner, type RunnerProgress } from "./runnerClient.js";
+import { firewallRuleKey, withAppliedState } from "./firewallState.js";
 import { desktopVmCreateInput, registerDesktopApi, type DesktopResourceRow } from "./desktop.js";
 import { registerVirtuaOsApi } from "./virtuaos.js";
 import { ApiError, createDisposableService, registerDisposableRoutes, type ApiActor, type DisposableRouteDeps } from "./disposable.js";
@@ -60,7 +61,7 @@ import {
   RunDockerSchema, CreateDockerNetworkSchema, UpdateDockerConfigSchema, ComposeDeploySchema,
   RecreateDockerSchema, ComposeProjectSchema, DockerVolumeCreateSchema, DockerExecSchema, DockerPruneSchema,
   CreateRaidSchema, CreateStoragePoolSchema, CreateBridgeSchema, FormatDiskSchema,
-  FirewallRuleSchema, FirewallSettingsSchema,
+  FirewallRuleSchema, FirewallSettingsSchema, FirewallConfirmSchema,
   UpdateUserResourceAclSchema,
   CreateJoinTokenSchema,
   CreateDatacenterNodeSchema,
@@ -3744,27 +3745,170 @@ async function listEffectiveFirewallRules(filters?: { linkedResourceType?: strin
   return [...manual, ...filteredAuto];
 }
 
-async function syncFirewallState() {
-  const enabled = getBooleanSetting("firewall.enabled", false);
-  const protectSsh = getBooleanSetting("firewall.protectSsh", true);
-  const status = await callRunner<{ sshPort?: number }>("network_firewall_status").catch(() => ({ sshPort: 22 }));
-  const effectiveRules = await listEffectiveFirewallRules();
-  await callRunner("network_firewall_apply", {
-    enabled,
-    protectSsh,
-    apiPort: PORT,
-    sshPort: status.sshPort ?? 22,
-    rules: effectiveRules.map((rule) => ({
-      enabled: rule.enabled,
-      type: rule.type,
-      protocol: rule.protocol,
-      hostPort: rule.hostPort,
-      targetIp: rule.targetIp,
-      targetPort: rule.targetPort,
-      sourceCidr: rule.sourceCidr,
-    })),
+// ── Host firewall (0.8.16 security fix) ─────────────────────────────────────
+// The runner owns the kernel side (nftables default-deny, IPv4+IPv6). The API
+// owns the configuration and sends it whole on every sync; syncs are
+// serialized so two concurrent callers can never interleave half-applied
+// states. Admin changes made from the Firewall page must be confirmed by the
+// browser that made them: if the confirmation never arrives (the change cut
+// the admin off), both the kernel (runner) and the database (here) revert.
+
+const FIREWALL_CONFIRM_TIMEOUT_SEC = 45;
+let firewallAcmeHttpOpen = false;
+let firewallSyncChain: Promise<unknown> = Promise.resolve();
+
+interface FirewallWebPort { key: string; port: number; protocol: "tcp"; label: string }
+
+/** Every port the API itself listens on for the web UI — always allowed. */
+function firewallWebPorts(): FirewallWebPort[] {
+  const ports: FirewallWebPort[] = [{ key: "admin:webui", port: PORT, protocol: "tcp", label: "Virtua web UI" }];
+  const httpsPort = parseInt(process.env.AUXINUX_HTTPS_PORT ?? "443");
+  const httpPort = parseInt(process.env.AUXINUX_HTTP_REDIRECT_PORT ?? "80");
+  if (tlsOptions && PORT !== httpsPort && process.env.AUXINUX_HTTPS_443 !== "0") {
+    ports.push({ key: "admin:https", port: httpsPort, protocol: "tcp", label: "Virtua web UI (HTTPS)" });
+  }
+  if (tlsOptions || firewallAcmeHttpOpen) {
+    ports.push({
+      key: "admin:http",
+      port: httpPort,
+      protocol: "tcp",
+      label: tlsOptions ? "HTTP → HTTPS redirect + Let's Encrypt renewal" : "Let's Encrypt HTTP-01 challenge (temporary)",
+    });
+  }
+  return ports.filter((p, i, all) => all.findIndex((q) => q.port === p.port) === i);
+}
+
+function firewallTrustedInterfaces(): string[] {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'firewall.trustedInterfaces'").get() as { value?: string } | undefined;
+  return (row?.value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+}
+
+type FirewallRevert =
+  | { kind: "settings"; before: { enabled: string | null; protectSsh: string | null; trustedInterfaces: string | null } }
+  | { kind: "rule-create"; id: number }
+  | { kind: "rule-update" | "rule-delete"; before: FirewallRuleRow & { created_by?: number | null } };
+
+interface FirewallPendingChange { changeId: string; expiresAt: number; revert: FirewallRevert }
+
+function readSettingRaw(key: string): string | null {
+  return (db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string } | undefined)?.value ?? null;
+}
+
+function readFirewallPending(): FirewallPendingChange | null {
+  const raw = readSettingRaw("firewall.pendingChange");
+  if (!raw) return null;
+  try { return JSON.parse(raw) as FirewallPendingChange; } catch { return null; }
+}
+
+function applyFirewallRevert(revert: FirewallRevert) {
+  if (revert.kind === "settings") {
+    setSetting("firewall.enabled", revert.before.enabled);
+    setSetting("firewall.protectSsh", revert.before.protectSsh);
+    setSetting("firewall.trustedInterfaces", revert.before.trustedInterfaces);
+    return;
+  }
+  if (revert.kind === "rule-create") {
+    db.prepare("DELETE FROM firewall_rules WHERE id = ?").run(revert.id);
+    return;
+  }
+  const r = revert.before;
+  db.prepare("DELETE FROM firewall_rules WHERE id = ?").run(r.id);
+  db.prepare(`
+    INSERT INTO firewall_rules (
+      id, enabled, source_kind, rule_type, protocol, host_port, target_ip, target_port, source_cidr,
+      description, linked_resource_type, linked_resource_name, relation, created_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    r.id, r.enabled, r.source_kind, r.rule_type, r.protocol, r.host_port, r.target_ip, r.target_port, r.source_cidr,
+    r.description, r.linked_resource_type, r.linked_resource_name, r.relation, r.created_by ?? null, r.created_at, r.updated_at,
+  );
+}
+
+/** Undo an admin change whose confirmation deadline passed. Returns true when reverted. */
+function reconcileFirewallPending(force = false): boolean {
+  const pending = readFirewallPending();
+  if (!pending) return false;
+  if (!force && Date.now() < pending.expiresAt) return false;
+  db.transaction(() => {
+    applyFirewallRevert(pending.revert);
+    setSetting("firewall.pendingChange", null);
+  })();
+  setSetting("firewall.lastRollback", JSON.stringify({ changeId: pending.changeId, at: new Date().toISOString(), kind: pending.revert.kind }));
+  auditLog(db, {
+    userId: null, username: "system", ip: "127.0.0.1", action: "firewall.rollback", resourceType: "firewall",
+    resourceName: pending.revert.kind, details: `Change ${pending.changeId} was not confirmed in time and was reverted`, security: true,
   });
-  setSetting("firewall.lastAppliedAt", new Date().toISOString());
+  app.log.warn({ changeId: pending.changeId, kind: pending.revert.kind }, "firewall change not confirmed in time — reverted");
+  return true;
+}
+
+async function syncFirewallState(opts: { changeId?: string; confirmTimeoutSec?: number } = {}) {
+  const run = async () => {
+    if (!opts.changeId) reconcileFirewallPending();
+    const enabled = getBooleanSetting("firewall.enabled", false);
+    const protectSsh = getBooleanSetting("firewall.protectSsh", true);
+    const status = await callRunner<{ sshPort?: number }>("network_firewall_status").catch(() => ({ sshPort: 22 }));
+    const effectiveRules = await listEffectiveFirewallRules();
+    const result = await callRunner<{ pendingConfirm?: { changeId: string; expiresAt: string } }>("network_firewall_apply", {
+      enabled,
+      protectSsh,
+      apiPort: PORT,
+      sshPort: status.sshPort ?? 22,
+      webPorts: firewallWebPorts(),
+      trustedInterfaces: firewallTrustedInterfaces(),
+      changeId: opts.changeId,
+      confirmTimeoutSec: opts.confirmTimeoutSec,
+      rules: effectiveRules.map((rule) => ({
+        key: firewallRuleKey(rule),
+        enabled: rule.enabled,
+        type: rule.type,
+        protocol: rule.protocol,
+        hostPort: rule.hostPort,
+        targetIp: rule.targetIp,
+        targetPort: rule.targetPort,
+        sourceCidr: rule.sourceCidr,
+      })),
+    });
+    setSetting("firewall.lastAppliedAt", new Date().toISOString());
+    return result;
+  };
+  const next = firewallSyncChain.then(run, run);
+  firewallSyncChain = next.catch(() => undefined);
+  return next;
+}
+
+/**
+ * Admin change from the Firewall page: mutate the DB, apply with a deadline,
+ * and let the browser confirm. No confirmation → automatic revert (kernel by
+ * the runner, database here).
+ */
+async function applyFirewallChangeWithConfirm(revert: FirewallRevert, mutate: () => void) {
+  reconcileFirewallPending();
+  const pending = readFirewallPending();
+  if (pending) {
+    throw Object.assign(new Error("A previous firewall change is still waiting for confirmation. Wait a few seconds and retry."), { statusCode: 409 });
+  }
+  const changeId = randomUUID();
+  const expiresAt = Date.now() + FIREWALL_CONFIRM_TIMEOUT_SEC * 1000;
+  db.transaction(() => {
+    mutate();
+    setSetting("firewall.pendingChange", JSON.stringify({ changeId, expiresAt, revert } satisfies FirewallPendingChange));
+  })();
+  try {
+    await syncFirewallState({ changeId, confirmTimeoutSec: FIREWALL_CONFIRM_TIMEOUT_SEC });
+  } catch (error) {
+    // Rejected before reaching the kernel (validation) or rolled back by the runner.
+    reconcileFirewallPending(true);
+    await syncFirewallState().catch(() => {});
+    throw error;
+  }
+  setTimeout(() => {
+    if (readFirewallPending()?.changeId !== changeId) return;
+    if (reconcileFirewallPending()) {
+      void syncFirewallState().catch((err) => app.log.warn({ err }, "firewall resync after rollback failed"));
+    }
+  }, FIREWALL_CONFIRM_TIMEOUT_SEC * 1000 + 1500).unref();
+  return { ok: true, changeId, confirmBy: new Date(expiresAt).toISOString() };
 }
 
 async function ensureVmRdpFirewallRule(vmName: string, port: number, userId: number | null) {
@@ -9696,21 +9840,66 @@ app.delete("/api/storage/isos/:filename", async (req, reply) => {
 });
 
 // ── Firewall Routes ────────────────────────────────────────────────────────
+interface RunnerFirewallStatus {
+  backend: "nftables";
+  enabled: boolean;
+  desiredEnabled: boolean;
+  inSync: boolean;
+  sshPort: number;
+  protectSsh: boolean;
+  protectedPorts: Array<{ key: string; port: number; protocol: "tcp" | "udp"; label: string }>;
+  families: Array<"ipv4" | "ipv6">;
+  inputPolicy: { ipv4: string | null; ipv6: string | null };
+  effectiveInputRules: Array<{ comment: string; kind: string; key: string; expression: string; action: "accept" | "drop" | "other"; packets?: number }>;
+  defaultDenyPackets: number;
+  appliedForwardKeys: string[];
+  thirdPartyInputRules: Array<{ family: "ipv4" | "ipv6"; rule: string; opens: boolean; legacyInstaller: boolean }>;
+  otherNftTables: string[];
+  trustedInterfaces: string[];
+  guestBridges: string[];
+  pendingConfirm: { changeId: string; expiresAt: string } | null;
+  lastRollback: { changeId: string; at: string; reason: string } | null;
+  migrationLog: string | null;
+  warnings: string[];
+}
+
 app.get("/api/firewall/status", async (req, reply) => {
   requireUiSection(req, "firewall");
-  const runnerStatus = await callRunner<{ backend: "iptables"; enabled: boolean; sshPort: number; protectSsh: boolean; protectedPorts: number[] }>("network_firewall_status");
+  if (reconcileFirewallPending()) await syncFirewallState().catch(() => {});
+  const kernel = await callRunner<RunnerFirewallStatus>("network_firewall_status");
   const rules = await listEffectiveFirewallRules();
-  const lastApplied = db.prepare("SELECT value FROM settings WHERE key = 'firewall.lastAppliedAt'").get() as { value?: string } | undefined;
+  const lastApplied = readSettingRaw("firewall.lastAppliedAt");
+  const enabled = getBooleanSetting("firewall.enabled", false);
+  const warnings = [...kernel.warnings];
+  if (enabled !== kernel.enabled) {
+    warnings.unshift(enabled
+      ? "The firewall is ON in Virtua but NOT enforced by the kernel — click Resync."
+      : "The firewall is OFF in Virtua but a default-deny table is still loaded — click Resync.");
+  }
   return {
-    enabled: getBooleanSetting("firewall.enabled", false),
-    backend: runnerStatus.backend,
-    protectedPorts: runnerStatus.protectedPorts,
-    sshPort: runnerStatus.sshPort,
+    enabled,
+    enforced: kernel.enabled,
+    inSync: kernel.inSync && enabled === kernel.desiredEnabled,
+    backend: kernel.backend,
+    families: kernel.families,
+    protectedPorts: kernel.protectedPorts,
+    sshPort: kernel.sshPort,
     protectSsh: getBooleanSetting("firewall.protectSsh", true),
+    trustedInterfaces: firewallTrustedInterfaces(),
+    guestBridges: kernel.guestBridges,
     rulesCount: rules.length,
     autoRulesCount: rules.filter((rule) => rule.sourceKind === "auto").length,
     manualRulesCount: rules.filter((rule) => rule.sourceKind === "manual").length,
-    lastAppliedAt: lastApplied?.value,
+    lastAppliedAt: lastApplied ?? undefined,
+    effectiveInputRules: kernel.effectiveInputRules,
+    defaultDenyPackets: kernel.defaultDenyPackets,
+    thirdPartyInputRules: kernel.thirdPartyInputRules,
+    inputPolicy: kernel.inputPolicy,
+    otherNftTables: kernel.otherNftTables,
+    pendingConfirm: kernel.pendingConfirm,
+    lastRollback: kernel.lastRollback,
+    migrationLog: kernel.migrationLog,
+    warnings,
   };
 });
 
@@ -9722,8 +9911,16 @@ app.get("/api/firewall/rules", async (req, reply) => {
   } else {
     requireUiSection(req, "firewall");
   }
-  return listEffectiveFirewallRules({ linkedResourceType, linkedResourceName });
+  const rules = await listEffectiveFirewallRules({ linkedResourceType, linkedResourceName });
+  const kernel = await callRunner<RunnerFirewallStatus>("network_firewall_status").catch(() => null);
+  return withAppliedState(rules, kernel);
 });
+
+function sendFirewallError(reply: FastifyReply, error: unknown) {
+  const statusCode = (error as { statusCode?: number })?.statusCode;
+  if (statusCode === 409) return reply.status(409).send({ error: (error as Error).message });
+  throw error;
+}
 
 app.put("/api/firewall/settings", async (req, reply) => {
   requireAdmin(req, reply);
@@ -9731,25 +9928,70 @@ app.put("/api/firewall/settings", async (req, reply) => {
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.settings.update", label: "Update firewall settings", resourceType: "firewall", resourceName: "host", message: `Enabled: ${parsed.data.enabled}` });
-  return runInstantTask(task, ip, async () => {
-    setSetting("firewall.enabled", parsed.data.enabled ? "1" : "0");
-    if (parsed.data.protectSsh !== undefined) {
-      setSetting("firewall.protectSsh", parsed.data.protectSsh ? "1" : "0");
-    }
-    await syncFirewallState();
-    return { ok: true };
-  });
+  try {
+    return await runInstantTask(task, ip, () => applyFirewallChangeWithConfirm(
+      {
+        kind: "settings",
+        before: {
+          enabled: readSettingRaw("firewall.enabled"),
+          protectSsh: readSettingRaw("firewall.protectSsh"),
+          trustedInterfaces: readSettingRaw("firewall.trustedInterfaces"),
+        },
+      },
+      () => {
+        setSetting("firewall.enabled", parsed.data.enabled ? "1" : "0");
+        if (parsed.data.protectSsh !== undefined) setSetting("firewall.protectSsh", parsed.data.protectSsh ? "1" : "0");
+        if (parsed.data.trustedInterfaces !== undefined) setSetting("firewall.trustedInterfaces", [...new Set(parsed.data.trustedInterfaces)].join(","));
+      },
+    ));
+  } catch (error) {
+    return sendFirewallError(reply, error);
+  }
+});
+
+app.post("/api/firewall/confirm", async (req, reply) => {
+  requireAdmin(req, reply);
+  const parsed = FirewallConfirmSchema.safeParse(req.body);
+  if (!parsed.success) return reply.status(400).send({ error: "Invalid change id" });
+  const pending = readFirewallPending();
+  if (!pending || pending.changeId !== parsed.data.changeId) {
+    return reply.status(409).send({ error: "This firewall change is no longer pending (already confirmed or reverted)." });
+  }
+  if (Date.now() >= pending.expiresAt) {
+    reconcileFirewallPending(true);
+    await syncFirewallState().catch(() => {});
+    return reply.status(409).send({ error: "Confirmation arrived too late: the change was reverted." });
+  }
+  const result = await callRunner<{ ok: boolean; rolledBack?: boolean }>("network_firewall_confirm", { changeId: parsed.data.changeId });
+  if (!result.ok) {
+    reconcileFirewallPending(true);
+    await syncFirewallState().catch(() => {});
+    return reply.status(409).send({ error: "The runner had already reverted this change." });
+  }
+  setSetting("firewall.pendingChange", null);
+  auditLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "firewall.confirm", resourceType: "firewall", resourceName: "host" });
+  return { ok: true };
 });
 
 app.post("/api/firewall/sync", async (req, reply) => {
   requireAdmin(req, reply);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.sync", label: "Sync firewall rules", resourceType: "firewall", resourceName: "host", message: "Applying firewall rules" });
+  // Resync re-applies the stored (already confirmed) configuration as a whole:
+  // it rebuilds Virtua's own table/chains only and can never add a rule that
+  // is not in the configuration.
   return runInstantTask(task, ip, async () => {
     await syncFirewallState();
     return { ok: true };
   });
 });
+
+const FIREWALL_RULE_INSERT_SQL = `
+  INSERT INTO firewall_rules (
+    enabled, source_kind, rule_type, protocol, host_port, target_ip, target_port, source_cidr,
+    description, linked_resource_type, linked_resource_name, relation, created_by, updated_at
+  ) VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+`;
 
 app.post("/api/firewall/rules", async (req, reply) => {
   requireAdmin(req, reply);
@@ -9758,29 +10000,33 @@ app.post("/api/firewall/rules", async (req, reply) => {
   const ip = getClientIp(req);
   const label = `${parsed.data.protocol}/${parsed.data.hostPort}`;
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.rule.create", label: `Create firewall rule ${label}`, resourceType: "firewall", resourceName: label, message: parsed.data.description ?? parsed.data.relation ?? label });
-  return runInstantTask(task, ip, async () => {
-    const result = db.prepare(`
-      INSERT INTO firewall_rules (
-        enabled, source_kind, rule_type, protocol, host_port, target_ip, target_port, source_cidr,
-        description, linked_resource_type, linked_resource_name, relation, created_by, updated_at
-      ) VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    `).run(
-      parsed.data.enabled ? 1 : 0,
-      parsed.data.type,
-      parsed.data.protocol,
-      parsed.data.hostPort,
-      parsed.data.targetIp ?? null,
-      parsed.data.targetPort ?? null,
-      parsed.data.sourceCidr ?? null,
-      parsed.data.description ?? null,
-      parsed.data.linkedResourceType ?? null,
-      parsed.data.linkedResourceName ?? null,
-      parsed.data.relation ?? null,
-      req.session.userId!,
-    );
-    await syncFirewallState();
-    return { ok: true, id: result.lastInsertRowid };
-  });
+  try {
+    return await runInstantTask(task, ip, async () => {
+      let id = 0;
+      const revert: { kind: "rule-create"; id: number } = { kind: "rule-create", id: 0 };
+      const result = await applyFirewallChangeWithConfirm(revert, () => {
+        const inserted = db.prepare(FIREWALL_RULE_INSERT_SQL).run(
+          parsed.data.enabled ? 1 : 0,
+          parsed.data.type,
+          parsed.data.protocol,
+          parsed.data.hostPort,
+          parsed.data.targetIp ?? null,
+          parsed.data.targetPort ?? null,
+          parsed.data.sourceCidr ?? null,
+          parsed.data.description ?? null,
+          parsed.data.linkedResourceType ?? null,
+          parsed.data.linkedResourceName ?? null,
+          parsed.data.relation ?? null,
+          req.session.userId!,
+        );
+        id = Number(inserted.lastInsertRowid);
+        revert.id = id;
+      });
+      return { ...result, id };
+    });
+  } catch (error) {
+    return sendFirewallError(reply, error);
+  }
 });
 
 app.put("/api/firewall/rules/:id", async (req, reply) => {
@@ -9788,46 +10034,53 @@ app.put("/api/firewall/rules/:id", async (req, reply) => {
   const parsed = FirewallRuleSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const id = parseInt((req.params as { id: string }).id, 10);
+  const before = db.prepare("SELECT * FROM firewall_rules WHERE id = ?").get(id) as (FirewallRuleRow & { created_by?: number | null }) | undefined;
+  if (!before) return reply.status(404).send({ error: "Rule not found" });
   const ip = getClientIp(req);
   const label = `${parsed.data.protocol}/${parsed.data.hostPort}`;
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.rule.update", label: `Update firewall rule ${label}`, resourceType: "firewall", resourceName: label, message: parsed.data.description ?? parsed.data.relation ?? label });
-  return runInstantTask(task, ip, async () => {
-    db.prepare(`
-      UPDATE firewall_rules
-      SET enabled = ?, rule_type = ?, protocol = ?, host_port = ?, target_ip = ?, target_port = ?, source_cidr = ?,
-          description = ?, linked_resource_type = ?, linked_resource_name = ?, relation = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(
-      parsed.data.enabled ? 1 : 0,
-      parsed.data.type,
-      parsed.data.protocol,
-      parsed.data.hostPort,
-      parsed.data.targetIp ?? null,
-      parsed.data.targetPort ?? null,
-      parsed.data.sourceCidr ?? null,
-      parsed.data.description ?? null,
-      parsed.data.linkedResourceType ?? null,
-      parsed.data.linkedResourceName ?? null,
-      parsed.data.relation ?? null,
-      id,
-    );
-    await syncFirewallState();
-    return { ok: true };
-  });
+  try {
+    return await runInstantTask(task, ip, () => applyFirewallChangeWithConfirm({ kind: "rule-update", before }, () => {
+      db.prepare(`
+        UPDATE firewall_rules
+        SET enabled = ?, rule_type = ?, protocol = ?, host_port = ?, target_ip = ?, target_port = ?, source_cidr = ?,
+            description = ?, linked_resource_type = ?, linked_resource_name = ?, relation = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        parsed.data.enabled ? 1 : 0,
+        parsed.data.type,
+        parsed.data.protocol,
+        parsed.data.hostPort,
+        parsed.data.targetIp ?? null,
+        parsed.data.targetPort ?? null,
+        parsed.data.sourceCidr ?? null,
+        parsed.data.description ?? null,
+        parsed.data.linkedResourceType ?? null,
+        parsed.data.linkedResourceName ?? null,
+        parsed.data.relation ?? null,
+        id,
+      );
+    }));
+  } catch (error) {
+    return sendFirewallError(reply, error);
+  }
 });
 
 app.delete("/api/firewall/rules/:id", async (req, reply) => {
   requireAdmin(req, reply);
   const id = parseInt((req.params as { id: string }).id, 10);
-  const rule = db.prepare("SELECT protocol, host_port FROM firewall_rules WHERE id = ?").get(id) as { protocol?: string; host_port?: number } | undefined;
-  const label = rule?.host_port ? `${rule.protocol ?? "tcp"}/${rule.host_port}` : String(id);
+  const before = db.prepare("SELECT * FROM firewall_rules WHERE id = ?").get(id) as (FirewallRuleRow & { created_by?: number | null }) | undefined;
+  if (!before) return reply.status(404).send({ error: "Rule not found" });
+  const label = `${before.protocol}/${before.host_port}`;
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "delete", action: "firewall.rule.delete", label: `Delete firewall rule ${label}`, resourceType: "firewall", resourceName: label, message: "Deleting rule" });
-  return runInstantTask(task, ip, async () => {
-    db.prepare("DELETE FROM firewall_rules WHERE id = ?").run(id);
-    await syncFirewallState();
-    return { ok: true };
-  });
+  try {
+    return await runInstantTask(task, ip, () => applyFirewallChangeWithConfirm({ kind: "rule-delete", before }, () => {
+      db.prepare("DELETE FROM firewall_rules WHERE id = ?").run(id);
+    }));
+  } catch (error) {
+    return sendFirewallError(reply, error);
+  }
 });
 
 // ── Network Routes ─────────────────────────────────────────────────────────
@@ -11451,10 +11704,24 @@ app.post("/api/ssl/provision", async (req, reply) => {
     detail: `Domain: ${domain}, Challenge: ${challenge}, Staging: ${staging}`,
   });
   void runTrackedTask(task, ip, async ({ update }) => {
-    await provisionCertificate({
-      domain, email, challenge, staging, apiPort: PORT,
-      progressCallback: (step) => update({ detail: step }),
-    });
+    // HTTP-01 needs port 80 reachable while Let's Encrypt validates: open it
+    // explicitly (shown in the Firewall page) and close it right after.
+    const needsHttp = challenge === "http-01" && !tlsOptions;
+    if (needsHttp) {
+      firewallAcmeHttpOpen = true;
+      await syncFirewallState().catch((err) => app.log.warn({ err }, "firewall: could not open port 80 for ACME"));
+    }
+    try {
+      await provisionCertificate({
+        domain, email, challenge, staging, apiPort: PORT,
+        progressCallback: (step) => update({ detail: step }),
+      });
+    } finally {
+      if (needsHttp) {
+        firewallAcmeHttpOpen = false;
+        await syncFirewallState().catch((err) => app.log.warn({ err }, "firewall: could not close port 80 after ACME"));
+      }
+    }
     scheduleApiRestartForTls();
     update({ progressPercent: 100, message: "Certificate provisioned. Applying HTTPS now — the panel will restart in a few seconds (reconnect via https)." });
     return { ok: true, domain, restarting: true };
@@ -12809,6 +13076,13 @@ await app.listen({ port: PORT, host: "0.0.0.0" });
 void syncFirewallState().catch((error) => {
   app.log.warn({ err: error }, "firewall sync failed during startup");
 });
+// An unconfirmed firewall change outlives an API restart in the database:
+// revert it once its deadline passes, whoever is (not) watching.
+setInterval(() => {
+  if (reconcileFirewallPending()) {
+    void syncFirewallState().catch((error) => app.log.warn({ err: error }, "firewall resync after rollback failed"));
+  }
+}, 15_000).unref();
 console.log(`[api] AuxiNux API running on port ${PORT}${tlsOptions ? " (HTTPS)" : " (HTTP)"}`);
 
 // When TLS is active, ALSO serve standard HTTPS on 443 so the panel answers at

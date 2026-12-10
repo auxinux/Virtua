@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
 import { ConfirmModal, Modal } from "../ui/Modal";
-import type { FirewallRule, FirewallStatus } from "@auxinux/shared";
+import type { FirewallChangeResult, FirewallRule, FirewallStatus } from "@auxinux/shared";
 
 interface FirewallRulesPanelProps {
   title?: string;
@@ -72,9 +72,27 @@ export function FirewallRulesPanel({
     refetchInterval: 10_000,
   });
 
+  const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [trustedDraft, setTrustedDraft] = useState<string | null>(null);
+
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["firewall"] });
     qc.invalidateQueries({ queryKey: ["tasks"] });
+  };
+
+  /**
+   * Every firewall change is applied with a deadline: this browser must confirm
+   * it is still connected. If the change cut the admin off, the confirmation
+   * never arrives and the server reverts it automatically (~45 s).
+   */
+  const confirmChange = async (result: FirewallChangeResult | undefined) => {
+    if (!result?.changeId) return;
+    try {
+      await apiPost("/api/firewall/confirm", { changeId: result.changeId });
+      setNotice({ tone: "ok", text: "Firewall change applied and confirmed." });
+    } catch (err) {
+      setNotice({ tone: "error", text: `Firewall change not confirmed: ${(err as Error).message}. It will be reverted automatically.` });
+    }
   };
 
   const saveRule = useMutation({
@@ -93,10 +111,11 @@ export function FirewallRulesPanel({
         relation: form.relation || (linkedResourceName ? `${linkedResourceType?.toUpperCase()} ${linkedResourceName}` : undefined),
       };
       return editing
-        ? apiPut(`/api/firewall/rules/${editing.id}`, payload)
-        : apiPost("/api/firewall/rules", payload);
+        ? apiPut<FirewallChangeResult>(`/api/firewall/rules/${editing.id}`, payload)
+        : apiPost<FirewallChangeResult>("/api/firewall/rules", payload);
     },
-    onSuccess: () => {
+    onSuccess: async (result) => {
+      await confirmChange(result);
       setModalOpen(false);
       setEditing(null);
       setForm(emptyForm(defaultTargetIp));
@@ -107,21 +126,32 @@ export function FirewallRulesPanel({
   });
 
   const deleteRule = useMutation({
-    mutationFn: (ruleId: string) => apiDelete(`/api/firewall/rules/${ruleId}`),
-    onSuccess: () => {
+    mutationFn: (ruleId: string) => apiDelete<FirewallChangeResult>(`/api/firewall/rules/${ruleId}`),
+    onSuccess: async (result) => {
+      await confirmChange(result);
       setDeleteTarget(null);
       refresh();
     },
   });
 
   const updateFirewall = useMutation({
-    mutationFn: ({ enabled, protectSsh }: { enabled: boolean; protectSsh?: boolean }) => apiPut("/api/firewall/settings", { enabled, protectSsh }),
-    onSuccess: () => refresh(),
+    mutationFn: (settings: { enabled: boolean; protectSsh?: boolean; trustedInterfaces?: string[] }) =>
+      apiPut<FirewallChangeResult>("/api/firewall/settings", settings),
+    onSuccess: async (result) => {
+      await confirmChange(result);
+      setTrustedDraft(null);
+      refresh();
+    },
+    onError: (err: Error) => setNotice({ tone: "error", text: err.message }),
   });
 
   const syncFirewall = useMutation({
     mutationFn: () => apiPost("/api/firewall/sync", {}),
-    onSuccess: () => refresh(),
+    onSuccess: () => {
+      setNotice({ tone: "ok", text: "Configuration re-applied to the kernel." });
+      refresh();
+    },
+    onError: (err: Error) => setNotice({ tone: "error", text: err.message }),
   });
 
   useEffect(() => {
@@ -149,16 +179,36 @@ export function FirewallRulesPanel({
 
   return (
     <div className="space-y-4">
+      {notice && (
+        <div className={`rounded border px-3 py-2 text-sm ${notice.tone === "ok" ? "border-green-800 bg-green-900/20 text-green-400" : "border-red-800 bg-red-900/30 text-red-400"}`}>
+          {notice.text}
+        </div>
+      )}
+
       {showHostControls && status && (
-        <div className="card p-4">
+        <div className="card p-4 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <h3 className="text-sm font-semibold text-text-200">{title}</h3>
-              <div className="mt-2 space-y-1 text-sm text-text-400">
-                <div>Backend: <span className="font-mono text-text-200">{status.backend}</span></div>
-                <div>Protected ports: <span className="font-mono text-text-200">{status.protectedPorts.join(", ")}</span></div>
-                <div>SSH: <span className="font-mono text-text-200">{status.protectSsh ? `open on ${status.sshPort}` : "closed"}</span></div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${status.enforced ? "bg-green-500/15 text-green-400" : "bg-red-500/15 text-red-400"}`}>
+                  {status.enforced ? "Enforced — default deny (IPv4 + IPv6)" : "Not enforced — host ports are not filtered by Virtua"}
+                </span>
+                <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${status.inSync ? "bg-green-500/15 text-green-400" : "bg-amber-500/15 text-amber-400"}`}>
+                  {status.inSync ? "Kernel matches configuration" : "Kernel differs from configuration"}
+                </span>
+              </div>
+              <div className="mt-3 space-y-1 text-sm text-text-400">
+                <div>Backend: <span className="font-mono text-text-200">{status.backend} (table inet auxinux_virtua)</span></div>
+                <div>
+                  Always allowed:{" "}
+                  <span className="font-mono text-text-200">
+                    {status.protectedPorts.map((p) => `${p.port}/${p.protocol} (${p.label})`).join(", ")}
+                  </span>
+                </div>
+                <div>Blocked packets since last load: <span className="font-mono text-text-200">{status.defaultDenyPackets}</span></div>
                 <div>Rules: <span className="font-mono text-text-200">{status.rulesCount}</span></div>
+                {status.lastAppliedAt && <div>Last applied: <span className="font-mono text-text-200">{status.lastAppliedAt}</span></div>}
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -166,15 +216,100 @@ export function FirewallRulesPanel({
                 {status.enabled ? "Disable Firewall" : "Enable Firewall"}
               </button>
               <button onClick={() => updateFirewall.mutate({ enabled: status.enabled, protectSsh: !status.protectSsh })} disabled={updateFirewall.isPending} className="btn-secondary">
-                {status.protectSsh ? "Close SSH Port" : "Open SSH Port"}
+                {status.protectSsh ? `Close SSH Port (${status.sshPort})` : `Open SSH Port (${status.sshPort})`}
               </button>
               <button onClick={() => syncFirewall.mutate()} disabled={syncFirewall.isPending} className="btn-secondary">
                 {syncFirewall.isPending ? "Syncing..." : "Resync"}
               </button>
             </div>
           </div>
-          <p className="mt-3 text-xs text-text-500">
-            SSH and the Virtua web port stay protected automatically. Docker published ports are synchronized while containers are running.
+
+          {status.warnings.length > 0 && (
+            <div className="rounded border border-amber-800 bg-amber-900/20 px-3 py-2 text-sm text-amber-400 space-y-1">
+              {status.warnings.map((w) => <div key={w}>⚠ {w}</div>)}
+            </div>
+          )}
+          {status.lastRollback && (
+            <div className="rounded border border-amber-800 bg-amber-900/20 px-3 py-2 text-xs text-amber-400">
+              Last unconfirmed change was reverted automatically at {status.lastRollback.at} ({status.lastRollback.reason}).
+            </div>
+          )}
+
+          <div>
+            <label className="label">Trusted interfaces (all traffic from them reaches the host — e.g. <span className="font-mono">wt0</span> for NetBird)</label>
+            <div className="flex gap-2">
+              <input
+                className="input font-mono"
+                value={trustedDraft ?? status.trustedInterfaces.join(", ")}
+                onChange={(e) => setTrustedDraft(e.target.value)}
+                placeholder="none"
+              />
+              <button
+                className="btn-secondary"
+                disabled={trustedDraft === null || updateFirewall.isPending}
+                onClick={() => updateFirewall.mutate({
+                  enabled: status.enabled,
+                  protectSsh: status.protectSsh,
+                  trustedInterfaces: (trustedDraft ?? "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean),
+                })}
+              >
+                Save
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-text-500">
+              Guest bridges ({status.guestBridges.join(", ")}) only get DHCP/DNS from the host. VM/LXC/Docker traffic routed through the host (FORWARD) is not affected by these host rules.
+            </p>
+          </div>
+
+          <details className="text-sm">
+            <summary className="cursor-pointer text-text-300">Effective kernel rules ({status.effectiveInputRules.length})</summary>
+            {status.effectiveInputRules.length === 0 ? (
+              <p className="mt-2 text-xs text-text-500">No Virtua default-deny table is loaded.</p>
+            ) : (
+              <table className="mt-2 w-full text-xs">
+                <tbody>
+                  {status.effectiveInputRules.map((r, i) => (
+                    <tr key={`${r.comment}-${i}`} className="border-b border-surface-700">
+                      <td className="px-2 py-1 font-mono text-text-400">{r.comment.replace(/^virtua:/, "")}</td>
+                      <td className="px-2 py-1 font-mono text-text-200">{r.expression}</td>
+                      <td className="px-2 py-1 text-right text-text-500">{r.packets !== undefined ? `${r.packets} pkts` : ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </details>
+
+          {status.thirdPartyInputRules.length > 0 && (
+            <details className="text-sm" open={!status.enforced && status.thirdPartyInputRules.some((r) => r.opens)}>
+              <summary className="cursor-pointer text-text-300">
+                Rules from other software in INPUT ({status.thirdPartyInputRules.length}) — policy IPv4 {status.inputPolicy.ipv4 ?? "?"}, IPv6 {status.inputPolicy.ipv6 ?? "?"}
+              </summary>
+              <ul className="mt-2 space-y-1 text-xs">
+                {status.thirdPartyInputRules.map((r, i) => (
+                  <li key={`${r.rule}-${i}`} className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-text-300">[{r.family}] {r.rule}</span>
+                    {r.opens && (status.enforced
+                      ? <span className="rounded bg-green-500/15 px-1.5 text-green-400">blocked by Virtua default deny</span>
+                      : <span className="rounded bg-red-500/15 px-1.5 text-red-400">EXPOSED</span>)}
+                    {r.legacyInstaller && <span className="rounded bg-amber-500/15 px-1.5 text-amber-400">left by an old Virtua installer</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+
+          {status.migrationLog && (
+            <details className="text-sm">
+              <summary className="cursor-pointer text-text-300">0.8.16 security migration log</summary>
+              <pre className="mt-2 whitespace-pre-wrap text-xs text-text-400">{status.migrationLog}</pre>
+            </details>
+          )}
+
+          <p className="text-xs text-text-500">
+            Every change is applied atomically and must be confirmed by this page; if the confirmation does not arrive (for example
+            because the change cut your access), it is reverted automatically after about 45 seconds. SSH and the web UI ports can never
+            be removed by a rule.
           </p>
         </div>
       )}
@@ -207,6 +342,7 @@ export function FirewallRulesPanel({
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Target</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Linked To</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Source</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">Description</th>
                 <th className="px-4 py-2 text-right text-text-400 font-medium">Actions</th>
               </tr>
             </thead>
@@ -215,9 +351,15 @@ export function FirewallRulesPanel({
                 <tr key={rule.id} className="border-b border-surface-700">
                   <td className="px-4 py-2">
                     <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${
-                      rule.enabled ? "bg-green-500/15 text-green-400" : "bg-surface-600 text-text-400"
+                      !rule.enabled ? "bg-surface-600 text-text-400"
+                        : rule.appliedState === "applied" ? "bg-green-500/15 text-green-400"
+                          : rule.appliedState === "missing" ? "bg-red-500/15 text-red-400"
+                            : "bg-amber-500/15 text-amber-400"
                     }`}>
-                      {rule.sourceKind === "auto" ? "Auto" : "Manual"} · {rule.enabled ? "Ready" : "Disabled"}
+                      {rule.sourceKind === "auto" ? "Auto" : "Manual"} · {!rule.enabled ? "Disabled"
+                        : rule.appliedState === "applied" ? "Applied"
+                          : rule.appliedState === "missing" ? "NOT applied"
+                            : "Firewall off"}
                     </span>
                   </td>
                   <td className="px-4 py-2 text-text-200 uppercase">{rule.type}</td>
@@ -228,6 +370,7 @@ export function FirewallRulesPanel({
                   <td className="px-4 py-2 text-text-300">
                     {rule.linkedResourceType && rule.linkedResourceName ? `${rule.linkedResourceType}:${rule.linkedResourceName}` : "—"}
                   </td>
+                  <td className="px-4 py-2 font-mono text-text-300">{rule.sourceCidr || "any (IPv4 + IPv6)"}</td>
                   <td className="px-4 py-2 text-text-400">{rule.description || rule.relation || "—"}</td>
                   <td className="px-4 py-2">
                     <div className="flex justify-end gap-2">
@@ -284,7 +427,7 @@ export function FirewallRulesPanel({
             </div>
             <div>
               <label className="label">Allowed Source (optional)</label>
-              <input className="input font-mono" value={form.sourceCidr} onChange={(e) => setForm((current) => ({ ...current, sourceCidr: e.target.value }))} placeholder="0.0.0.0/0 or 192.168.1.0/24" />
+              <input className="input font-mono" value={form.sourceCidr} onChange={(e) => setForm((current) => ({ ...current, sourceCidr: e.target.value }))} placeholder="any, 192.168.1.0/24 or 2001:db8::/32" />
             </div>
           </div>
 
