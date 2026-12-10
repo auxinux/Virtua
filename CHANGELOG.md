@@ -3,6 +3,49 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.8.20 — 2026-12-10 — Suite de l'audit : bannissement web, Docker, VDM, installateur
+
+**Gravité : élevée. Mettre à jour tous les hôtes (et le VDM) : `apt update && apt upgrade`.**
+
+### Pare-feu
+- Le bannissement web (trop d'échecs de connexion au panneau ou au Desktop)
+  s'applique aussi quand SSH est fermé. Les sources de confiance et les
+  adresses depuis lesquelles un administrateur s'est connecté n'en sont
+  jamais touchées. L'accès SSH, lui, reste banni seulement sur échecs SSH.
+
+### API / runner
+- Docker : un utilisateur non administrateur ne peut plus lancer de conteneur
+  privilégié, en réseau hôte, ni monter des chemins sensibles de l'hôte ;
+  Compose, prune, volumes et réseaux sont réservés aux administrateurs.
+- Images disque non fiables vérifiées (`qemu-img`, pas de fichier de base
+  ni de données externes) ; configuration LXC et XML de VM assainis à la
+  restauration ; noms de snapshot échappés ; XML temporaires privés.
+- Stockage : seuls les montages créés par Virtua sont démontés / retirés de
+  fstab ; nouvelles lignes fstab par UUID avec `nofail` (un disque absent ne
+  bloque plus le démarrage d'un serveur distant).
+- Réseau : un pont ne peut plus être supprimé s'il porte l'adresse de
+  connexion de l'administrateur ; une création de pont ratée remet la
+  carte réseau d'origine.
+- Création rapide : mot de passe invité aléatoire par VM (fini virtua /
+  virtua), affiché dans les notes de la VM.
+- Sessions révoquées au changement de mot de passe et régénérées à la
+  connexion ; le dernier administrateur ne peut plus être supprimé ni rétrogradé ;
+  quotas de stockage appliqués ; protections SSRF ; une ligne malformée sur
+  le socket du runner ne le fait plus planter.
+
+### VDM
+- Premier mot de passe administrateur aléatoire ; les comptes en lecture seule
+  n'ouvrent plus de console ; certificat des nœuds épinglé à la première
+  connexion ; jetons d'adhésion à durée limitée ; verrouillage par
+  (compte, adresse) ; secrets générés ; instance de secours en lecture seule.
+
+### Installation
+- `install.sh` peut être relancé sans rien casser : plus d'effacement
+  automatique, règles ufw ajoutées seulement si le port n'en a pas,
+  `daemon.json` de Docker fusionné, lxc-net et resolv.conf laissés tels quels
+  s'ils sont déjà gérés, empreintes des clés NodeSource/Docker vérifiées.
+- `virtua` ne boucle plus à 100 % de CPU après une mise à jour.
+
 ## 0.8.19 — 2026-12-10 — L'interface web ne peut jamais être fermée par une règle
 
 - Une redirection de port (« forward ») sur un port de l'interface web

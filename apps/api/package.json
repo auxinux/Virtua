@@ -1,6 +1,6 @@
 {
   "name": "@auxinux/api",
-  "version": "0.8.19",
+  "version": "0.8.20",
   "type": "module",
   "main": "./dist/server.js",
   "scripts": {

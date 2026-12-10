@@ -12,6 +12,28 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.8.20",
+      items: fr
+        ? [
+            "Suite de l'audit de sécurité — mettez à jour tous vos hôtes et le VDM.",
+            "Pare-feu : le bannissement web (trop d'échecs de connexion) s'applique aussi quand SSH est fermé. Les IP de confiance et les adresses des administrateurs connectés n'en sont jamais touchées.",
+            "Docker : les utilisateurs non administrateurs ne peuvent plus lancer de conteneur privilégié, en réseau hôte ou avec des montages sensibles ; Compose, prune, volumes et réseaux sont réservés aux administrateurs.",
+            "Création rapide : mot de passe invité aléatoire pour chaque VM (plus de virtua / virtua), affiché dans les notes de la VM.",
+            "Stockage et réseau : seuls les montages créés par Virtua sont démontés ; fstab par UUID avec nofail ; le pont qui porte votre connexion ne peut plus être supprimé.",
+            "VDM : premier mot de passe aléatoire, certificat des nœuds épinglé, jetons d'adhésion à durée limitée, consoles réservées aux comptes non lecture seule.",
+            "Installateur relançable sans danger (plus d'effacement automatique, ufw et Docker respectés) ; virtua ne boucle plus à 100 % de CPU après une mise à jour.",
+          ]
+        : [
+            "Security audit follow-up — update every host and the VDM.",
+            "Firewall: web bans (too many failed logins) also apply while SSH is closed. Trusted IPs and the addresses of logged-in admins are never affected.",
+            "Docker: non-admin users can no longer run privileged, host-network or sensitive-bind containers; Compose, prune, volumes and networks are admin-only.",
+            "Quick create: random guest password for each VM (no more virtua / virtua), shown in the VM notes.",
+            "Storage and network: only mounts Virtua created are unmounted; fstab by UUID with nofail; the bridge carrying your connection can no longer be deleted.",
+            "VDM: random first password, node certificates pinned, time-limited join tokens, consoles only for non read-only accounts.",
+            "Installer safe to re-run (no automatic wipe, ufw and Docker respected); virtua no longer spins at 100% CPU after an update.",
+          ],
+    },
+    {
       v: "0.8.19",
       items: fr
         ? [
