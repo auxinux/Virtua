@@ -12,6 +12,18 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.8.19",
+      items: fr
+        ? [
+            "Pare-feu : l'interface web ne peut jamais être fermée par une règle. Une redirection de port sur le port du panneau (8441, 443/80 en HTTPS) est refusée et jamais appliquée. Seul un bannissement peut fermer le site, et seulement pour l'adresse bannie.",
+            "SSH se ferme uniquement par « Close SSH Port » (avec confirmation et retour arrière automatique) : une redirection du port SSH est refusée tant que SSH est ouvert.",
+          ]
+        : [
+            "Firewall: the web interface can never be closed by a rule. A port forward on the panel port (8441, 443/80 with HTTPS) is refused and never applied. Only a ban can close the site, and only for the banned address.",
+            "SSH is closed only with \"Close SSH Port\" (confirmation and automatic rollback): forwarding the SSH port is refused while SSH is open.",
+          ],
+    },
+    {
       v: "0.8.18",
       items: fr
         ? [

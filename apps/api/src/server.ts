@@ -10353,10 +10353,32 @@ const FIREWALL_RULE_INSERT_SQL = `
   ) VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 `;
 
+/**
+ * The web interface can never be taken away by a rule (only a ban can close it
+ * to one address). SSH can be closed, but only through "Close SSH" (confirmed,
+ * automatic rollback) — never silently by forwarding its port to a guest.
+ */
+async function firewallRuleConflict(rule: { type: string; protocol: string; hostPort: number; enabled?: boolean }): Promise<string | null> {
+  if (rule.type !== "forward" || rule.enabled === false) return null;
+  if (firewallWebPorts().some((w) => w.port === rule.hostPort && w.protocol === rule.protocol)) {
+    return `Port ${rule.hostPort}/${rule.protocol} is the Virtua web interface: it can never be forwarded to a guest.`;
+  }
+  if (rule.protocol === "tcp" && getBooleanSetting("firewall.protectSsh", true)) {
+    const status = await callRunner<{ sshPorts?: number[] }>("network_firewall_status").catch(() => null);
+    const sshPorts = status?.sshPorts?.length ? status.sshPorts : [22];
+    if (sshPorts.includes(rule.hostPort)) {
+      return `Port ${rule.hostPort}/tcp is the host's SSH. Close SSH first ("Close SSH Port") if you really want to forward it.`;
+    }
+  }
+  return null;
+}
+
 app.post("/api/firewall/rules", async (req, reply) => {
   requireAdmin(req, reply);
   const parsed = FirewallRuleSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const conflict = await firewallRuleConflict(parsed.data);
+  if (conflict) return reply.status(400).send({ error: conflict });
   const ip = getClientIp(req);
   const label = `${parsed.data.protocol}/${parsed.data.hostPort}`;
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "firewall.rule.create", label: `Create firewall rule ${label}`, resourceType: "firewall", resourceName: label, message: parsed.data.description ?? parsed.data.relation ?? label });
@@ -10393,6 +10415,8 @@ app.put("/api/firewall/rules/:id", async (req, reply) => {
   requireAdmin(req, reply);
   const parsed = FirewallRuleSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+  const conflictPut = await firewallRuleConflict(parsed.data);
+  if (conflictPut) return reply.status(400).send({ error: conflictPut });
   const id = parseInt((req.params as { id: string }).id, 10);
   const before = db.prepare("SELECT * FROM firewall_rules WHERE id = ?").get(id) as (FirewallRuleRow & { created_by?: number | null }) | undefined;
   if (!before) return reply.status(404).send({ error: "Rule not found" });

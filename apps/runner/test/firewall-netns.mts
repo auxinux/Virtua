@@ -389,6 +389,19 @@ fs.writeFileSync(stateFile, currentState);
 fakeSshd.kill("SIGKILL");
 await apply(protCfg);
 
+// ── T12: the web interface can never be taken away by a rule ────────────────
+await apply({ ...protCfg, rules: [...protCfg.rules, { key: "rule:12", enabled: true, type: "forward", protocol: "tcp", hostPort: 8441, targetIp: "10.99.1.2", targetPort: 81 }] });
+const st12 = await status();
+check("T12a", "forward rule on the web UI port is never applied (no DNAT on 8441), web UI reachable, warning shown",
+  !/--dport 8441 .*DNAT/.test(sh("iptables -t nat -S")) && reach(V4, 8441) && reach(V6, 8441)
+  && st12.warnings.some((w: string) => w.includes("8441")) && !st12.appliedForwardKeys.includes("virtua:rule:12"));
+await apply({ ...protCfg, rules: [...protCfg.rules, { key: "rule:13", enabled: true, type: "forward", protocol: "tcp", hostPort: 22, targetIp: "10.99.1.2", targetPort: 81 }] });
+check("T12b", "forward rule on SSH while SSH is open is not applied (SSH stays the host's)", !/--dport 22 .*DNAT/.test(sh("iptables -t nat -S")) && reach(V4, 22));
+await apply({ ...protCfg, protectSsh: false, rules: [...protCfg.rules, { key: "rule:13", enabled: true, type: "forward", protocol: "tcp", hostPort: 22, targetIp: "10.99.1.2", targetPort: 81 }] });
+check("T12c", "once SSH is closed by the admin, forwarding 22 to a guest is allowed — the web UI still is not",
+  /--dport 22 .*DNAT/.test(sh("iptables -t nat -S")) && reach(V4, 8441));
+await apply(protCfg);
+
 // ── T10: disabling ──────────────────────────────────────────────────────────
 await apply({ ...withRule, enabled: false });
 const st10 = await status();

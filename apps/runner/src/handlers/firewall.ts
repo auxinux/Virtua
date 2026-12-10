@@ -608,6 +608,19 @@ function iptComment(comment: string): string {
  * When the firewall is disabled the INPUT mirror only keeps the web UI ports
  * (what the old installer guaranteed, minus the unsolicited 80/443/3389).
  */
+/**
+ * A port forward (DNAT) on a port the host itself must answer on would hand
+ * that port to a guest: the web UI ports can NEVER be forwarded (the panel is
+ * the way in on a remote server), SSH only once the admin closed it
+ * explicitly ("Close SSH", confirmed with automatic rollback).
+ */
+export function forwardHijacksAdminPort(cfg: FirewallConfig, rule: FwRule): "web" | "ssh" | null {
+  if (rule.type !== "forward") return null;
+  if (cfg.webPorts.some((w) => w.port === rule.hostPort && w.protocol === rule.protocol)) return "web";
+  if (cfg.protectSsh && rule.protocol === "tcp" && cfg.sshPorts.includes(rule.hostPort)) return "ssh";
+  return null;
+}
+
 export function buildIptablesRestore(cfg: FirewallConfig, family: 4 | 6): string {
   const out: string[] = ["*filter", `:${IPT_INPUT_CHAIN} - [0:0]`];
   const entries = cfg.enabled
@@ -623,7 +636,7 @@ export function buildIptablesRestore(cfg: FirewallConfig, family: 4 | 6): string
 
   if (family === 4 && cfg.enabled) {
     out.push(`:${IPT_FORWARD_CHAIN} - [0:0]`);
-    const forwards = cfg.rules.filter((r) => r.type === "forward" && r.targetIp && r.targetPort);
+    const forwards = cfg.rules.filter((r) => r.type === "forward" && r.targetIp && r.targetPort && !forwardHijacksAdminPort(cfg, r));
     for (const r of forwards) {
       const src = r.sourceCidr ? `-s ${r.sourceCidr} ` : "";
       const c = iptComment(`virtua:${r.key}`);
@@ -1264,6 +1277,14 @@ async function getStatus() {
   const migrationLog = await fs.readFile(MIGRATION_LOG, "utf8").catch(() => "");
 
   const warnings: string[] = [];
+  for (const rule of desired?.enabled ? desired.rules : []) {
+    const hijack = desired ? forwardHijacksAdminPort(desired, rule) : null;
+    if (hijack) {
+      warnings.push(hijack === "web"
+        ? `Port forward ${rule.protocol}/${rule.hostPort} is NOT applied: that port is the Virtua web interface, it can never be forwarded to a guest.`
+        : `Port forward tcp/${rule.hostPort} is NOT applied: that port is the host's SSH. Close SSH first if you really want to forward it.`);
+    }
+  }
   if (!hasNft) warnings.push("nftables (nft) is not installed: the default-deny policy cannot be enforced.");
   if (desired?.enabled && !enforced) warnings.push("The firewall is enabled in Virtua but the default-deny chain is NOT loaded in the kernel.");
   if (desired && !inSync) warnings.push("Kernel rules differ from the Virtua configuration — run Resync.");

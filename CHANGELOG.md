@@ -3,6 +3,19 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.8.19 — 2026-12-10 — L'interface web ne peut jamais être fermée par une règle
+
+- Une redirection de port (« forward ») sur un port de l'interface web
+  (8441, et 443/80 avec HTTPS) n'est jamais appliquée : elle aurait envoyé ce
+  trafic vers une VM et rendu le panneau injoignable. L'API la refuse ; une
+  règle existante reste en base mais n'est pas chargée (avertissement affiché).
+- Une redirection du port SSH est refusée tant que SSH est ouvert : fermer SSH
+  passe uniquement par « Close SSH Port » (confirmation + retour arrière
+  automatique). Une fois SSH fermé, la redirection est permise.
+- Règle résumée : depuis l'administration web on peut fermer SSH, jamais le
+  site ; seul un bannissement peut fermer le site, et seulement pour l'adresse
+  bannie.
+
 ## 0.8.18 — 2026-12-10 — CORRECTIF DE SÉCURITÉ (audit) + accès distant garanti
 
 **Gravité : critique. Mettre à jour tous les hôtes : `apt update && apt upgrade`.**

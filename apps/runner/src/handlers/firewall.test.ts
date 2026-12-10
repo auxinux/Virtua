@@ -3,6 +3,7 @@ import {
   assertAdminAccess,
   buildBootUnit,
   buildIptablesRestore,
+  forwardHijacksAdminPort,
   buildNftScript,
   cidrFamily,
   classifyThirdPartyInputRules,
@@ -440,5 +441,34 @@ describe("SSH guard — bans only on real failed logins", () => {
     t.record({ kind: "accept", ip: "198.51.100.9", port: 9 }, 2, 0);
     for (let i = 0; i < 10; i++) expect(t.record({ kind: "fail", ip: "198.51.100.9", port: 100 + i }, 2, 1000)).toBeNull();
     expect(t.record({ kind: "fail", ip: "203.0.113.5", port: 3 }, 0, 0)).toBeNull();
+  });
+});
+
+describe("the web interface can never be taken away by a rule", () => {
+  const withForward = (hostPort: number, extra: Record<string, unknown> = {}) => normalizeConfig({
+    ...base,
+    webPorts: [...base.webPorts, { key: "admin:https", port: 443, protocol: "tcp", label: "HTTPS" }],
+    rules: [...base.rules, { key: "rule:9", enabled: true, type: "forward", protocol: "tcp", hostPort, targetIp: "192.168.122.20", targetPort: 80 }],
+    ...extra,
+  });
+
+  it("a forward on a web UI port (8441, 443) is never applied", () => {
+    for (const port of [8441, 443]) {
+      const cfg = withForward(port);
+      expect(forwardHijacksAdminPort(cfg, cfg.rules.find((r) => r.key === "rule:9")!)).toBe("web");
+      const v4 = buildIptablesRestore(cfg, 4);
+      expect(v4).not.toMatch(new RegExp(`--dport ${port} .*-j DNAT`));
+      expect(v4).toMatch(/--dport 8080 .*-j DNAT/); // other forwards untouched
+    }
+  });
+
+  it("a forward on SSH is refused while SSH is open, allowed once the admin closed SSH", () => {
+    const open = withForward(22);
+    expect(buildIptablesRestore(open, 4)).not.toMatch(/--dport 22 .*-j DNAT/);
+    const closed = withForward(22, { protectSsh: false });
+    expect(buildIptablesRestore(closed, 4)).toMatch(/--dport 22 .*-j DNAT/);
+    // ...but the web UI stays protected even with SSH closed.
+    const web = withForward(8441, { protectSsh: false });
+    expect(buildIptablesRestore(web, 4)).not.toMatch(/--dport 8441 .*-j DNAT/);
   });
 });
