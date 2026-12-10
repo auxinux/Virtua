@@ -55,6 +55,7 @@ function SetupForm({ vm, busy, onSubmit }: { vm: UnifiedVm; busy: boolean; onSub
       </form>
       <p className="text-xs text-virtua-muted">
         Le mot de passe est rangé dans le trousseau du système (Keychain, Gestionnaire d’identifiants Windows, Secret Service), jamais dans les fichiers de Virtua.
+        Windows voit seulement le dossier <code>VirtuaShare</code> de votre dossier personnel (lecteur <code>\\tsclient\Hote</code>, <code>Mac</code> sur macOS), pas le reste de vos fichiers.
       </p>
     </div>
   );

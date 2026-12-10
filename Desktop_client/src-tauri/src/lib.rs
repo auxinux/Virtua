@@ -5,6 +5,7 @@ mod disposable;
 mod containers;
 mod docker;
 mod engines;
+mod localsock;
 mod netprobe;
 mod firmware;
 use firmware::UefiFirmware;
@@ -959,7 +960,7 @@ fn tail_file(path: &Path, max_bytes: usize) -> Option<String> {
 }
 
 fn qmp_execute(port: u16, execute: &str) -> Result<(), String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
+    let mut stream = localsock::connect(localsock::Channel::Qmp, port, Duration::from_millis(800))
         .map_err(|err| format!("Connexion QMP impossible: {}", err))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(800)))
@@ -985,9 +986,9 @@ fn qmp_execute(port: u16, execute: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The guest agent is reached over a loopback TCP chardev rather than a Unix
-/// socket: QEMU on Windows cannot serve `socket,path=…`, so the previous
-/// implementation silently disabled the agent (and therefore guest IPs) there.
+/// The guest agent is a Unix socket in a private directory on macOS/Linux
+/// and a loopback TCP chardev on Windows, where QEMU cannot serve
+/// `socket,path=…` (see localsock.rs).
 // ── One guest-agent client at a time ───────────────────────────────────────
 // QEMU's chardev socket serves one client and listens with a backlog of 1.
 // The periodic probes (state, IP) and the Unified mode used to connect on
@@ -1021,17 +1022,19 @@ pub(crate) fn qga_lock(port: u16, wait: Duration) -> Option<std::sync::MutexGuar
 
 /// Connect to the agent's chardev, retrying a reset / refused connection
 /// (another client of the single-client socket, or QEMU still starting).
-pub(crate) fn qga_connect(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
+pub(crate) fn qga_connect(port: u16, timeout: Duration) -> std::io::Result<localsock::LocalStream> {
     let mut attempt = 0;
     loop {
-        match TcpStream::connect_timeout(&address, timeout) {
+        match localsock::connect(localsock::Channel::Qga, port, timeout) {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if attempt < 6
                     && matches!(
                         err.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionAborted
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::NotFound
                     ) =>
             {
                 attempt += 1;
@@ -1160,10 +1163,21 @@ fn inventory_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-async fn connect_local_port_with_retry(port: u16) -> Result<tokio::net::TcpStream, String> {
+/// `channel`: a control channel of the VM (VNC: a private Unix socket on
+/// macOS/Linux); `None`: plain loopback TCP (SPICE, password protected).
+async fn connect_local_port_with_retry(
+    channel: Option<localsock::Channel>,
+    port: u16,
+) -> Result<Box<dyn localsock::AsyncStream>, String> {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(8);
     loop {
-        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+        let attempt = match channel {
+            Some(channel) => localsock::connect_async(channel, port).await,
+            None => tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map(|s| Box::new(s) as Box<dyn localsock::AsyncStream>),
+        };
+        match attempt {
             Ok(stream) => return Ok(stream),
             Err(err) if tokio::time::Instant::now() < deadline => {
                 let _ = err;
@@ -1965,6 +1979,75 @@ fn create_tar_gz(archive: &Path, root: &Path, files: &[&str]) -> Result<(), Stri
     Ok(())
 }
 
+/// A template's disk must stand alone. A qcow2 backing file or external data
+/// file is a path of this computer that the VM then reads (and, for a data
+/// file, writes): `backing_file=/home/me/.ssh/id_ed25519` would hand that key
+/// to the guest. Checked on the header itself, and by `qemu-img` when it is
+/// installed.
+fn check_template_disk(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|err| format!("Disque template illisible: {}", err))?;
+    if !meta.is_file() {
+        return Err("Le disque du template n'est pas un fichier ordinaire".to_string());
+    }
+    let mut header = [0_u8; 104];
+    let mut file = fs::File::open(path).map_err(|err| format!("Disque template illisible: {}", err))?;
+    let mut read = 0;
+    while read < header.len() {
+        match file.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) => return Err(format!("Disque template illisible: {}", err)),
+        }
+    }
+    qcow2_header_is_standalone(&header[..read])?;
+
+    if let Some(qemu_img) = find_binary("qemu-img") {
+        let mut command = platform::command(&qemu_img);
+        command.args(["info", "--output=json", "-f", "qcow2"]).arg(path);
+        let raw = platform::output(command, Duration::from_secs(30))
+            .map_err(|err| format!("Disque template refuse par qemu-img: {}", err))?;
+        let info: serde_json::Value = serde_json::from_str(raw.trim())
+            .map_err(|err| format!("Reponse qemu-img illisible: {}", err))?;
+        qemu_img_info_is_standalone(&info)?;
+    }
+    Ok(())
+}
+
+fn qcow2_header_is_standalone(header: &[u8]) -> Result<(), String> {
+    if header.len() < 72 || &header[..4] != b"QFI\xfb" {
+        return Err("Le disque du template n'est pas une image qcow2".to_string());
+    }
+    let be32 = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap_or([0; 4]));
+    let be64 = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
+    let version = be32(4);
+    if be64(8) != 0 || be32(16) != 0 {
+        return Err("Disque template refuse: il depend d'un fichier de base (backing file) externe".to_string());
+    }
+    if version >= 3 {
+        if header.len() < 80 {
+            return Err("Le disque du template n'est pas une image qcow2".to_string());
+        }
+        // Incompatible feature bit 2: external data file.
+        if be64(72) & (1 << 2) != 0 {
+            return Err("Disque template refuse: ses donnees sont dans un fichier externe".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn qemu_img_info_is_standalone(info: &serde_json::Value) -> Result<(), String> {
+    if info.get("format").and_then(|v| v.as_str()) != Some("qcow2") {
+        return Err("Le disque du template n'est pas une image qcow2".to_string());
+    }
+    if info.get("backing-filename").is_some() || info.get("full-backing-filename").is_some() {
+        return Err("Disque template refuse: il depend d'un fichier de base (backing file) externe".to_string());
+    }
+    if info.pointer("/format-specific/data/data-file").is_some() {
+        return Err("Disque template refuse: ses donnees sont dans un fichier externe".to_string());
+    }
+    Ok(())
+}
+
 fn read_template_config(path: &Path) -> Result<std::collections::HashMap<String, String>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("Lecture config.virtua impossible: {}", err))?;
@@ -2395,10 +2478,16 @@ fn import_template_archive(
     let disk_name = template_config
         .get("DISK")
         .ok_or_else(|| "DISK absent dans config.virtua".to_string())?;
+    // A path of the archive only: `DISK=/home/me/.ssh/id_ed25519` (or `../…`)
+    // used to copy any file of this computer into the new VM's disk.
+    if disk_name.is_empty() || !tar_entry_is_safe(Path::new(disk_name)) {
+        return Err(format!("DISK refuse dans config.virtua (chemin hors du template): {}", disk_name));
+    }
     let extracted_disk = extract_root.join(disk_name);
     if !extracted_disk.exists() {
         return Err(format!("Disque template introuvable: {}", disk_name));
     }
+    check_template_disk(&extracted_disk)?;
 
     let mut vms = read_local_vms()?;
     let unique_name = if vms.iter().any(|vm| vm.name.eq_ignore_ascii_case(&name)) {
@@ -3182,7 +3271,7 @@ async fn local_delete_container(id: String) -> Result<(), String> {
 /// port, accepts one-time-token-authenticated WS connections for 45s, and
 /// pipes raw bytes both ways to `port` (VNC, SPICE, ... whatever speaks a
 /// plain TCP protocol on 127.0.0.1). Returns the `ws://` URL to connect to.
-async fn spawn_tcp_ws_relay(port: u16) -> Result<String, String> {
+async fn spawn_tcp_ws_relay(channel: Option<localsock::Channel>, port: u16) -> Result<String, String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|err| err.to_string())?;
@@ -3221,12 +3310,12 @@ async fn spawn_tcp_ws_relay(port: u16) -> Result<String, String> {
                 else {
                     return;
                 };
-                let Ok(tcp) = connect_local_port_with_retry(port).await else {
+                let Ok(tcp) = connect_local_port_with_retry(channel, port).await else {
                     return;
                 };
 
                 let (mut ws_write, mut ws_read) = websocket.split();
-                let (mut tcp_read, mut tcp_write) = tcp.into_split();
+                let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
 
                 let ws_to_tcp = async {
                     while let Some(message) = ws_read.next().await {
@@ -3300,7 +3389,7 @@ async fn running_vm(id: String) -> Result<LocalVm, String> {
 async fn local_console_url(id: String) -> Result<String, String> {
     let vm = running_vm(id).await?;
     let vnc_port = vm.vnc_port.ok_or_else(|| "Cette VM a ete lancee avec l'ancien mode console. Redemarre-la pour utiliser la console integree.".to_string())?;
-    spawn_tcp_ws_relay(vnc_port).await
+    spawn_tcp_ws_relay(Some(localsock::Channel::Vnc), vnc_port).await
 }
 
 #[tauri::command]
@@ -3312,7 +3401,7 @@ async fn local_spice_console_url(id: String) -> Result<serde_json::Value, String
             .unwrap_or_else(|| "SPICE n'est pas actif pour cette VM (redemarre-la).".to_string())
     })?;
     let password = vm.spice_password.clone().unwrap_or_default();
-    let url = spawn_tcp_ws_relay(spice_port).await?;
+    let url = spawn_tcp_ws_relay(None, spice_port).await?;
     Ok(serde_json::json!({ "url": url, "password": password }))
 }
 
@@ -3511,13 +3600,14 @@ async fn local_text_console_url(id: String) -> Result<String, String> {
     Ok(format!("ws://127.0.0.1:{}/{}", proxy_port, token))
 }
 
-/// How the SPICE session is authenticated. `password-secret` is the modern
-/// form; `password=` still exists on older builds, and some Windows packages
-/// ship QEMU without SPICE at all.
+/// How the SPICE session is authenticated: `password-secret` read from a
+/// private file. The inline `password=` form of older builds put the password
+/// on the command line (visible to every account through `ps`): such a QEMU
+/// gets the VNC console instead. Some Windows packages ship QEMU without SPICE
+/// at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpiceMode {
     Secret,
-    Inline,
     Off,
 }
 
@@ -3585,11 +3675,6 @@ fn launch_plans(architecture: &str, gpu_model: &str) -> Vec<LaunchPlan> {
         });
     }
     plans.extend([
-        LaunchPlan {
-            spice: SpiceMode::Inline,
-            note: Some("QEMU ancien: mot de passe SPICE transmis en ligne"),
-            ..base.clone()
-        },
         LaunchPlan {
             audio: false,
             note: Some("audio SPICE indisponible sur cette installation de QEMU"),
@@ -3866,12 +3951,12 @@ fn build_qemu_command(
             .arg(format!("{},tpmdev=virtua-tpm", ports.tpm_device));
     }
 
-    // Guest agent over loopback TCP: identical on macOS, Linux and Windows.
+    // Guest agent: private Unix socket (loopback TCP on Windows), localsock.rs.
     command
         .arg("-chardev")
         .arg(format!(
-            "socket,host=127.0.0.1,port={},server=on,wait=off,id=qga0",
-            ports.qga_port
+            "{},id=qga0",
+            localsock::qemu_chardev(localsock::Channel::Qga, ports.qga_port)?
         ))
         .args([
             "-device",
@@ -3883,27 +3968,24 @@ fn build_qemu_command(
     command
         .arg("-chardev")
         .arg(format!(
-            "socket,host=127.0.0.1,port={},server=on,wait=off,id=virtua-agent",
-            ports.agent_port
+            "{},id=virtua-agent",
+            localsock::qemu_chardev(localsock::Channel::Agent, ports.agent_port)?
         ))
         .arg("-device")
         .arg(format!("virtserialport,chardev=virtua-agent,name={}", agent::PORT_NAME));
 
     match plan.spice {
         SpiceMode::Secret => {
+            // From a 0600 file, not `data=`: the command line is public (`ps`).
+            let secret = localsock::secret_path("spice", ports.spice_port)?;
+            validate_qemu_path(&secret.to_string_lossy(), "secret SPICE")?;
             command.arg("-object").arg(format!(
-                "secret,id=virtua-spice-secret,data={}",
-                ports.spice_password
+                "secret,id=virtua-spice-secret,format=raw,file={}",
+                secret.to_string_lossy()
             ));
             command.arg("-spice").arg(format!(
                 "port={},addr=127.0.0.1,disable-ticketing=off,password-secret=virtua-spice-secret",
                 ports.spice_port
-            ));
-        }
-        SpiceMode::Inline => {
-            command.arg("-spice").arg(format!(
-                "port={},addr=127.0.0.1,disable-ticketing=off,password={}",
-                ports.spice_port, ports.spice_password
             ));
         }
         SpiceMode::Off => {}
@@ -3937,15 +4019,9 @@ fn build_qemu_command(
         .arg("-display")
         .arg("none")
         .arg("-vnc")
-        .arg(format!(
-            "127.0.0.1:{},share=force-shared",
-            ports.vnc_display
-        ))
+        .arg(localsock::qemu_vnc(ports.vnc_display + 5900)?)
         .arg("-qmp")
-        .arg(format!(
-            "tcp:127.0.0.1:{},server=on,wait=off",
-            ports.qmp_port
-        ));
+        .arg(localsock::qemu_qmp(ports.qmp_port)?);
     Ok(command)
 }
 
@@ -3980,8 +4056,7 @@ fn wait_for_qemu(child: &mut std::process::Child, qmp_port: u16) -> Result<(), S
 
 /// True once QEMU's main loop answers on QMP.
 fn qmp_answers(port: u16) -> bool {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(150)) else {
+    let Ok(mut stream) = localsock::connect(localsock::Channel::Qmp, port, Duration::from_millis(150)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
@@ -4332,6 +4407,8 @@ fn start_local_vm(vm: &mut LocalVm, others: &[LocalVm]) -> Result<(), String> {
     let mut accelerated_failure: Option<String> = None;
     let mut spice_unavailable = false;
     let mut failures: Vec<String> = vec![];
+    // Read by QEMU (`-object secret,file=…`), never on its command line.
+    localsock::write_secret(&localsock::secret_path("spice", spice_port)?, &ports.spice_password)?;
 
     for (attempt, plan) in launch_plans(&vm.architecture, &vm.gpu_model).into_iter().enumerate() {
         // Homebrew's QEMU ships without SPICE: once QEMU said so, the other
@@ -5456,8 +5533,10 @@ mod local_mode_tests {
         let plan = launch_plans("amd64", "virtio").remove(0);
         let command = build_qemu_command("qemu", &vm, &ports, &plan).unwrap();
         let logged = loggable_command(&command, &ports.spice_password);
-        assert!(logged.contains("data=***"));
         assert!(!logged.contains(&ports.spice_password));
+        // Not even masked: the password is read from a file.
+        assert!(!command_args(&command).iter().any(|a| a.contains("secret") && a.contains("data=")));
+        assert!(command_args(&command).iter().any(|a| a.starts_with("secret,") && a.contains(",file=")));
     }
 
     #[test]
@@ -5499,6 +5578,41 @@ mod local_mode_tests {
             b"not-really-a-disk"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn qcow2_header(version: u32, backing_offset: u64, incompatible: u64) -> Vec<u8> {
+        let mut header = b"QFI\xfb".to_vec();
+        header.extend(version.to_be_bytes());
+        header.extend(backing_offset.to_be_bytes());
+        header.extend(0_u32.to_be_bytes());
+        header.resize(72, 0);
+        header.extend(incompatible.to_be_bytes());
+        header.resize(104, 0);
+        header
+    }
+
+    #[test]
+    fn template_disks_with_external_files_are_refused() {
+        assert!(qcow2_header_is_standalone(&qcow2_header(3, 0, 0)).is_ok());
+        assert!(qcow2_header_is_standalone(&qcow2_header(2, 0, 0)[..72]).is_ok());
+        assert!(qcow2_header_is_standalone(&qcow2_header(3, 0x1000, 0)).is_err());
+        assert!(qcow2_header_is_standalone(&qcow2_header(3, 0, 1 << 2)).is_err());
+        assert!(qcow2_header_is_standalone(b"not-really-a-disk").is_err());
+        let ok = serde_json::json!({ "format": "qcow2", "virtual-size": 1 });
+        assert!(qemu_img_info_is_standalone(&ok).is_ok());
+        let backing = serde_json::json!({ "format": "qcow2", "backing-filename": "/etc/shadow" });
+        assert!(qemu_img_info_is_standalone(&backing).is_err());
+        let data = serde_json::json!({ "format": "qcow2", "format-specific": { "type": "qcow2", "data": { "data-file": "/dev/sda" } } });
+        assert!(qemu_img_info_is_standalone(&data).is_err());
+        assert!(qemu_img_info_is_standalone(&serde_json::json!({ "format": "raw" })).is_err());
+    }
+
+    #[test]
+    fn a_template_disk_path_stays_in_the_template() {
+        for disk in ["/home/me/.ssh/id_ed25519", "../x.qcow2", "a/../../x.qcow2"] {
+            assert!(!tar_entry_is_safe(Path::new(disk)), "{disk}");
+        }
+        assert!(tar_entry_is_safe(Path::new("disk.qcow2")));
     }
 
     #[test]
