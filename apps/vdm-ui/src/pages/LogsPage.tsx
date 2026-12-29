@@ -62,7 +62,7 @@ export default function LogsPage() {
 
   const clearLogs = async () => {
     if (await confirm({ title: "Vider tout le journal LOGS ?", message: "Cette action est irréversible.", confirmLabel: "Vider" })) {
-      api.delete("/api/vdm/logs").then(() => qc.invalidateQueries({ queryKey: ["vdm-logs"] }));
+      await api.delete("/api/vdm/logs").then(() => qc.invalidateQueries({ queryKey: ["vdm-logs"] })).catch(() => { /* reported in the banner */ });
     }
   };
 
@@ -77,7 +77,7 @@ export default function LogsPage() {
             {" "}Heures affichées en heure locale : <span className="font-mono text-vdm-text">{localTimezoneLabel()}</span> (stockage UTC).
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-1.5 text-xs text-vdm-textMuted cursor-pointer">
             <input type="checkbox" className="rounded" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
             Auto-refresh (15 s)
@@ -114,20 +114,20 @@ export default function LogsPage() {
         ) : entries.length === 0 ? (
           <div className="p-10 text-center">
             <Icon path={ICONS.logs} className="w-10 h-10 text-vdm-textMuted/50 mx-auto" />
-            <p className="mt-2 text-sm text-vdm-textMuted">Aucune entrée — aucun problème détecté pour ces filtres.</p>
+            <p className={`mt-2 text-sm ${logsQuery.isError ? "text-vdm-danger" : "text-vdm-textMuted"}`}>{logsQuery.error?.message ?? "Aucune entrée — aucun problème détecté pour ces filtres."}</p>
           </div>
         ) : (
           entries.map((e) => (
-            <div key={e.id} className="px-4 py-2.5 flex items-start gap-3 hover:bg-vdm-bg/30 transition-colors">
+            <div key={e.id} className="px-3 sm:px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-start gap-x-3 gap-y-1 hover:bg-vdm-bg/30 transition-colors">
               <span className={`mt-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider flex-shrink-0 ${levelBadgeClass(e.level)}`}>
                 {e.level}
               </span>
-              <span className="font-mono text-xs text-vdm-textMuted mt-0.5 flex-shrink-0 w-40">{formatLogTs(e.ts)}</span>
+              <span className="font-mono text-xs text-vdm-textMuted mt-0.5 flex-shrink-0 sm:w-40">{formatLogTs(e.ts)}</span>
               <span className="rounded-md border border-vdm-border px-1.5 py-0.5 text-[10px] font-medium uppercase text-vdm-textMuted flex-shrink-0">{e.category}</span>
               <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium flex-shrink-0 ${e.source === "vdm" ? "border-vdm-accent/40 bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border bg-vdm-bg text-vdm-text"}`}>
                 {e.source === "vdm" ? "VDM" : e.source}
               </span>
-              <span className="text-sm text-vdm-text font-mono break-all min-w-0">{e.message}</span>
+              <span className="text-sm text-vdm-text font-mono break-words [overflow-wrap:anywhere] min-w-0 w-full sm:w-auto">{e.message}</span>
             </div>
           ))
         )}

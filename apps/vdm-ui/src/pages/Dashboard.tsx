@@ -50,6 +50,14 @@ export default function Dashboard() {
     refetchInterval: 5000,
   });
 
+  if (summaryQuery.isError && !summaryQuery.data) {
+    return (
+      <div className="vdm-card p-6 space-y-3">
+        <p className="text-sm text-vdm-danger">{summaryQuery.error.message}</p>
+        <button className="vdm-btn-ghost" onClick={() => void summaryQuery.refetch()}>Try again</button>
+      </div>
+    );
+  }
   const summary = summaryQuery.data;
   const tasks = tasksQuery.data ?? [];
 
@@ -90,23 +98,26 @@ export default function Dashboard() {
           <Link to="/nodes" className="text-xs text-vdm-accent hover:text-vdm-accentHover">Manage →</Link>
         </div>
         {summaryQuery.isLoading ? (
-          <div className="flex flex-wrap gap-3">
-            {[1, 2, 3].map((i) => <div key={i} className="vdm-card p-4 w-72 h-40 animate-pulse bg-vdm-surfaceHover" />)}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+            {[1, 2, 3].map((i) => <div key={i} className="vdm-card p-4 h-40 animate-pulse bg-vdm-surfaceHover" />)}
           </div>
         ) : (
-          <div className="flex flex-wrap gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {(summary?.nodes ?? []).map((item) => {
               const node = item.node;
               const info = item.systemInfo;
               const stats = item.systemStats;
-              const memPct = stats && info ? Math.round(stats.memoryUsedBytes / info.memoryTotal * 100) : 0;
+              const memPct = stats && info?.memoryTotal ? Math.round(stats.memoryUsedBytes / info.memoryTotal * 100) : 0;
               return (
-                <div key={node.name} className="vdm-card p-4 w-72">
+                <div key={node.name} className="vdm-card p-4 min-w-0">
                   <div className="flex items-center gap-2 mb-3">
                     <span className={`status-dot ${node.status === "online" ? "status-online" : "status-offline"}`} />
-                    <span className="font-medium text-vdm-text text-sm">{node.displayName}</span>
+                    <span className="min-w-0 truncate font-medium text-vdm-text text-sm">{node.displayName}</span>
                     <span className={`pill ml-auto ${node.status === "online" ? "pill-green" : "pill-red"}`}>{node.status}</span>
                   </div>
+                  {item.stale && (
+                    <p className="mb-2 text-xs text-vdm-warning">{item.staleSince ? `No answer — last figures from ${new Date(item.staleSince).toLocaleString()}` : "No answer from this node"}</p>
+                  )}
                   {info && (
                     <div className="space-y-1 text-xs text-vdm-textMuted mb-3">
                       <p>{info.hostname} • {info.cpuCores} cores • {formatBytes(info.memoryTotal)}</p>
@@ -134,7 +145,7 @@ export default function Dashboard() {
               );
             })}
             {(summary?.nodes.length ?? 0) === 0 && (
-              <div className="vdm-card p-8 text-center text-vdm-textMuted w-full">
+              <div className="vdm-card p-8 text-center text-vdm-textMuted col-span-full">
                 <p className="text-sm">No nodes registered yet.</p>
                 <Link to="/nodes" className="text-vdm-accent hover:underline text-sm mt-2 inline-block">Add your first node →</Link>
               </div>
@@ -153,18 +164,18 @@ export default function Dashboard() {
           {tasks.length === 0 ? (
             <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">No tasks yet</p>
           ) : tasks.map((task) => (
-            <div key={task.id} className="flex items-center gap-3 px-4 py-3">
+            <div key={task.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
               <span className={`pill ${task.status === "completed" ? "pill-green" : task.status === "failed" ? "pill-red" : task.status === "running" ? "pill-blue" : "pill-gray"}`}>
                 {task.status}
               </span>
-              <span className="text-sm text-vdm-text flex-1 truncate">{task.label}</span>
+              <span className="text-sm text-vdm-text flex-1 min-w-0 truncate">{task.label}</span>
               {task.status === "running" && (
                 <div className="flex items-center gap-1.5 text-xs text-vdm-textMuted">
                   <div className="w-16 progress-bar"><div className="progress-fill" style={{ width: `${task.progress}%` }} /></div>
                   {task.progress}%
                 </div>
               )}
-              {task.error && <span className="text-xs text-vdm-danger truncate max-w-48">{task.error}</span>}
+              {task.error && <span className="text-xs text-vdm-danger truncate max-w-full sm:max-w-48" title={task.error}>{task.error}</span>}
             </div>
           ))}
         </div>

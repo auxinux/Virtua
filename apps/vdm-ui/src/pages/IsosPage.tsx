@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { useSubmit } from "@/hooks/useSubmit";
+import { Modal } from "@/components/ui/Dialogs";
 import { useConfirm } from "@/hooks/useDialog";
 import type { VdmNode, VdmSharedStorage, VdmNodePool } from "@/types/vdm";
 
@@ -101,18 +103,17 @@ function StoragePicker({ node, nodes, storages, value, onChange }: {
 }
 
 // ── Copy modal (target node + storage) ─────────────────────────────────────
-function CopyIsoModal({ open, onClose, iso, nodes, storages, onSubmit }: {
-  open: boolean; onClose: () => void; iso: VdmIso | null; nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (targetNode: string, targetStoragePool: string | undefined, sharedStorageName: string | undefined) => void;
+function CopyIsoModal({ onClose, iso, nodes, storages, onSubmit }: {
+  onClose: () => void; iso: VdmIso; nodes: VdmNode[]; storages: VdmSharedStorage[];
+  onSubmit: (targetNode: string, targetStoragePool: string | undefined, sharedStorageName: string | undefined) => Promise<unknown>;
 }) {
+  const { submit, pending, error } = useSubmit(onClose);
   const [targetNode, setTargetNode] = useState("");
   const [storage, setStorage] = useState<{ kind: "local" | "shared"; pool?: string; shared?: string }>({ kind: "local" });
-  if (!open || !iso) return null;
   const candidates = nodes.filter((n) => n.name !== iso.nodeName && n.status === "online");
   const ready = !!targetNode && (storage.kind === "local" ? !!storage.pool : !!storage.shared);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-md p-5 space-y-4">
+    <Modal open onClose={onClose} closeOnBackdrop={false}>
         <h3 className="text-base font-semibold text-vdm-text">Copy ISO: {iso.filename}</h3>
         <div>
           <label className="vdm-label">Target Node</label>
@@ -123,30 +124,28 @@ function CopyIsoModal({ open, onClose, iso, nodes, storages, onSubmit }: {
           {candidates.length === 0 && <p className="text-xs text-vdm-textMuted mt-1">No other online node available.</p>}
         </div>
         {targetNode && <StoragePicker node={targetNode} nodes={nodes} storages={storages} value={storage} onChange={setStorage} />}
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" disabled={!ready} onClick={() => { if (ready) { onSubmit(targetNode, storage.kind === "local" ? storage.pool : undefined, storage.kind === "shared" ? storage.shared : undefined); onClose(); } }}>Copy</button>
+          <button className="vdm-btn-primary" disabled={!ready || pending} onClick={() => void submit(() => onSubmit(targetNode, storage.kind === "local" ? storage.pool : undefined, storage.kind === "shared" ? storage.shared : undefined))}>{pending ? "Starting…" : "Copy"}</button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
 // ── Upload modal (file) ─────────────────────────────────────────────────────
-function UploadModal({ open, onClose, nodes, storages, onSubmit }: {
-  open: boolean; onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
+function UploadModal({ onClose, nodes, storages, onSubmit }: {
+  onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
   onSubmit: (node: string, file: File, type: string, storagePool: string | undefined) => void;
 }) {
   const [node, setNode] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [type, setType] = useState("iso");
   const [storage, setStorage] = useState<{ kind: "local" | "shared"; pool?: string; shared?: string }>({ kind: "local" });
-  if (!open) return null;
   const online = nodes.filter((n) => n.status === "online");
   const ready = !!node && !!file && (storage.kind === "local" ? !!storage.pool : !!storage.shared);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-md p-5 space-y-4">
+    <Modal open onClose={onClose} closeOnBackdrop={false}>
         <h3 className="text-base font-semibold text-vdm-text">Upload file</h3>
         <div>
           <label className="vdm-label">Target Node</label>
@@ -173,27 +172,25 @@ function UploadModal({ open, onClose, nodes, storages, onSubmit }: {
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
           <button className="vdm-btn-primary" disabled={!ready} onClick={() => { if (ready && file) { onSubmit(node, file, type, storage.kind === "local" ? storage.pool : storage.shared); onClose(); } }}>Upload</button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
 // ── Download-from-URL modal ─────────────────────────────────────────────────
-function UrlModal({ open, onClose, nodes, storages, onSubmit }: {
-  open: boolean; onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (node: string, url: string, displayName: string, type: string, storagePool: string | undefined) => void;
+function UrlModal({ onClose, nodes, storages, onSubmit }: {
+  onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
+  onSubmit: (node: string, url: string, displayName: string, type: string, storagePool: string | undefined) => Promise<unknown>;
 }) {
+  const { submit, pending, error } = useSubmit(onClose);
   const [node, setNode] = useState("");
   const [url, setUrl] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [type, setType] = useState("iso");
   const [storage, setStorage] = useState<{ kind: "local" | "shared"; pool?: string; shared?: string }>({ kind: "local" });
-  if (!open) return null;
   const online = nodes.filter((n) => n.status === "online");
   const ready = !!node && !!url.trim() && (storage.kind === "local" ? !!storage.pool : !!storage.shared);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-md p-5 space-y-4">
+    <Modal open onClose={onClose} closeOnBackdrop={false}>
         <h3 className="text-base font-semibold text-vdm-text">Download from URL</h3>
         <div>
           <label className="vdm-label">Target Node</label>
@@ -220,29 +217,28 @@ function UrlModal({ open, onClose, nodes, storages, onSubmit }: {
           <input className="vdm-input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="my-image.iso" />
         </div>
         {node && <StoragePicker node={node} nodes={nodes} storages={storages} value={storage} onChange={setStorage} />}
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" disabled={!ready} onClick={() => { if (ready) { onSubmit(node, url.trim(), displayName.trim(), type, storage.kind === "local" ? storage.pool : storage.shared); onClose(); } }}>Download</button>
+          <button className="vdm-btn-primary" disabled={!ready || pending} onClick={() => void submit(() => onSubmit(node, url.trim(), displayName.trim(), type, storage.kind === "local" ? storage.pool : storage.shared))}>{pending ? "Starting…" : "Download"}</button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
 // ── Depot modal (catalogue) ─────────────────────────────────────────────────
-function DepotModal({ open, onClose, nodes, storages, onSubmit }: {
-  open: boolean; onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (node: string, id: string, storagePool: string | undefined) => void;
+function DepotModal({ onClose, nodes, storages, onSubmit }: {
+  onClose: () => void; nodes: VdmNode[]; storages: VdmSharedStorage[];
+  onSubmit: (node: string, id: string, storagePool: string | undefined) => Promise<unknown>;
 }) {
+  const { submit, pending, error } = useSubmit(onClose);
   const [node, setNode] = useState("");
   const [storage, setStorage] = useState<{ kind: "local" | "shared"; pool?: string; shared?: string }>({ kind: "local" });
   const depotQuery = useQuery<{ base: string; items: DepotItem[] }>({ queryKey: ["vdm-depot"], queryFn: () => api.get("/api/vdm/templates/depot") });
-  if (!open) return null;
   const online = nodes.filter((n) => n.status === "online");
   const items = depotQuery.data?.items ?? [];
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-2xl p-5 space-y-4 max-h-[85vh] overflow-y-auto">
+    <Modal open onClose={onClose} maxWidth="max-w-2xl">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-semibold text-vdm-text">Catalogue (depot)</h3>
           <button className="vdm-btn-ghost text-xs" onClick={onClose}><Icon path={ICONS.close} className="w-3.5 h-3.5" /></button>
@@ -255,11 +251,12 @@ function DepotModal({ open, onClose, nodes, storages, onSubmit }: {
           </select>
         </div>
         {node && <StoragePicker node={node} nodes={nodes} storages={storages} value={storage} onChange={setStorage} />}
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="vdm-card divide-y divide-vdm-border/50 max-h-80 overflow-y-auto">
           {depotQuery.isLoading ? (
             <div className="p-6 flex justify-center"><div className="w-5 h-5 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>
           ) : items.length === 0 ? (
-            <p className="p-6 text-center text-sm text-vdm-textMuted">No depot items available.</p>
+            <p className="p-6 text-center text-sm text-vdm-textMuted">{depotQuery.error?.message ?? "No depot items available."}</p>
           ) : items.map((item) => (
             <div key={item.id} className="flex items-center gap-3 px-3 py-2">
               <Icon path={item.type === "iso" ? ICONS.iso : ICONS.catalog} className="w-4 h-4 text-vdm-accent flex-shrink-0" />
@@ -267,16 +264,27 @@ function DepotModal({ open, onClose, nodes, storages, onSubmit }: {
                 <p className="text-sm text-vdm-text truncate">{item.name}</p>
                 <p className="text-xs text-vdm-textMuted">{item.type} · {item.arch}{item.sizeBytes ? ` · ${formatBytes(item.sizeBytes)}` : ""}</p>
               </div>
-              <button className="vdm-btn-primary text-xs" disabled={!node || item.alreadyImported || (storage.kind === "local" ? !storage.pool : !storage.shared)}
-                onClick={() => { if (node) { onSubmit(node, item.id, storage.kind === "local" ? storage.pool : storage.shared); onClose(); } }}>
+              <button className="vdm-btn-primary text-xs" disabled={pending || !node || item.alreadyImported || (storage.kind === "local" ? !storage.pool : !storage.shared)}
+                onClick={() => void submit(() => onSubmit(node, item.id, storage.kind === "local" ? storage.pool : storage.shared))}>
                 {item.alreadyImported ? "Imported" : "Import"}
               </button>
             </div>
           ))}
         </div>
-      </div>
-    </div>
+    </Modal>
   );
+}
+
+/**
+ * The fields go before the file: the VDM reads them when the file starts, and
+ * what followed it was ignored (any upload became an ISO in the default pool).
+ */
+export function uploadForm(p: { file: File; type: string; storagePool?: string }): FormData {
+  const form = new FormData();
+  form.append("type", p.type);
+  if (p.storagePool) form.append("storagePool", p.storagePool);
+  form.append("file", p.file);
+  return form;
 }
 
 export default function IsosPage() {
@@ -299,16 +307,23 @@ export default function IsosPage() {
     mutationFn: (p: { sourceNode: string; filename: string; targetNode: string; targetStoragePool?: string; sharedStorageName?: string; type?: string }) => api.post("/api/vdm/isos/copy", p),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); navigate("/tasks"); },
   });
+  const [uploadPercent, setUploadPercent] = useState(0);
+  const uploadAbort = useRef<AbortController | null>(null);
   const uploadMut = useMutation({
     mutationFn: (p: { node: string; file: File; type: string; storagePool: string | undefined }) => {
-      const form = new FormData();
-      form.append("file", p.file);
-      form.append("type", p.type);
-      if (p.storagePool) form.append("storagePool", p.storagePool);
-      return api.upload(`/api/vdm/nodes/${encodeURIComponent(p.node)}/storage/isos/upload`, form);
+      setUploadPercent(0);
+      uploadAbort.current = new AbortController();
+      return api.upload(`/api/vdm/nodes/${encodeURIComponent(p.node)}/storage/isos/upload`, uploadForm(p), { onProgress: setUploadPercent, signal: uploadAbort.current.signal });
     },
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); navigate("/tasks"); },
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); void qc.invalidateQueries({ queryKey: ["vdm-isos"] }); },
   });
+  // Closing the tab cuts the upload; leaving the page through the menu does not.
+  useEffect(() => {
+    if (!uploadMut.isPending) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [uploadMut.isPending]);
   const urlMut = useMutation({
     mutationFn: (p: { node: string; url: string; displayName: string; type: string; storagePool: string | undefined }) =>
       api.post(`/api/vdm/nodes/${encodeURIComponent(p.node)}/storage/isos/from-url`, p),
@@ -341,10 +356,10 @@ export default function IsosPage() {
           <p className="text-sm text-vdm-textMuted">{isos.length} file{isos.length !== 1 ? "s" : ""} across all nodes</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <input className="vdm-input w-48" placeholder="Search…" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <input type="search" aria-label="Search" className="vdm-input w-full sm:w-48" placeholder="Search…" value={search} onChange={(e) => setSearch(e.target.value)} />
           {isAdmin && (
             <>
-              <button className="vdm-btn-primary text-xs inline-flex items-center gap-1" onClick={() => setShowUpload(true)}>
+              <button className="vdm-btn-primary text-xs inline-flex items-center gap-1" disabled={uploadMut.isPending} onClick={() => setShowUpload(true)}>
                 <Icon path={ICONS.upload} className="w-3.5 h-3.5" />Upload
               </button>
               <button className="vdm-btn-ghost text-xs inline-flex items-center gap-1" onClick={() => setShowUrl(true)}>
@@ -358,8 +373,30 @@ export default function IsosPage() {
         </div>
       </div>
 
+      {(uploadMut.isPending || uploadMut.isError || uploadMut.isSuccess) && uploadMut.variables && (
+        <div className="vdm-card p-3 space-y-2" role="status">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span className="min-w-0 break-all text-vdm-text">
+              {uploadMut.isPending ? "Uploading" : uploadMut.isError ? "Not uploaded:" : "Sent:"} <span className="font-mono text-xs">{uploadMut.variables.file.name}</span> → {uploadMut.variables.node}
+            </span>
+            {uploadMut.isPending
+              ? <button className="vdm-btn-ghost text-xs" onClick={() => uploadAbort.current?.abort()}>Cancel</button>
+              : <button className="vdm-btn-ghost text-xs" onClick={() => uploadMut.reset()}>Dismiss</button>}
+          </div>
+          {uploadMut.isPending && (
+            <div className="flex items-center gap-3 text-xs text-vdm-textMuted">
+              <div className="progress-bar" role="progressbar" aria-valuenow={uploadPercent} aria-valuemin={0} aria-valuemax={100}><div className="progress-fill" style={{ width: `${uploadPercent}%` }} /></div>
+              <span className="tabular-nums">{uploadPercent}%</span>
+            </div>
+          )}
+          {uploadMut.isPending && <p className="text-xs text-vdm-textMuted">Keep this tab open until the end.</p>}
+          {uploadMut.isError && <p className="text-xs text-vdm-danger">{uploadMut.error.message}</p>}
+          {uploadMut.isSuccess && <p className="text-xs text-vdm-textMuted">The VDM hands it to the node; follow it in Tasks.</p>}
+        </div>
+      )}
+
       {/* Tabs: ISO / Template LXC / Docker image (mirrors Virtua's view) */}
-      <div className="flex gap-1 border-b border-vdm-border">
+      <div className="vdm-tabs">
         {([
           { id: "iso", label: "ISO" },
           { id: "floppy", label: "Disquette" },
@@ -380,24 +417,24 @@ export default function IsosPage() {
         {isosQuery.isLoading ? (
           <div className="p-10 flex justify-center"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>
         ) : filtered.length === 0 ? (
-          <div className="p-10 text-center text-sm text-vdm-textMuted">No files found.</div>
+          <div className="p-10 text-center text-sm text-vdm-textMuted">{isosQuery.error?.message ?? "No files found."}</div>
         ) : (
-          <table className="vdm-table">
+          <table className="vdm-table vdm-table-stack">
             <thead><tr><th>Name</th><th>Type</th><th>Node</th><th>Size</th><th>Storage</th><th></th></tr></thead>
             <tbody>
               {filtered.map((iso) => (
-                <tr key={`${iso.nodeName}:${iso.filename}`} className="hover:bg-vdm-bg/40">
-                  <td>
-                    <div className="flex items-center gap-2">
+                <tr key={`${iso.nodeName}:${iso.storagePool ?? ""}:${iso.filename}`} className="hover:bg-vdm-bg/40">
+                  <td data-cell="title">
+                    <div className="flex items-center gap-2 min-w-0">
                       <Icon path={iso.type === "floppy" ? ICONS.floppy : ICONS.iso} className={`w-4 h-4 ${iso.type === "floppy" ? "text-vdm-warning" : "text-vdm-accent"}`} />
-                      <span className="font-mono text-xs text-vdm-text truncate max-w-56" title={iso.filename}>{iso.filename}</span>
+                      <span className="font-mono text-xs text-vdm-text sm:truncate sm:max-w-56 max-sm:break-all" title={iso.filename}>{iso.filename}</span>
                     </div>
                   </td>
-                  <td><span className="pill-gray text-[10px]">{iso.type ?? "iso"}</span></td>
-                  <td className="text-sm text-vdm-textMuted">{iso.nodeDisplayName}</td>
-                  <td className="text-xs text-vdm-textMuted">{formatBytes(iso.sizeBytes)}</td>
-                  <td className="text-xs text-vdm-textMuted">{iso.storagePool ?? "local"}</td>
-                  <td className="text-right space-x-2 whitespace-nowrap">
+                  <td data-label="Type"><span className="pill-gray text-[10px]">{iso.type ?? "iso"}</span></td>
+                  <td data-label="Node" className="text-sm text-vdm-textMuted">{iso.nodeDisplayName}</td>
+                  <td data-label="Size" className="text-xs text-vdm-textMuted">{formatBytes(iso.sizeBytes)}</td>
+                  <td data-label="Storage" className="text-xs text-vdm-textMuted">{iso.storagePool ?? "local"}</td>
+                  <td data-cell="actions" className="sm:text-right sm:space-x-2 whitespace-nowrap max-sm:flex-wrap">
                     <a className="vdm-btn-ghost text-xs inline-flex items-center gap-1" href={downloadUrl(iso)}>
                       <Icon path={ICONS.download} className="w-3.5 h-3.5" />Download
                     </a>
@@ -407,7 +444,7 @@ export default function IsosPage() {
                           <Icon path={ICONS.copy} className="w-3.5 h-3.5" />Copy…
                         </button>
                         <button className="vdm-btn-danger text-xs inline-flex items-center gap-1" onClick={async () => {
-                          if (await confirm({ title: `Delete ${iso.filename}?`, message: "This file will be permanently removed from the node.", confirmLabel: "Delete" })) {
+                          if (await confirm({ title: `Delete ${iso.filename}?`, message: `This file is permanently removed from node ${iso.nodeDisplayName}.`, confirmLabel: "Delete" })) {
                             deleteMut.mutate({ node: iso.nodeName, filename: iso.filename, type: iso.type ?? "iso" });
                           }
                         }}>
@@ -423,18 +460,19 @@ export default function IsosPage() {
         )}
       </div>
 
-      <CopyIsoModal open={!!copyTarget} iso={copyTarget} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
+      {/* Mounted while open only: each one starts empty, and the catalogue is only fetched when asked for. */}
+      {copyTarget && <CopyIsoModal key={`${copyTarget.nodeName}:${copyTarget.filename}`} iso={copyTarget} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
         onClose={() => setCopyTarget(null)}
-        onSubmit={(t, p, s) => copyTarget && copyMut.mutate({ sourceNode: copyTarget.nodeName, filename: copyTarget.filename, targetNode: t, targetStoragePool: p, sharedStorageName: s, type: copyTarget.type ?? "iso" })} />
-      <UploadModal open={showUpload} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
+        onSubmit={(t, p, s) => copyMut.mutateAsync({ sourceNode: copyTarget.nodeName, filename: copyTarget.filename, targetNode: t, targetStoragePool: p, sharedStorageName: s, type: copyTarget.type ?? "iso" })} />}
+      {showUpload && <UploadModal nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
         onClose={() => setShowUpload(false)}
-        onSubmit={(n, f, t, s) => uploadMut.mutate({ node: n, file: f, type: t, storagePool: s })} />
-      <UrlModal open={showUrl} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
+        onSubmit={(n, f, t, s) => uploadMut.mutate({ node: n, file: f, type: t, storagePool: s })} />}
+      {showUrl && <UrlModal nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
         onClose={() => setShowUrl(false)}
-        onSubmit={(n, u, d, t, s) => urlMut.mutate({ node: n, url: u, displayName: d, type: t, storagePool: s })} />
-      <DepotModal open={showDepot} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
+        onSubmit={(n, u, d, t, s) => urlMut.mutateAsync({ node: n, url: u, displayName: d, type: t, storagePool: s })} />}
+      {showDepot && <DepotModal nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
         onClose={() => setShowDepot(false)}
-        onSubmit={(n, id, s) => depotMut.mutate({ node: n, id, storagePool: s })} />
+        onSubmit={(n, id, s) => depotMut.mutateAsync({ node: n, id, storagePool: s })} />}
       {confirmDialog}
     </div>
   );

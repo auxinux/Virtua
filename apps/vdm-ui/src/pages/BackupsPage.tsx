@@ -1,7 +1,10 @@
 import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { useSubmit } from "@/hooks/useSubmit";
+import { Modal } from "@/components/ui/Dialogs";
 import { useConfirm } from "@/hooks/useDialog";
 import PbsSection from "@/components/PbsSection";
 import type { VdmBackupItem, VdmBackupJob, VdmBackupRepository, VdmNode } from "@/types/vdm";
@@ -36,63 +39,69 @@ function StatusBadge({ status }: { status: string }) {
   return <span className={cls}>{status}</span>;
 }
 
-function RestoreModal({ item, nodes, onClose, onRestore, isPending }: {
-  item: VdmBackupItem | null;
+function RestoreModal({ item, nodes, onClose, onRestore }: {
+  item: VdmBackupItem;
   nodes: VdmNode[];
   onClose: () => void;
-  onRestore: (targetNode: string, name: string) => void;
-  isPending: boolean;
+  onRestore: (targetNode: string, name: string) => Promise<unknown>;
 }) {
+  const { submit, pending, error } = useSubmit(onClose);
+  const online = nodes.filter((n) => n.status === "online");
   const [targetNode, setTargetNode] = useState("");
-  const [name, setName] = useState("");
-  if (!item) return null;
-  const defaultNode = nodes.find((n) => n.name === item.sourceNode)?.name ?? nodes[0]?.name ?? "";
-  const resolved = targetNode || defaultNode;
+  const [name, setName] = useState(item.resourceName);
+  const resolved = targetNode || (online.find((n) => n.name === item.sourceNode) ?? online[0])?.name || "";
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div className="vdm-card w-full max-w-md p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
+    <Modal open onClose={onClose} maxWidth="max-w-md">
         <h3 className="text-base font-semibold text-vdm-text">Restore backup</h3>
         <p className="text-xs text-vdm-textMuted break-all font-mono">{item.filename}</p>
         <div>
           <label className="vdm-label">Target node</label>
           <select className="vdm-input" value={resolved} onChange={(e) => setTargetNode(e.target.value)}>
-            {nodes.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
+            {online.length === 0 && <option value="">No online node</option>}
+            {online.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
           </select>
         </div>
         <div>
           <label className="vdm-label">Restored resource name</label>
-          <input className="vdm-input font-mono" value={name || item.resourceName} onChange={(e) => setName(e.target.value)} />
+          <input className="vdm-input font-mono" value={name} onChange={(e) => setName(e.target.value)} />
         </div>
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" disabled={isPending} onClick={() => onRestore(resolved, name || item.resourceName)}>
-            {isPending ? "Restoring…" : "Restore"}
+          <button className="vdm-btn-primary" disabled={pending || !resolved || !name.trim()} onClick={() => void submit(() => onRestore(resolved, name.trim()))}>
+            {pending ? "Starting…" : "Restore"}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
-function AddJobModal({ open, repositories, nodes, onClose, onAdd, isPending }: {
-  open: boolean;
+function AddJobModal({ repositories, nodes, onClose, onAdd }: {
   repositories: VdmBackupRepository[];
   nodes: VdmNode[];
   onClose: () => void;
-  onAdd: (data: { name: string; repositoryId: number; resourceType: string; resourceName: string; sourceNode: string; intervalMinutes: number }) => void;
-  isPending: boolean;
+  onAdd: (data: { name: string; repositoryId: number; resourceType: string; resourceName: string; sourceNode: string; intervalMinutes: number }) => Promise<unknown>;
 }) {
+  const { submit, pending, error } = useSubmit(onClose);
   const [form, setForm] = useState({ name: "", repositoryId: "", resourceType: "vm", resourceName: "", sourceNode: "", intervalMinutes: "1440" });
-  if (!open) return null;
+  // Suggests the guests of the chosen node: a mistyped name was only found out by
+  // the job failing every night.
+  const guestPath = form.resourceType === "vm" ? "vms" : "lxc";
+  const guests = useQuery<Array<{ name: string }>>({
+    queryKey: [`vdm-${guestPath}`, form.sourceNode],
+    queryFn: () => api.get(`/api/vdm/${guestPath}?node=${encodeURIComponent(form.sourceNode)}`),
+    enabled: !!form.sourceNode,
+  });
+  const names = (guests.data ?? []).map((g) => g.name);
+  const unknownGuest = guests.isSuccess && !!form.resourceName && !names.includes(form.resourceName);
   const onlineNodes = nodes.filter((n) => n.status === "online");
   const set = (k: string, v: string) => setForm((f) => ({ ...f, [k]: v }));
   const canSubmit = form.name && form.repositoryId && form.resourceName && form.sourceNode;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div className="vdm-card w-full max-w-lg p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
+    <Modal open onClose={onClose} maxWidth="max-w-lg" closeOnBackdrop={false}>
         <h3 className="text-base font-semibold text-vdm-text">New backup schedule</h3>
-        <div className="grid grid-cols-2 gap-3">
-          <div className="col-span-2"><label className="vdm-label">Job name</label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="sm:col-span-2"><label className="vdm-label">Job name</label>
             <input className="vdm-input" placeholder="nightly-web" value={form.name} onChange={(e) => set("name", e.target.value)} /></div>
           <div><label className="vdm-label">Repository</label>
             <select className="vdm-input" value={form.repositoryId} onChange={(e) => set("repositoryId", e.target.value)}>
@@ -109,26 +118,29 @@ function AddJobModal({ open, repositories, nodes, onClose, onAdd, isPending }: {
               <option value="vm">VM</option><option value="lxc">LXC</option>
             </select></div>
           <div><label className="vdm-label">Resource name</label>
-            <input className="vdm-input font-mono" placeholder="my-vm" value={form.resourceName} onChange={(e) => set("resourceName", e.target.value)} /></div>
-          <div className="col-span-2"><label className="vdm-label">Frequency</label>
+            <input className="vdm-input font-mono" placeholder="my-vm" list="vdm-job-guests" value={form.resourceName} onChange={(e) => set("resourceName", e.target.value)} />
+            <datalist id="vdm-job-guests">{names.map((n) => <option key={n} value={n} />)}</datalist>
+            {unknownGuest && <p className="mt-1 text-xs text-vdm-warning">Not found on this node.</p>}</div>
+          <div className="sm:col-span-2"><label className="vdm-label">Frequency</label>
             <select className="vdm-input" value={form.intervalMinutes} onChange={(e) => set("intervalMinutes", e.target.value)}>
               <option value="60">Hourly</option><option value="1440">Daily</option><option value="10080">Weekly</option>
             </select></div>
         </div>
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" disabled={!canSubmit || isPending} onClick={() => onAdd({ ...form, repositoryId: Number(form.repositoryId), intervalMinutes: Number(form.intervalMinutes) })}>
-            {isPending ? "Adding…" : "Add schedule"}
+          <button className="vdm-btn-primary" disabled={!canSubmit || pending} onClick={() => void submit(() => onAdd({ ...form, repositoryId: Number(form.repositoryId), intervalMinutes: Number(form.intervalMinutes) }))}>
+            {pending ? "Adding…" : "Add schedule"}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
 export default function BackupsPage() {
   const { isAdmin } = useVdmAuth();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -148,11 +160,11 @@ export default function BackupsPage() {
   const restore = useMutation({
     mutationFn: ({ id, targetNode, name }: { id: string; targetNode: string; name: string }) =>
       api.post(`/api/vdm/backups/${encodeURIComponent(id)}/restore`, { targetNode, name }),
-    onSuccess: () => { setRestoreTarget(null); queryClient.invalidateQueries({ queryKey: ["vdm-tasks"] }); },
+    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ["vdm-tasks"] }); navigate("/tasks"); },
   });
   const createJob = useMutation({
     mutationFn: (data: { name: string; repositoryId: number; resourceType: string; resourceName: string; sourceNode: string; intervalMinutes: number }) => api.post("/api/vdm/backup-jobs", data),
-    onSuccess: () => { setShowAddJob(false); queryClient.invalidateQueries({ queryKey: ["vdm-backup-jobs"] }); },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["vdm-backup-jobs"] }),
   });
   const deleteJob = useMutation({ mutationFn: (id: string) => api.delete(`/api/vdm/backup-jobs/${encodeURIComponent(id)}`), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["vdm-backup-jobs"] }) });
   const deleteBackup = useMutation({ mutationFn: (id: string) => api.delete(`/api/vdm/backups/${encodeURIComponent(id)}`), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["vdm-backups"] }) });
@@ -171,13 +183,9 @@ export default function BackupsPage() {
   const availableCount = filtered.filter((i) => i.status === "available").length;
   const uniqueResources = new Set(filtered.map((i) => `${i.resourceType}:${i.resourceName}`)).size;
 
-  function onAddJob(data: { name: string; repositoryId: number; resourceType: string; resourceName: string; sourceNode: string; intervalMinutes: number }) {
-    createJob.mutate(data);
-  }
-
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold text-vdm-text">Backups</h1>
           <p className="text-sm text-vdm-textMuted">Catalog, verification and cross-node restore</p>
@@ -190,7 +198,7 @@ export default function BackupsPage() {
       </div>
 
       {/* Metrics */}
-      <div className="grid gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="vdm-card p-3"><div className="text-xs text-vdm-textMuted">Total backups</div><div className="text-xl font-semibold text-vdm-text">{filtered.length}</div></div>
         <div className="vdm-card p-3"><div className="text-xs text-vdm-textMuted">Total size</div><div className="text-xl font-semibold text-vdm-text">{bytes(totalBytes)}</div></div>
         <div className="vdm-card p-3"><div className="text-xs text-vdm-textMuted">Available</div><div className="text-xl font-semibold text-vdm-success">{availableCount}/{filtered.length}</div></div>
@@ -218,11 +226,11 @@ export default function BackupsPage() {
 
       {/* Filters */}
       <div className="flex gap-2 flex-wrap">
-        <input className="vdm-input w-48" placeholder="Search resource or file…" value={search} onChange={(e) => setSearch(e.target.value)} />
-        <select className="vdm-input w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+        <input type="search" aria-label="Search" className="vdm-input w-full sm:w-48" placeholder="Search resource or file…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select aria-label="Status" className="vdm-input w-36 flex-1 sm:flex-none" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           <option value="all">All status</option><option value="available">Available</option><option value="missing">Missing</option><option value="deleted">Deleted</option>
         </select>
-        <select className="vdm-input w-32" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+        <select aria-label="Type" className="vdm-input w-32 flex-1 sm:flex-none" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
           <option value="all">All types</option><option value="vm">VM</option><option value="lxc">LXC</option>
         </select>
       </div>
@@ -234,12 +242,14 @@ export default function BackupsPage() {
           {(jobs.data ?? []).length === 0 ? (
             <div className="px-4 py-4 text-sm text-vdm-textMuted">No backup schedules yet. Create one to automate backups.</div>
           ) : (jobs.data ?? []).map((job) => (
-            <div key={job.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
+            <div key={job.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-sm">
               <span className="font-medium flex-1">{job.name}</span>
               <span className="pill-gray uppercase">{job.resourceType}</span>
               <span className="text-vdm-textMuted">{job.resourceName} · {job.sourceNode}</span>
               <span className="text-xs text-vdm-textMuted">next {job.nextRunAt ? new Date(job.nextRunAt).toLocaleString() : "—"}</span>
-              {isAdmin && <button className="vdm-btn-danger text-xs" onClick={() => deleteJob.mutate(job.id)}>Delete</button>}
+              {isAdmin && <button className="vdm-btn-danger text-xs" disabled={deleteJob.isPending} onClick={async () => {
+                if (await confirm({ title: `Delete schedule ${job.name}?`, message: `${job.resourceName} on ${job.sourceNode} is no longer backed up by it. Existing backups are kept.`, confirmLabel: "Delete" })) deleteJob.mutate(job.id);
+              }}>Delete</button>}
             </div>
           ))}
         </div>
@@ -247,26 +257,26 @@ export default function BackupsPage() {
 
       {/* Backups table */}
       <div className="vdm-card overflow-x-auto">
-        <table className="vdm-table">
+        <table className="vdm-table vdm-table-stack">
           <thead><tr><th>Resource</th><th>Node</th><th>Repository</th><th>File</th><th>Size</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead>
           <tbody>
             {backups.isLoading ? (
               <tr><td colSpan={8} className="text-center py-8"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin mx-auto" /></td></tr>
             ) : filtered.length === 0 ? (
-              <tr><td colSpan={8} className="py-8 text-center text-vdm-textMuted">No backups match the current filters</td></tr>
+              <tr><td colSpan={8} className="py-8 text-center text-vdm-textMuted">{backups.error?.message ?? "No backups match the current filters"}</td></tr>
             ) : filtered.map((item) => (
               <tr key={item.id}>
-                <td><span className="pill-gray uppercase mr-2">{item.resourceType}</span>{item.resourceName}</td>
-                <td>{item.sourceNode}</td>
-                <td>{repositoryById.get(item.repositoryId)?.displayName ?? item.repositoryId}</td>
-                <td className="font-mono text-xs max-w-56 truncate" title={item.filename}>{item.filename}</td>
-                <td>{bytes(item.sizeBytes)}</td>
-                <td><StatusBadge status={item.status} />{item.verifiedAt && <div className="text-[10px] text-vdm-success">✓ verified</div>}</td>
-                <td className="text-xs whitespace-nowrap">{new Date(item.createdAt).toLocaleString()}</td>
-                <td className="space-x-2 whitespace-nowrap">
-                  {isAdmin && <button className="vdm-btn-ghost text-xs" onClick={() => verify.mutate(item.id)}>Verify</button>}
+                <td data-cell="title"><span className="pill-gray uppercase mr-2">{item.resourceType}</span>{item.resourceName}</td>
+                <td data-label="Node">{item.sourceNode}</td>
+                <td data-label="Repository">{repositoryById.get(item.repositoryId)?.displayName ?? item.repositoryId}</td>
+                <td data-label="File" className="font-mono text-xs sm:max-w-56 sm:truncate max-sm:break-all" title={item.filename}>{item.filename}</td>
+                <td data-label="Size">{bytes(item.sizeBytes)}</td>
+                <td data-label="Status"><StatusBadge status={item.status} />{item.verifiedAt && <div className="text-[10px] text-vdm-success">✓ verified</div>}</td>
+                <td data-label="Created" className="text-xs whitespace-nowrap">{new Date(item.createdAt).toLocaleString()}</td>
+                <td data-cell="actions" className="space-x-2 whitespace-nowrap">
+                  {isAdmin && <button className="vdm-btn-ghost text-xs" disabled={verify.isPending && verify.variables === item.id} onClick={() => verify.mutate(item.id)}>{verify.isPending && verify.variables === item.id ? "Verifying…" : "Verify"}</button>}
                   {isAdmin && item.status === "available" && <button className="vdm-btn-primary text-xs" onClick={() => setRestoreTarget(item)}>Restore</button>}
-                  {isAdmin && <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete backup ${item.filename}?`, message: "This backup will be permanently removed.", confirmLabel: "Delete" })) deleteBackup.mutate(item.id); }}>Delete</button>}
+                  {isAdmin && <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete backup ${item.filename}?`, message: `The backup of ${item.resourceName} from ${new Date(item.createdAt).toLocaleString()} is permanently removed.`, confirmLabel: "Delete" })) deleteBackup.mutate(item.id); }}>Delete</button>}
                 </td>
               </tr>
             ))}
@@ -274,25 +284,28 @@ export default function BackupsPage() {
         </table>
       </div>
 
-      {(verify.error || restore.error) && <p className="text-sm text-vdm-danger">{(verify.error ?? restore.error)?.message}</p>}
+      {verify.error && <p className="text-sm text-vdm-danger">{verify.error.message}</p>}
 
       {isAdmin && <PbsSection nodes={nodes.data ?? []} />}
 
-      <RestoreModal
-        item={restoreTarget}
-        nodes={nodes.data ?? []}
-        onClose={() => setRestoreTarget(null)}
-        onRestore={(targetNode, name) => restore.mutate({ id: restoreTarget!.id, targetNode, name })}
-        isPending={restore.isPending}
-      />
-      <AddJobModal
-        open={showAddJob}
-        repositories={repositories.data ?? []}
-        nodes={nodes.data ?? []}
-        onClose={() => setShowAddJob(false)}
-        onAdd={onAddJob}
-        isPending={createJob.isPending}
-      />
+      {/* One form per backup: a name typed for one was kept and used for the next. */}
+      {restoreTarget && (
+        <RestoreModal
+          key={restoreTarget.id}
+          item={restoreTarget}
+          nodes={nodes.data ?? []}
+          onClose={() => setRestoreTarget(null)}
+          onRestore={(targetNode, name) => restore.mutateAsync({ id: restoreTarget.id, targetNode, name })}
+        />
+      )}
+      {showAddJob && (
+        <AddJobModal
+          repositories={repositories.data ?? []}
+          nodes={nodes.data ?? []}
+          onClose={() => setShowAddJob(false)}
+          onAdd={(data) => createJob.mutateAsync(data)}
+        />
+      )}
       {confirmDialog}
     </div>
   );
