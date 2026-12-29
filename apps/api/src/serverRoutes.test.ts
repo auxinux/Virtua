@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as argon2 from "argon2";
 import Database from "better-sqlite3";
 import * as fs from "fs";
@@ -234,6 +234,35 @@ describe("library uploads", () => {
     await bob.upload("bob.iso", "iso", "x");
     expect((await alice.request("DELETE", "/api/storage/isos/bob.iso?type=iso")).status).toBe(403);
     expect((await bob.request("DELETE", "/api/storage/isos/bob.iso?type=iso")).status).toBe(200);
+  });
+});
+
+describe("creating a machine", () => {
+  const resource = { type: "vm", name: "fresh", cpu: 1, memory: 512, disk: 10, isoId: "debian.iso" };
+
+  it("POST /api/resources applies the library and storage rules of POST /api/vms", async () => {
+    limits(alice.id, { allow_vm_create: 1, max_storage_gb: 20 });
+    limits(bob.id, { allow_iso_upload: 1 });
+    await bob.upload("bob.iso", "iso", "x");
+    await admin.upload("debian.iso", "iso", "x");
+    expect((await alice.request("POST", "/api/resources", { ...resource, isoId: "bob.iso" })).status).toBe(403);
+    expect((await alice.request("POST", "/api/resources", { ...resource, disk: 21 })).status).toBe(403);
+    const ok = await alice.request("POST", "/api/resources", resource);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(202);
+    await vi.waitFor(() => expect(db.prepare("SELECT user_id, disk_gb FROM qemu_vms WHERE vm_name = 'fresh'").get()).toEqual({ user_id: alice.id, disk_gb: 10 }));
+  });
+
+  it("does not take over the name of a machine on another node", async () => {
+    db.prepare("INSERT INTO datacenter_nodes (name, api_url, auth_token, enabled) VALUES ('node-b', 'http://127.0.0.1:9', 'token', 1)").run();
+    try {
+      limits(alice.id, { allow_vm_create: 1, allow_lxc_create: 1 });
+      addVm("prod", bob.id, [], { node: "node-b" });
+      expect((await alice.request("POST", "/api/vms", { name: "prod", vcpus: 1, memoryMb: 512, os: "linux" })).status).toBe(409);
+      expect((await alice.request("POST", "/api/resources", { ...resource, name: "prod" })).status).toBe(409);
+      expect(db.prepare("SELECT user_id, node_name FROM qemu_vms WHERE vm_name = 'prod'").get()).toEqual({ user_id: bob.id, node_name: "node-b" });
+    } finally {
+      db.prepare("DELETE FROM datacenter_nodes WHERE name = 'node-b'").run();
+    }
   });
 });
 

@@ -26,7 +26,7 @@ import {
   windowsLanguage,
   type QuickCreateOs,
 } from "@auxinux/shared";
-import { ApiError, sendServiceResult, type ApiActor, type ServiceResult } from "./disposable.js";
+import { ApiError, callAsApiError, sendServiceResult, type ApiActor, type ServiceResult } from "./disposable.js";
 
 type Task = { id: string };
 
@@ -38,6 +38,10 @@ export interface QuickCreateDeps {
   actorOf: (req: FastifyRequest) => ApiActor;
   /** VM quota + `allow_vm_create`. */
   checkVmCreateAllowed: (actor: ApiActor) => { ok: boolean; reason?: string };
+  /** Throws (statusCode 409) when another node of the datacenter has this VM. */
+  assertVmNameFree?: (name: string) => Promise<void>;
+  /** Storage quota for a new disk of this size. */
+  checkStorageAllowed?: (actor: ApiActor, diskGb: number) => { ok: boolean; reason?: string };
   resolveVmDiskPool: (name: string) => { path: string } | undefined;
   localNodeName: () => string;
   createTask: (actor: ApiActor, options: { kind: "create"; action: string; label: string; resourceType?: string; resourceName?: string; message?: string }) => Task;
@@ -214,9 +218,14 @@ export function createQuickCreateService(deps: Omit<QuickCreateDeps, "requireAut
     const pool = deps.resolveVmDiskPool(input.storagePool);
     if (!pool) throw new ApiError(400, "Storage pool not found or not allowed to hold VM disks");
     const profile = QUICK_CREATE_PROFILES[os];
+    const storage = deps.checkStorageAllowed?.(actor, profile.diskGb);
+    if (storage && !storage.ok) throw new ApiError(403, storage.reason ?? "Storage quota exceeded");
     const existing = new Set((await deps.callRunner<Array<{ name: string }>>("qemu_vms").catch(() => [])).map((vm) => vm.name));
     const wanted = input.name ?? (input.makeBase ? `base-${os}` : os === "windows11" ? "windows-11" : "debian-13");
     if (input.name && existing.has(input.name)) throw new ApiError(409, `VM ${input.name} already exists`);
+    if (input.name) await callAsApiError(() => deps.assertVmNameFree?.(input.name!));
+    // An automatic name also avoids the machines of the other nodes.
+    else for (const row of deps.db.prepare("SELECT vm_name FROM qemu_vms").all() as Array<{ vm_name: string }>) existing.add(row.vm_name);
     const name = uniqueVmName(wanted, existing);
     const ip = actor.ip;
     const userId = actor.userId;
@@ -255,8 +264,8 @@ export function createQuickCreateService(deps: Omit<QuickCreateDeps, "requireAut
       const guestUser = typeof created.username === "string" && created.username ? created.username : "virtua";
       const guestPassword = typeof created.password === "string" ? created.password : "";
       const credentials = guestPassword ? `compte ${guestUser}, mot de passe initial : ${guestPassword} — à changer` : `compte ${guestUser}`;
-      deps.db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-        .run(name, userId, `Création rapide · ${profile.label} (${credentials})`, JSON.stringify(input.makeBase ? ["quick-create", "base-builder"] : ["quick-create"]), deps.localNodeName());
+      deps.db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name, disk_gb) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+        .run(name, userId, `Création rapide · ${profile.label} (${credentials})`, JSON.stringify(input.makeBase ? ["quick-create", "base-builder"] : ["quick-create"]), deps.localNodeName(), profile.diskGb);
       update({ message: `Unattended installation running (account ${guestUser}; initial password in the VM notes)` });
       const { password: _hidden, ...publicResult } = (result ?? {}) as Record<string, unknown>;
       return publicResult;

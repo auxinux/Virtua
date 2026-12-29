@@ -1150,6 +1150,46 @@ async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init?:
   return res.json() as Promise<T>;
 }
 
+/**
+ * VM/LXC names are the key of the owner, the ACL and the node of a machine,
+ * across the whole datacenter. Creating a name used on another node would take
+ * that row over: the other machine would change owner and be managed here.
+ */
+async function assertGuestNameFree(type: "vm" | "lxc", name: string, nodeName: string) {
+  const [table, column] = type === "vm" ? ["qemu_vms", "vm_name"] : ["lxc_containers", "container_name"];
+  const row = db.prepare(`SELECT node_name FROM ${table} WHERE ${column} = ?`).get(name) as { node_name: string | null } | undefined;
+  const other = row?.node_name && row.node_name !== nodeName ? listDatacenterNodes().find((node) => node.name === row.node_name) : undefined;
+  if (!other) return;
+  const machines = await (other.isLocal
+    ? callRunnerFresh<Array<{ name: string }>>(type === "vm" ? "qemu_vms" : "lxc_containers")
+    : fetchRemoteNode<Array<{ name: string }>>(other, `/api/internal/${type === "vm" ? "vms" : "lxc"}`)
+  ).catch(() => null);
+  if (!machines || machines.some((machine) => machine.name === name)) {
+    throw Object.assign(new Error(`${name} already exists on node ${other.name}`), { statusCode: 409 });
+  }
+  // The machine is gone from that node: its old rights must not pass to the new one.
+  db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(name);
+  db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, name);
+}
+
+/**
+ * Owner of a machine just created by a clone or a restore. A row may already be
+ * there (left by a former machine, or added by a poll while the restore ran):
+ * for a regular user it must become theirs, without the former one's ACL.
+ */
+function claimNewGuest(type: "vm" | "lxc", name: string, owner: { userId: number | null; role?: string }, diskGb: number | null = null) {
+  const [table, column] = type === "vm" ? ["qemu_vms", "vm_name"] : ["lxc_containers", "container_name"];
+  const takeOver = owner.userId !== null && owner.role !== "ADMIN";
+  db.transaction(() => {
+    if (takeOver) db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, name);
+    db.prepare(`
+      INSERT INTO ${table} (${column}, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?)
+      ON CONFLICT(${column}) DO UPDATE SET user_id = ${takeOver ? "excluded.user_id" : "COALESCE(user_id, excluded.user_id)"},
+        node_name = excluded.node_name, disk_gb = COALESCE(excluded.disk_gb, disk_gb)
+    `).run(name, owner.userId, getLocalNodeName(), diskGb);
+  })();
+}
+
 async function findResourceNodeName(resourceType: "vm" | "lxc" | "docker", resourceName: string): Promise<string> {
   const localNodeName = getLocalNodeName();
   const fromDb = getResourceNodeName(resourceType, resourceName);
@@ -3536,7 +3576,7 @@ app.post("/api/templates/depot/import", async (req, reply) => {
  * where the cloud layer already authorized the user). Throws statusCode-tagged
  * errors the caller maps to HTTP responses.
  */
-function provisionResourceTask(
+async function provisionResourceTask(
   input: import("@auxinux/shared").CreateResourceInput,
   actor: { userId: number; username: string; role: string; ip: string },
   enforce: boolean,
@@ -3559,6 +3599,14 @@ function provisionResourceTask(
     isoTemplate = getTemplateRow(input.isoId);
     if (isoTemplate && isoTemplate.type !== "iso") throw Object.assign(new Error("isoId does not reference an ISO template"), { statusCode: 400 });
     if (enforce && isoTemplate && !canUseTemplate(isoTemplate, actor.userId, actor.role)) throw Object.assign(new Error("Not allowed to use this ISO"), { statusCode: 403 });
+    // Otherwise isoId is a library file name: same rule as POST /api/vms.
+    if (enforce && !isoTemplate) assertLibraryMediaUsable(actor, input.isoId, "iso");
+  }
+  // A VM template brings its own disk: only its size on record is known.
+  const diskGb = template?.type === "vm" ? template.disk_gb : input.disk ?? template?.disk_gb ?? 40;
+  if (enforce && diskGb) {
+    const storageCheck = checkStorageQuota(db, actor.userId, actor.role, diskGb * 1024 ** 3);
+    if (!storageCheck.ok) throw Object.assign(new Error(storageCheck.reason), { statusCode: 403 });
   }
 
   const targetNode = listDatacenterNodes().find((n) => n.name === getLocalNodeName());
@@ -3569,6 +3617,7 @@ function provisionResourceTask(
   const storagePoolName = input.storagePool ?? "local";
   const pool = resolveManagedStoragePool(storagePoolName);
   if (!pool) throw Object.assign(new Error("Storage pool not found"), { statusCode: 404 });
+  await assertGuestNameFree("vm", input.name, targetNode.name);
 
   const task = createTask(actor.userId, actor.username, {
     kind: "create", action: "vm.create", label: `Create VM ${input.name}`,
@@ -3600,7 +3649,7 @@ function provisionResourceTask(
         name: input.name,
         vcpus: input.cpu ?? template?.cpu ?? 2,
         memoryMb: input.memory ?? template?.memory_mb ?? 2048,
-        diskGb: input.disk ?? template?.disk_gb ?? 40,
+        diskGb: diskGb ?? 40,
         storagePool: storagePoolName,
         os: "generic",
         isoFile: isoFilename,
@@ -3609,13 +3658,14 @@ function provisionResourceTask(
         machine: arch === "arm64" ? "virt" : "q35",
         bootDevice: isoFilename ? "cdrom" : "hd",
         videoModel: input.gpuModel ?? "vga",
+        ...(input.networkModel ? { networkModel: input.networkModel } : {}),
         description: input.description,
         tags: input.tags,
       }));
       await callRunner("qemu_create", vmPayload, LONG_RUNNER_TIMEOUT_MS);
     }
-    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-      .run(input.name, userId > 0 ? userId : null, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name);
+    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name, disk_gb) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+      .run(input.name, userId > 0 ? userId : null, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name, diskGb);
     return { name: input.name, node: targetNode.name };
   });
 
@@ -3628,7 +3678,7 @@ app.post("/api/resources", async (req, reply) => {
   const parsed = CreateResourceSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   try {
-    const task = provisionResourceTask(parsed.data, {
+    const task = await provisionResourceTask(parsed.data, {
       userId: req.session.userId!, username: req.session.username ?? "unknown", role: req.session.role!, ip: getClientIp(req),
     }, true);
     return reply.status(202).send(task);
@@ -3665,7 +3715,7 @@ app.post("/api/internal/resources", async (req, reply) => {
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   try {
     const actorName = `${(req.headers["x-auxinux-actor"] ?? "vdm")}`;
-    const task = provisionResourceTask(parsed.data, { userId: 0, username: actorName, role: "ADMIN", ip: getClientIp(req) }, false);
+    const task = await provisionResourceTask(parsed.data, { userId: 0, username: actorName, role: "ADMIN", ip: getClientIp(req) }, false);
     return reply.status(202).send(task);
   } catch (err) {
     const code = (err as { statusCode?: number }).statusCode ?? 500;
@@ -6150,7 +6200,9 @@ app.post("/api/internal/vms", async (req, reply) => {
   const parsed = CreateVmSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data), LONG_RUNNER_TIMEOUT_MS);
-  db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, NULL, ?, ?, ?)")
+  // A row may be left from a former machine: failing here would report an
+  // error for a VM that exists.
+  db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, NULL, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = NULL, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
     .run(parsed.data.name, parsed.data.description ?? null, JSON.stringify(parsed.data.tags ?? []), getLocalNodeName());
   return result;
 });
@@ -6160,7 +6212,7 @@ app.post("/api/internal/lxc", async (req, reply) => {
   const parsed = CreateLxcSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const result = await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)), LONG_RUNNER_TIMEOUT_MS);
-  db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, NULL, ?, ?)")
+  db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, NULL, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = NULL, description = excluded.description, node_name = excluded.node_name")
     .run(parsed.data.name, parsed.data.description ?? null, getLocalNodeName());
   return result;
 });
@@ -7743,6 +7795,7 @@ app.post("/api/vms", async (req, reply) => {
   if (parsed.data.isoFile) assertManagedFileUsable(req, parsed.data.isoFile, "iso");
   if (parsed.data.floppyFile) assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
   if (parsed.data.existingPath) await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, parsed.data.existingPath);
+  await assertGuestNameFree("vm", parsed.data.name, targetNode.name);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.create", label: `Create VM ${parsed.data.name}`, resourceType: "vm", resourceName: parsed.data.name, message: "Creating virtual machine" });
@@ -8223,6 +8276,8 @@ function checkVmCreateAllowed(actor: { userId: number; role: string }) {
   return checkPermission(db, actor.userId, actor.role, "allow_vm_create");
 }
 
+const assertVmNameFree = (name: string) => assertGuestNameFree("vm", name, getLocalNodeName());
+
 // Disposable VMs (beta): bases, launch, stop actions — see disposable.ts.
 const disposableDeps: DisposableRouteDeps = {
   db,
@@ -8232,6 +8287,7 @@ const disposableDeps: DisposableRouteDeps = {
   actorOf: sessionActor,
   hasVmPermission: (actor, name, permission) => hasResourcePermission(actor.userId, actor.role, "vm", name, permission),
   checkVmCreateAllowed,
+  assertVmNameFree,
   checkPermission: (actor, action) => checkPermission(db, actor.userId, actor.role, action),
   resolveVmDiskPool,
   isLocalVm: async (name) => {
@@ -8260,6 +8316,8 @@ const quickCreateDeps: QuickCreateDeps = {
   requireAuth,
   actorOf: sessionActor,
   checkVmCreateAllowed,
+  assertVmNameFree,
+  checkStorageAllowed: (actor, gb) => checkStorageQuota(db, actor.userId, actor.role, gb * 1024 ** 3),
   resolveVmDiskPool,
   localNodeName: getLocalNodeName,
   createTask: (actor, options) => createTask(actor.userId, actor.username, options),
@@ -8588,11 +8646,12 @@ app.post("/api/vms/:name/clone", async (req, reply) => {
     const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, sourceDiskGb * 1024 ** 3);
     if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
   }
+  await assertGuestNameFree("vm", newName, getLocalNodeName());
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.clone", label: `Clone VM ${name} → ${newName}`, resourceType: "vm", resourceName: name, message: `Cloning to ${newName}` });
   return runInstantTask(task, ip, async () => {
     const result = await callRunner("qemu_clone", { name, newName }, LONG_RUNNER_TIMEOUT_MS);
-    db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?)").run(newName, req.session.userId!, getLocalNodeName(), sourceDiskGb);
+    claimNewGuest("vm", newName, { userId: req.session.userId!, role: req.session.role }, sourceDiskGb);
     return result;
   });
 });
@@ -8970,6 +9029,7 @@ app.post("/api/lxc", async (req, reply) => {
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.diskGb * 1024 ** 3);
   if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  await assertGuestNameFree("lxc", parsed.data.name, targetNode.name);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "lxc.create", label: `Create LXC ${parsed.data.name}`, resourceType: "lxc", resourceName: parsed.data.name, message: "Creating container" });
@@ -10309,10 +10369,14 @@ function visibleManagedFiles<T extends { type: string; ownerId?: number; isPubli
 
 /** 403 when a non-admin references another (non-admin) user's private library file. */
 function assertManagedFileUsable(req: FastifyRequest, fileRef: string, type: ManagedFileType) {
-  if (req.session.role === "ADMIN") return;
+  assertLibraryMediaUsable({ userId: req.session.userId!, role: req.session.role! }, fileRef, type);
+}
+
+function assertLibraryMediaUsable(actor: { userId: number; role: string }, fileRef: string, type: ManagedFileType) {
+  if (actor.role === "ADMIN") return;
   const filename = path.basename(fileRef);
   const row = db.prepare("SELECT owner_id, is_public FROM iso_files WHERE filename = ? AND type = ?").get(filename, type) as { owner_id: number | null; is_public: number } | undefined;
-  if (!row || !row.owner_id || row.is_public || row.owner_id === req.session.userId || adminUserIds().has(row.owner_id)) return;
+  if (!row || !row.owner_id || row.is_public || row.owner_id === actor.userId || adminUserIds().has(row.owner_id)) return;
   throw Object.assign(new Error("This file is private to another user"), { statusCode: 403 });
 }
 
@@ -11659,6 +11723,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
     const name = String(payload.name ?? "").trim();
     const storagePool = String(payload.storagePool ?? backupStoragePool).trim();
     if (!name) return reply.status(400).send({ error: "VM name is required" });
+    if (node.isLocal) await assertGuestNameFree("vm", name, getLocalNodeName());
 
     const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
       kind: "vm-restore",
@@ -11695,7 +11760,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
         if (typeof payload.vcpus === "number") vmRestoreParams.vcpus = payload.vcpus;
         if (typeof payload.memoryMb === "number") vmRestoreParams.memoryMb = payload.memoryMb;
         result = await callRunner("qemu_restore_backup", vmRestoreParams, BACKUP_TIMEOUT_MS);
-        db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?)").run(name, req.session.userId!, getLocalNodeName());
+        claimNewGuest("vm", name, { userId: req.session.userId!, role: req.session.role });
       } else {
         result = await fetchRemoteNode(node, `/api/internal/backups/${ref.backupId}/restore`, {
           method: "POST",
@@ -11710,6 +11775,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
 
   const name = String(payload.name ?? "").trim();
   if (!name) return reply.status(400).send({ error: "Container name is required" });
+  if (node.isLocal) await assertGuestNameFree("lxc", name, getLocalNodeName());
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
     kind: "lxc-restore",
     action: "lxc.backup.restore",
@@ -11740,7 +11806,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
       if (typeof payload.cpuCores === "number") lxcRestoreParams.cpuCores = payload.cpuCores;
       if (typeof payload.memoryMb === "number") lxcRestoreParams.memoryMb = payload.memoryMb;
       result = await callRunner("lxc_restore_backup", lxcRestoreParams, BACKUP_TIMEOUT_MS);
-      db.prepare("INSERT OR IGNORE INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, ?, ?, ?)").run(name, req.session.userId!, null, getLocalNodeName());
+      claimNewGuest("lxc", name, { userId: req.session.userId!, role: req.session.role });
     } else {
       result = await fetchRemoteNode(node, `/api/internal/backups/${ref.backupId}/restore`, {
         method: "POST",
@@ -12021,11 +12087,7 @@ function startPbsRestore(
       BACKUP_TIMEOUT_MS,
       onBackupProgress(task.id),
     );
-    if (kind === "vm") {
-      db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?)").run(name, ownerUserId, getLocalNodeName());
-    } else {
-      db.prepare("INSERT OR IGNORE INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, ?, ?, ?)").run(name, ownerUserId, null, getLocalNodeName());
-    }
+    claimNewGuest(kind, name, { userId: ownerUserId, role: "ADMIN" });
     // One activity-log line per caveat (TPM, passthrough, VLAN…) so they stay visible.
     for (const warning of result.warnings ?? []) update({ message: `Note: ${warning}` });
     update({ progressPercent: 100, message: kind === "vm" ? "VM restored from PBS" : "Container restored from PBS", detail: snapshot });
@@ -12039,6 +12101,7 @@ app.post("/api/pbs/remotes/:id/restore", async (req, reply) => {
   const remote = getPbsRemote((req.params as { id: string }).id);
   const plan = buildPbsRestorePlan(pbsConnectionFromRow(remote), (req.body as Record<string, unknown> | undefined) ?? {});
   const owner = { id: req.session.userId!, username: req.session.username ?? "unknown" };
+  await assertGuestNameFree(plan.kind, plan.name, getLocalNodeName());
   return sanitizeTask(startPbsRestore(plan, remote.name, owner, req.session.userId!, getClientIp(req)));
 });
 
@@ -13282,6 +13345,14 @@ async function runServiceForDesktop<T>(fn: () => Promise<T>): Promise<T> {
     desktopErrFromRunner(error);
   }
 }
+/** Run a check shared with the web routes: its refusal keeps its status and message. */
+async function assertDesktopRule(check: () => void | Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    desktopErr((error as Error).message, (error as { statusCode?: number }).statusCode ?? 500);
+  }
+}
 /** Desktop quick create / disposables run on the node serving this API (like the web routes). */
 function requireLocalDesktopNode(node: string | undefined, what: string): string {
   const local = getLocalNodeName();
@@ -13401,7 +13472,7 @@ async function buildDesktopCreateOptions(type: "vm" | "lxc" | "docker", ctx: { u
   if (type === "vm") {
     defaults = { cpu: 2, memory: 2048, disk: 20, network: "virbr0" };
     const managed = await listManagedFiles().catch(() => [] as Awaited<ReturnType<typeof listManagedFiles>>);
-    images = managed
+    images = visibleManagedFiles(ctx.userId, ctx.role, managed)
       .filter((f) => f.type === "iso")
       .map((f) => ({ id: f.filename, name: f.filename, label: f.displayName ?? f.filename, type: "iso", node: localNode }));
     const bridges = await callRunner<Array<{ name: string }>>("network_bridges_list").catch(() => []);
@@ -13683,10 +13754,15 @@ registerDesktopApi({
       const parsedVm = desktopVmCreateInput(input, defaultStoragePoolName());
       if (!parsedVm.ok) desktopErr(parsedVm.error, 400);
       const payload = parsedVm.data;
+      // Same rules as POST /api/vms.
+      if (payload.isoFile) await assertDesktopRule(() => assertLibraryMediaUsable(ctx, payload.isoFile!, "iso"));
+      const storageCheck = checkStorageQuota(db, ctx.userId, ctx.role, (payload.diskGb ?? 0) * 1024 ** 3);
+      if (payload.diskGb && !storageCheck.ok) desktopErr(storageCheck.reason ?? "Storage quota exceeded", 403);
+      await assertDesktopRule(() => assertGuestNameFree("vm", payload.name, targetNode.name));
       if (targetNode.isLocal) await callRunner("qemu_create", await prepareVmCreatePayload(payload), LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/vms", { method: "POST", body: JSON.stringify(payload) });
-      db.prepare("INSERT INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
-        .run(payload.name, ctx.userId, targetNode.name);
+      db.prepare("INSERT INTO qemu_vms (vm_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+        .run(payload.name, ctx.userId, targetNode.name, payload.diskGb ?? null);
       return { node: targetNode.name, name: payload.name };
     }
 
@@ -13703,11 +13779,14 @@ registerDesktopApi({
         ...(input.autostart !== undefined ? { autostart: input.autostart } : {}),
       });
       // nesting is an LXC-only runner extension (not part of CreateLxcSchema).
+      const storageCheck = checkStorageQuota(db, ctx.userId, ctx.role, payload.diskGb * 1024 ** 3);
+      if (!storageCheck.ok) desktopErr(storageCheck.reason ?? "Storage quota exceeded", 403);
+      await assertDesktopRule(() => assertGuestNameFree("lxc", payload.name, targetNode.name));
       const lxcPayload = { ...payload, ...(input.nesting !== undefined ? { nesting: input.nesting } : {}) };
       if (targetNode.isLocal) await callRunner("lxc_create", lxcPayload, LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/lxc", { method: "POST", body: JSON.stringify(lxcPayload) });
-      db.prepare("INSERT INTO lxc_containers (container_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
-        .run(payload.name, ctx.userId, targetNode.name);
+      db.prepare("INSERT INTO lxc_containers (container_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+        .run(payload.name, ctx.userId, targetNode.name, payload.diskGb);
       return { node: targetNode.name, name: payload.name };
     }
 
