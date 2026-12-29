@@ -62,7 +62,12 @@ if (( ${#text_files[@]} > 0 )) && printf '%s\0' "${text_files[@]}" | search_file
     failed=1
 fi
 
-if (( ${#text_files[@]} > 0 )) && printf '%s\0' "${text_files[@]}" | search_files '[[:blank:]]+$'; then
+# Les textes de licence de tiers sont repris tels quels.
+own_files=()
+for file in "${text_files[@]}"; do
+    [[ "${file##*/}" == COPYRIGHT.* ]] || own_files+=("$file")
+done
+if (( ${#own_files[@]} > 0 )) && printf '%s\0' "${own_files[@]}" | search_files '[[:blank:]]+$'; then
     echo "ERREUR: espaces superflus en fin de ligne." >&2
     failed=1
 fi
