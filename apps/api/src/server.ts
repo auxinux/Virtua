@@ -31,6 +31,7 @@ import {
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { mapLimit } from "./concurrency.js";
+import { failInterruptedTasks, mergeTask, PROGRESS_PERSIST_MS, pruneTaskHistory } from "./taskHistory.js";
 import { consoleStillAllowed, shellEnv } from "./consoleAccess.js";
 import { dockerVolumeViolation } from "./dockerVolumes.js";
 import { callRunner, callRunnerFresh, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
@@ -432,8 +433,8 @@ function recordNodeError(level: "warn" | "error", category: string, message: str
   try {
     db.prepare("INSERT INTO node_error_log (ts, level, category, message) VALUES (?, ?, ?, ?)")
       .run(new Date().toISOString(), level, category, message.slice(0, 2000));
-    // Cap the table: keep only the most recent 5000 entries.
-    db.prepare("DELETE FROM node_error_log WHERE id NOT IN (SELECT id FROM node_error_log ORDER BY id DESC LIMIT 5000)").run();
+    // Cap the table: keep only the most recent 5000 entries (ids only grow).
+    db.prepare("DELETE FROM node_error_log WHERE id <= (SELECT MAX(id) FROM node_error_log) - 5000").run();
   } catch {
     // Logging must never crash an operation.
   }
@@ -448,6 +449,11 @@ function classifyNodeCategory(url: string): string {
   return "system";
 }
 startAuditLogPruner(db);
+failInterruptedTasks(db);
+pruneTaskHistory(db);
+setInterval(() => {
+  try { pruneTaskHistory(db); } catch (error) { console.error("[tasks] prune failed:", error); }
+}, 6 * 60 * 60 * 1000).unref();
 // Surveillance des pannes VM/LXC : détecte les arrêts qu'aucune commande
 // Virtua n'a demandés, les journalise avec leur cause et redémarre l'invité
 // quand sa politique l'autorise.
@@ -637,6 +643,16 @@ function ensureLocalDatacenterNode() {
   const localNodeName = getLocalNodeName();
   const config = getDatacenterConfig();
   const localRole: DatacenterNode["role"] = config.mode === "datacenter" && config.primaryNodeName !== localNodeName ? "secondary" : "primary";
+  // Runs for every request that looks a node up: write only what changed, and
+  // the "last seen" date once a minute.
+  const upToDate = db.prepare(`
+    SELECT 1 FROM datacenter_nodes
+    WHERE name = @name AND is_local = 1 AND enabled = 1 AND role = @role
+      AND auth_token IS COALESCE((SELECT value FROM settings WHERE key = 'datacenter.nodeAuthToken'), auth_token)
+      AND last_seen_at > datetime('now', '-60 seconds')
+      AND NOT EXISTS (SELECT 1 FROM datacenter_nodes o WHERE o.name != @name AND (o.is_local = 1 OR ((o.api_url IS NULL OR o.api_url = '') AND o.notes = 'Local Virtua node')))
+  `).get({ name: localNodeName, role: localRole });
+  if (upToDate && !(config.mode === "standalone" && (config.primaryNodeName !== localNodeName || !config.name))) return;
   db.prepare(`
     INSERT INTO datacenter_nodes (name, display_name, role, api_url, auth_token, enabled, is_local, notes, last_seen_at)
     VALUES (?, ?, ?, NULL, COALESCE((SELECT value FROM settings WHERE key = 'datacenter.nodeAuthToken'), NULL), 1, 1, 'Local Virtua node', datetime('now'))
@@ -1513,23 +1529,24 @@ function hasResourcePermission(userId: number, role: string, resourceType: Resou
   const ownerMeta = getResourceOwnerMeta(resourceType, resourceName);
   if (ownerMeta.ownerUserId !== null && ownerMeta.ownerUserId === userId) return true;
   const acl = getResourceAclRow(userId, resourceType, resourceName);
-  if (permission === "view" && ownerMeta.ownerUserId === null) {
-    return resourceAclAllows(acl, "view");
-  }
   return resourceAclAllows(acl, permission);
 }
 
 function getResourcePermissionState(userId: number, role: string, resourceType: ResourceAclType, resourceName: string): ResourcePermissionState {
+  // Same rules as hasResourcePermission(), with one lookup for the nine answers.
+  const all = role === "ADMIN" || getResourceOwnerMeta(resourceType, resourceName).ownerUserId === userId;
+  const acl = all ? undefined : getResourceAclRow(userId, resourceType, resourceName);
+  const allows = (permission: ResourceAclPermission) => all || resourceAclAllows(acl, permission);
   return {
-    canView: hasResourcePermission(userId, role, resourceType, resourceName, "view"),
-    canConsole: hasResourcePermission(userId, role, resourceType, resourceName, "console"),
-    canPower: hasResourcePermission(userId, role, resourceType, resourceName, "power"),
-    canMedia: hasResourcePermission(userId, role, resourceType, resourceName, "media"),
-    canModify: hasResourcePermission(userId, role, resourceType, resourceName, "modify"),
-    canDelete: hasResourcePermission(userId, role, resourceType, resourceName, "delete"),
-    canBackup: hasResourcePermission(userId, role, resourceType, resourceName, "backup"),
-    canSnapshot: hasResourcePermission(userId, role, resourceType, resourceName, "snapshot"),
-    canAdmin: hasResourcePermission(userId, role, resourceType, resourceName, "admin"),
+    canView: allows("view"),
+    canConsole: allows("console"),
+    canPower: allows("power"),
+    canMedia: allows("media"),
+    canModify: allows("modify"),
+    canDelete: allows("delete"),
+    canBackup: allows("backup"),
+    canSnapshot: allows("snapshot"),
+    canAdmin: allows("admin"),
   };
 }
 
@@ -1637,58 +1654,112 @@ function listResourceCatalog() {
   ];
 }
 
+/**
+ * Machines whose key (VM/LXC name, container id) is being changed right now:
+ * between the runner's change and the database's, the listing does not have the
+ * key that the database still has, and reconciling would delete the owner, ACL
+ * and firewall rules.
+ */
+const guestsBeingRekeyed = new Set<string>();
+
+async function whileRekeying<T>(type: "vm" | "lxc" | "docker", key: string, fn: () => Promise<T>): Promise<T> {
+  const id = `${type}:${key}`;
+  guestsBeingRekeyed.add(id);
+  try {
+    return await fn();
+  } finally {
+    guestsBeingRekeyed.delete(id);
+  }
+}
+
+const RECONCILE_INTERVAL_MS = 10_000;
+let reconcileRunning: Promise<void> | null = null;
+let reconciledAt = 0;
+
+/** Called by every polled listing: one pass at a time, and at most one every 10 s. */
 async function reconcileResourceMetadata() {
+  if (reconcileRunning) return reconcileRunning;
+  if (Date.now() - reconciledAt < RECONCILE_INTERVAL_MS) return;
+  reconcileRunning = reconcileResourceMetadataNow().finally(() => {
+    reconciledAt = Date.now();
+    reconcileRunning = null;
+  });
+  return reconcileRunning;
+}
+
+async function reconcileResourceMetadataNow() {
+  // Only rows of THIS node: the local runner cannot see other nodes' machines.
+  // Read BEFORE the listing: a machine created meanwhile is in the database but
+  // not in a listing that started earlier, and lost its owner.
+  const localNode = getLocalNodeName();
+  const known = {
+    vm: db.prepare("SELECT vm_name AS key FROM qemu_vms WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+    lxc: db.prepare("SELECT container_name AS key FROM lxc_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+    docker: db.prepare("SELECT container_id AS key FROM docker_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+  };
+  const rekeyed = [...guestsBeingRekeyed];
+  const isRekeyed = (type: string, key: string) => [...rekeyed, ...guestsBeingRekeyed].some((entry) =>
+    entry === `${type}:${key}` || (type === "docker" && entry.startsWith("docker:") && dockerIdsMatch(entry.slice(7), key)));
+
   // A failed listing (runner restarting, libvirtd/docker down…) is NOT "no
   // machines": treating it as empty wiped owners, ACLs and firewall rules of
   // every machine. Skip a type whose listing failed or does not look sane.
-  const list = <T,>(action: string) => callRunner<T[]>(action).then((rows) => (Array.isArray(rows) ? rows : null)).catch(() => null);
+  const list = <T,>(action: string) => callRunnerFresh<T[]>(action).then((rows) => (Array.isArray(rows) ? rows : null)).catch(() => null);
   const [systemVms, systemLxc, systemDocker] = await Promise.all([
     list<{ name: string }>("qemu_vms"),
     list<{ name: string }>("lxc_containers"),
     list<{ id: string }>("docker_containers"),
   ]);
+  const present = {
+    vm: systemVms && new Set(systemVms.map((vm) => vm.name)),
+    lxc: systemLxc && new Set(systemLxc.map((ct) => ct.name)),
+    docker: systemDocker && new Set(systemDocker.map((ct) => ct.id)),
+  };
 
-  const vmNames = new Set((systemVms ?? []).map((vm) => vm.name));
-  const lxcNames = new Set((systemLxc ?? []).map((ct) => ct.name));
-  const dockerIds = new Set((systemDocker ?? []).map((ct) => ct.id));
-
-  // Only rows of THIS node: the local runner cannot see other nodes' machines.
-  const localNode = getLocalNodeName();
-  const dbVmNames = systemVms ? db.prepare("SELECT vm_name FROM qemu_vms WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ vm_name: string }> : [];
-  const dbLxcNames = systemLxc ? db.prepare("SELECT container_name FROM lxc_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_name: string }> : [];
-  const dbDockerIds = systemDocker ? db.prepare("SELECT container_id FROM docker_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_id: string }> : [];
-
+  const deletions = {
+    vm: "DELETE FROM qemu_vms WHERE vm_name = ?",
+    lxc: "DELETE FROM lxc_containers WHERE container_name = ?",
+    docker: "DELETE FROM docker_containers WHERE container_id = ?",
+  };
   let changed = false;
+  db.transaction(() => {
+    for (const type of ["vm", "lxc", "docker"] as const) {
+      for (const { key } of known[type]) {
+        if (!present[type] || present[type].has(key)) continue;
+        if (isRekeyed(type, key)) continue;
+        db.prepare(deletions[type]).run(key);
+        db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM guest_crash_policy WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = ? AND linked_resource_name = ?").run(type, key);
+        changed = true;
+      }
+    }
+  })();
 
-  for (const { vm_name } of dbVmNames) {
-    if (vmNames.has(vm_name)) continue;
-    db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(vm_name);
-    db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ?").run(vm_name);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'vm' AND resource_name = ?").run(vm_name);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'vm' AND linked_resource_name = ?").run(vm_name);
-    changed = true;
-  }
+  if (changed) await syncFirewallState();
+}
 
-  for (const { container_name } of dbLxcNames) {
-    if (lxcNames.has(container_name)) continue;
-    db.prepare("DELETE FROM lxc_containers WHERE container_name = ?").run(container_name);
-    db.prepare("DELETE FROM snapshots WHERE resource_type = 'lxc' AND resource_name = ?").run(container_name);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'lxc' AND resource_name = ?").run(container_name);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'lxc' AND linked_resource_name = ?").run(container_name);
-    changed = true;
-  }
-
-  for (const { container_id } of dbDockerIds) {
-    if (dockerIds.has(container_id)) continue;
-    db.prepare("DELETE FROM docker_containers WHERE container_id = ?").run(container_id);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'docker' AND resource_name = ?").run(container_id);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'docker' AND linked_resource_name = ?").run(container_id);
-    changed = true;
-  }
-
-  if (changed) {
-    await syncFirewallState();
-  }
+/**
+ * Editing a container recreates it under a new id, and the id is the key of its
+ * owner, ACL, firewall rules, lock and desktop handle. Left on the old one they
+ * were deleted at the next reconcile: the user who had just edited their own
+ * container could no longer see it.
+ */
+function moveDockerMetadata(oldId: string, created: { id?: string; name?: string } | null | undefined, image: string | undefined, nodeName: string) {
+  const newId = created?.id;
+  if (!newId || dockerIdsMatch(oldId, newId)) return;
+  const old = dockerIdSqlParams(oldId);
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE docker_containers SET container_id = @newId, container_name = COALESCE(@name, container_name), image = COALESCE(@image, image)
+      WHERE ${dockerIdSqlMatch("container_id")}
+    `).run({ ...old, newId, name: created?.name ?? null, image: image ?? null });
+    db.prepare(`UPDATE OR REPLACE user_resource_acl SET resource_name = @newId WHERE resource_type = 'docker' AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE OR REPLACE resource_locks SET resource_name = @newId WHERE resource_type = 'docker' AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE firewall_rules SET linked_resource_name = @newId WHERE linked_resource_type = 'docker' AND ${dockerIdSqlMatch("linked_resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE OR REPLACE desktop_resource_handles SET resource_name = @newId WHERE resource_type = 'docker' AND node_name = @nodeName AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId, nodeName });
+  })();
 }
 
 function getAccessibleResources(userId: number, role: string) {
@@ -1807,6 +1878,8 @@ function requireUiSection(req: FastifyRequest, section: UiSection) {
     must_change_password: number;
   } | undefined;
   if (!user) throw Object.assign(new Error("Unauthorized"), { statusCode: 401 });
+  // Every section is open to an administrator; the rest needs the rights on each machine.
+  if (user.role === "ADMIN") return;
   const capabilities = buildAuthCapabilities(user);
   if (!capabilities.sections[section]) {
     throw Object.assign(new Error("You do not have the required rights to access this section"), { statusCode: 403 });
@@ -2384,30 +2457,24 @@ function createTask(
   return task;
 }
 
+/** When each running task was last written to the database. */
+const taskPersistedAt = new Map<string, number>();
+
 function updateTask(taskId: string, patch: Partial<BackgroundTask>) {
   const current = getTaskRecord(taskId);
-  if (!current) return;
-  const nextLog = [...(current.activityLog ?? [])];
-  const nextEntrySource = patch.error ?? patch.detail ?? patch.message;
-  if (nextEntrySource) {
-    const entry = `${new Date().toLocaleTimeString("en-CA", { hour12: false })} · ${nextEntrySource}`;
-    // Dedupe on the message TEXT (ignoring the timestamp prefix) so repeated
-    // progress ticks with the same message don't flood the activity log.
-    const lastText = nextLog[nextLog.length - 1]?.split(" · ").slice(1).join(" · ");
-    if (lastText !== nextEntrySource) {
-      nextLog.push(entry);
-    }
-  }
-  const updated: BackgroundTask = {
-    ...current,
-    ...patch,
-    activityLog: nextLog,
-    updatedAt: new Date().toISOString(),
-  };
-  if (updated.status === "completed" || updated.status === "failed") {
-    backgroundTasks.delete(taskId);
+  const updated = current && mergeTask(current, patch, new Date());
+  if (!updated) return;
+  const finished = updated.status === "completed" || updated.status === "failed";
+  if (finished) backgroundTasks.delete(taskId);
+  else backgroundTasks.set(taskId, updated);
+  // A progress tick may wait: readers take running tasks from memory.
+  const persistedAt = taskPersistedAt.get(taskId) ?? 0;
+  if (!finished && updated.status === current.status && Date.now() - persistedAt < PROGRESS_PERSIST_MS) return;
+  if (finished) {
+    taskPersistedAt.delete(taskId);
+    tasksWithRealProgress.delete(taskId);
   } else {
-    backgroundTasks.set(taskId, updated);
+    taskPersistedAt.set(taskId, Date.now());
   }
   persistTask(updated);
 }
@@ -2420,12 +2487,13 @@ function sanitizeTask(task: BackgroundTask) {
 function loadRecentTasks(userId: number, role: string, limit = 50, since?: string, mine?: boolean) {
   const sinceClause = since ? " AND created_at >= ?" : "";
   const sinceParam = since ? [since] : [];
+  const latest = (row: Parameters<typeof mapTaskRow>[0]) => sanitizeTask(backgroundTasks.get(row.id) ?? mapTaskRow(row));
   if (role === "ADMIN" && !mine) {
     const rows = db.prepare(`SELECT * FROM task_history WHERE 1=1${sinceClause} ORDER BY updated_at DESC LIMIT ?`).all(...sinceParam, limit) as Array<Parameters<typeof mapTaskRow>[0]>;
-    return rows.map((row) => sanitizeTask(mapTaskRow(row)));
+    return rows.map(latest);
   }
   const rows = db.prepare(`SELECT * FROM task_history WHERE owner_user_id = ?${sinceClause} ORDER BY updated_at DESC LIMIT ?`).all(userId, ...sinceParam, limit) as Array<Parameters<typeof mapTaskRow>[0]>;
-  return rows.map((row) => sanitizeTask(mapTaskRow(row)));
+  return rows.map(latest);
 }
 
 function taskAuditDetails(task: BackgroundTask) {
@@ -4126,13 +4194,19 @@ function loadManualFirewallRules(filters?: { linkedResourceType?: string; linked
   return rows.map(mapManualFirewallRule);
 }
 
+interface PublishedContainer {
+  id: string;
+  name: string;
+  state?: string;
+  ports?: Array<{ hostPort: number; containerPort: number; protocol: FirewallProtocol; hostIp?: string }>;
+}
+let lastPublishedContainers: PublishedContainer[] = [];
+
 async function loadAutomaticDockerFirewallRules() {
-  const containers = await callRunner<Array<{
-    id: string;
-    name: string;
-    state?: string;
-    ports?: Array<{ hostPort: number; containerPort: number; protocol: FirewallProtocol; hostIp?: string }>;
-  }>>("docker_containers").catch(() => []);
+  // Docker not answering for a moment must not close the ports its containers
+  // publish: keep the last known list.
+  const containers = await callRunnerFresh<PublishedContainer[]>("docker_containers").catch(() => lastPublishedContainers);
+  lastPublishedContainers = containers;
 
   const rules: EffectiveFirewallRule[] = [];
   for (const container of containers) {
@@ -4525,6 +4599,11 @@ function normalizeSnapshotDate(value?: string | null) {
 }
 
 async function syncSnapshotsForResource(resourceType: "vm" | "lxc", resourceName: string) {
+  const action = resourceType === "vm" ? "qemu_snapshot_list" : "lxc_snapshot_list";
+  // No answer is not "no snapshots": the rows (author, description) stay.
+  const runtimeSnapshots = await callRunner<Array<{ name: string; description?: string; createdAt?: string }>>(action, { name: resourceName }).catch(() => null);
+  if (!Array.isArray(runtimeSnapshots)) return;
+
   const existingRows = db.prepare(
     "SELECT snapshot_name, description, created_by, created_at FROM snapshots WHERE resource_type = ? AND resource_name = ?"
   ).all(resourceType, resourceName) as Array<{
@@ -4535,40 +4614,35 @@ async function syncSnapshotsForResource(resourceType: "vm" | "lxc", resourceName
   }>;
   const existingMap = new Map(existingRows.map((row) => [row.snapshot_name, row]));
 
-  const action = resourceType === "vm" ? "qemu_snapshot_list" : "lxc_snapshot_list";
-  const runtimeSnapshots = await callRunner<Array<{ name: string; description?: string; createdAt?: string }>>(action, { name: resourceName }).catch(() => []);
-
-  db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(resourceType, resourceName);
   const insert = db.prepare(`
     INSERT INTO snapshots (resource_type, resource_name, snapshot_name, description, created_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
-  for (const snapshot of runtimeSnapshots) {
-    const existing = existingMap.get(snapshot.name);
-    insert.run(
-      resourceType,
-      resourceName,
-      snapshot.name,
-      snapshot.description ?? existing?.description ?? null,
-      existing?.created_by ?? null,
-      normalizeSnapshotDate(snapshot.createdAt) || normalizeSnapshotDate(existing?.created_at) || new Date().toISOString(),
-    );
-  }
+  db.transaction(() => {
+    db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(resourceType, resourceName);
+    for (const snapshot of runtimeSnapshots) {
+      const existing = existingMap.get(snapshot.name);
+      insert.run(
+        resourceType,
+        resourceName,
+        snapshot.name,
+        snapshot.description ?? existing?.description ?? null,
+        existing?.created_by ?? null,
+        normalizeSnapshotDate(snapshot.createdAt) || normalizeSnapshotDate(existing?.created_at) || new Date().toISOString(),
+      );
+    }
+  })();
 }
 
 async function reconcileSnapshotMetadata() {
-  const [vmRows, lxcRows] = await Promise.all([
-    Promise.resolve(db.prepare("SELECT vm_name FROM qemu_vms ORDER BY vm_name").all() as Array<{ vm_name: string }>),
-    Promise.resolve(db.prepare("SELECT container_name FROM lxc_containers ORDER BY container_name").all() as Array<{ container_name: string }>),
-  ]);
-
-  for (const row of vmRows) {
-    await syncSnapshotsForResource("vm", row.vm_name);
-  }
-  for (const row of lxcRows) {
-    await syncSnapshotsForResource("lxc", row.container_name);
-  }
+  // The local runner knows nothing of the machines of other nodes.
+  const localNode = getLocalNodeName();
+  const guests = [
+    ...(db.prepare("SELECT vm_name AS name FROM qemu_vms WHERE node_name IS NULL OR node_name = ? ORDER BY vm_name").all(localNode) as Array<{ name: string }>).map((row) => ["vm", row.name] as const),
+    ...(db.prepare("SELECT container_name AS name FROM lxc_containers WHERE node_name IS NULL OR node_name = ? ORDER BY container_name").all(localNode) as Array<{ name: string }>).map((row) => ["lxc", row.name] as const),
+  ];
+  await mapLimit(guests, 6, ([type, name]) => syncSnapshotsForResource(type, name));
 }
 
 async function listPoolContent(poolName: string, poolPath: string): Promise<StoragePoolContentItem[]> {
@@ -6934,7 +7008,11 @@ app.put("/api/internal/docker/containers/:id/recreate", async (req, reply) => {
   const { id } = req.params as { id: string };
   const parsed = RecreateDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  return callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
+  return whileRekeying("docker", id, async () => {
+    const result = await callRunner<{ id?: string; name?: string }>("docker_recreate", { id, ...parsed.data, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
+    moveDockerMetadata(id, result, parsed.data.image, getLocalNodeName());
+    return result;
+  });
 });
 
 app.get("/api/internal/docker/containers/:id/details", async (req, reply) => {
@@ -9770,20 +9848,17 @@ app.put("/api/docker/containers/:id/recreate", async (req, reply) => {
   }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "docker.recreate", label: `Edit container ${id.slice(0, 12)}`, resourceType: "docker", resourceName: id, message: "Recreating container" });
-  return runInstantTask(task, ip, async () => {
+  return runInstantTask(task, ip, () => whileRekeying("docker", id, async () => {
     const result = node && !node.isLocal
-      ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/recreate`, {
+      ? await fetchRemoteNode<{ id?: string; name?: string }>(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/recreate`, {
           method: "PUT",
           body: JSON.stringify(parsed.data),
         })
-      : await callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS);
-    // If the container was renamed, keep the DB metadata in sync.
-    if (parsed.data.name && parsed.data.name !== id) {
-      db.prepare("UPDATE docker_containers SET container_name = ? WHERE container_id = ?").run(parsed.data.name, id);
-    }
+      : await callRunner<{ id?: string; name?: string }>("docker_recreate", { id, ...parsed.data, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS);
+    moveDockerMetadata(id, result, parsed.data.image, node?.name ?? getLocalNodeName());
     if (!node || node.isLocal) await syncFirewallState();
     return result;
-  });
+  }));
 });
 
 app.delete("/api/docker/containers/:id", async (req, reply) => {
@@ -13396,7 +13471,11 @@ function desktopErrFromRunner(err: unknown): never {
  * handle). For docker, the key (container id) is stable — only the container's
  * name/displayName changes. Returns the resource's canonical key after rename.
  */
-async function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
+function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
+  return whileRekeying(type, oldKey, () => renameResource(type, node, oldKey, newName));
+}
+
+async function renameResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
   if (!isValidResourceName(type, newName)) desktopErr(`Invalid ${type} name`, 400);
   const dc = listDatacenterNodes().find((n) => n.name === node);
   if (dc && !dc.isLocal) desktopErr("Rename is only supported on the local node", 400);
@@ -14074,7 +14153,9 @@ registerDesktopApi({
       .map(toDesktopTaskInfo);
   },
   getTask: (userId, role, taskId) => {
-    const t = backgroundTasks.get(taskId);
+    // Finished tasks are only in the database: the client polling one got
+    // "not found" instead of its result.
+    const t = getTaskRecord(taskId);
     if (!t) return null;
     if (role !== "ADMIN" && t.ownerUserId !== userId) return null; // not visible → treat as absent
     return toDesktopTaskInfo(t);

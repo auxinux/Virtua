@@ -358,6 +358,27 @@ describe("Docker volumes of a user", () => {
   });
 });
 
+describe("editing a container", () => {
+  it("keeps its owner and rights under the new id", async () => {
+    const oldId = "a".repeat(64);
+    const newId = "b".repeat(64);
+    db.prepare("INSERT INTO docker_containers (container_id, container_name, image, user_id, node_name) VALUES (?, 'web', 'nginx:1', ?, 'test-node')").run(oldId, alice.id);
+    db.prepare("INSERT INTO user_resource_acl (user_id, resource_type, resource_name, can_view) VALUES (?, 'docker', ?, 1)").run(bob.id, oldId);
+    let listed = oldId;
+    handlers.set("docker_containers", () => [{ id: listed, name: "web", state: "running", ports: [] }]);
+    handlers.set("docker_inspect", () => ({ name: "web", mounts: [], networks: ["bridge"] }));
+    handlers.set("docker_recreate", async () => {
+      listed = newId;
+      // A page polling meanwhile must not drop the row of the old id.
+      await admin.request("GET", "/api/docker/containers");
+      return { ok: true, id: newId, name: "web" };
+    });
+    expect((await alice.request("PUT", `/api/docker/containers/${oldId}/recreate`, { image: "nginx:2" })).status).toBe(200);
+    expect(db.prepare("SELECT container_id, image, user_id FROM docker_containers").all()).toEqual([{ container_id: newId, image: "nginx:2", user_id: alice.id }]);
+    expect((await bob.request("GET", "/api/docker/containers")).body).toHaveLength(1);
+  });
+});
+
 describe("storage quota on disks", () => {
   it("counts attached and enlarged disks", async () => {
     limits(alice.id, { allow_vm_modify: 1, max_storage_gb: 20 });
