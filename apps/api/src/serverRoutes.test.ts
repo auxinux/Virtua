@@ -126,6 +126,7 @@ beforeAll(async () => {
   const sock = path.join(root, "runner.sock");
   await new Promise<void>((resolve) => runner.listen(sock, resolve));
   Object.assign(process.env, {
+    AUXINUX_MAX_UPLOAD_GB: String(1 / 1024), // 1 MiB
     AUXINUX_DATA_DIR: root,
     AUXINUX_DB: path.join(root, "db", "auxinux.sqlite"),
     AUXINUX_RUNNER_SOCK: sock,
@@ -227,6 +228,15 @@ describe("library uploads", () => {
     expect(libraryRow("tools.iso")).toMatchObject({ owner_id: bob.id });
     expect((await bob.upload("tools.iso", "iso", "second", "local")).status).toBe(200);
     expect(fs.readdirSync(pool).filter((name) => name.includes(".part"))).toEqual([]);
+  });
+
+  it("refuses a file cut at the size limit instead of storing it", async () => {
+    const tooLarge = "x".repeat(1024 * 1024 + 1);
+    expect((await admin.upload("large.iso", "iso", tooLarge, "local")).status).toBe(413);
+    expect(libraryRow("large.iso")).toBeUndefined();
+    expect((await admin.upload("large.tar.gz", "", tooLarge, "local", "/api/backups/upload")).status).toBe(413);
+    expect(fs.readdirSync(pool, { recursive: true }).filter((name) => String(name).includes("large"))).toEqual([]);
+    expect((await admin.upload("large.iso", "iso", tooLarge.slice(1), "local")).status).toBe(200);
   });
 
   it("allow_iso_delete does not reach other users' files", async () => {

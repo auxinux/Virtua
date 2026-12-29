@@ -1326,7 +1326,9 @@ app.addHook("onSend", async (req, reply, payload) => {
   return payload;
 });
 
-await app.register(fastifyMultipart, { limits: { fileSize: 8 * 1024 * 1024 * 1024 } });
+/** Largest upload of an ISO, disk image or backup, in GiB. */
+const UPLOAD_MAX_GIB = Number(process.env.AUXINUX_MAX_UPLOAD_GB) || 8;
+await app.register(fastifyMultipart, { limits: { fileSize: Math.floor(UPLOAD_MAX_GIB * 1024 ** 3) } });
 await app.register(fastifyRateLimit, { max: 1200, timeWindow: 60_000 });
 await app.register(fastifyStatic, {
   root: UI_DIST_DIR,
@@ -4688,8 +4690,11 @@ async function listPoolContent(poolName: string, poolPath: string): Promise<Stor
 
   const vmDiskMap = new Map<string, { vmName: string; relation: string }>();
   const vmList = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vmList) {
-    const info = await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean; deviceType?: string }> }>("qemu_info", { name: vm.name }).catch(() => null);
+  const vmInfos = await mapLimit(vmList, 6, async (vm) => ({
+    vm,
+    info: await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean; deviceType?: string }> }>("qemu_info", { name: vm.name }).catch(() => null),
+  }));
+  for (const { vm, info } of vmInfos) {
     for (const disk of info?.disks ?? []) {
       if (!disk.source) continue;
       const normalized = await fs.promises.realpath(disk.source).catch(() => disk.source!);
@@ -4702,8 +4707,10 @@ async function listPoolContent(poolName: string, poolPath: string): Promise<Stor
 
   const files = await walkFiles(poolPath);
   const backingReferenceMap = new Map<string, string[]>();
-  for (const filePath of files) {
-    const backingPath = await getQemuBackingReference(filePath);
+  // One qemu-img per disk image: a few at a time instead of one after the other.
+  const backingPaths = await mapLimit(files, 4, (filePath) => getQemuBackingReference(filePath));
+  for (const [index, filePath] of files.entries()) {
+    const backingPath = backingPaths[index];
     if (!backingPath) continue;
     const normalizedFilePath = await fs.promises.realpath(filePath).catch(() => filePath);
     const normalizedBacking = await fs.promises.realpath(backingPath).catch(() => backingPath);
@@ -10613,7 +10620,7 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
       }
       // Past the size limit the stream just ends: without this check a cut disk
       // image or ISO was stored as if it were complete.
-      if (data.file.truncated) throw Object.assign(new Error("File too large"), { statusCode: 413 });
+      if (data.file.truncated) throw Object.assign(new Error(`File too large (max ${UPLOAD_MAX_GIB} GiB)`), { statusCode: 413 });
       await publishLibraryFile(actor, tempPath, destPath, filename, fileType, storagePool);
     } catch (err) {
       await fs.promises.unlink(tempPath).catch(() => {});
@@ -11759,7 +11766,7 @@ app.post("/api/backups/upload", async (req, reply) => {
       });
     });
     await pipeline(data.file, stream);
-    if (data.file.truncated) throw Object.assign(new Error("File too large"), { statusCode: 413 });
+    if (data.file.truncated) throw Object.assign(new Error(`File too large (max ${UPLOAD_MAX_GIB} GiB)`), { statusCode: 413 });
     // link() fails when the name was taken meanwhile; some shares have no hard links.
     await fs.promises.link(tempPath, destPath).then(() => fs.promises.unlink(tempPath), async (error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
