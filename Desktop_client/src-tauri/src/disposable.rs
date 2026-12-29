@@ -183,16 +183,19 @@ pub fn list_bases() -> Result<Vec<BaseInfo>, String> {
 /// Make a base out of a stopped VM (flattened copy of its disk, UEFI stores
 /// and TPM state). `remove_source`: the VM was only built for this.
 pub fn base_from_vm(vm_id: &str, os: Option<&str>, remove_source: bool) -> Result<BaseManifest, String> {
-    let vm = {
+    let (vm, claim) = {
         let _guard = inventory_guard();
-        read_local_vms()?.into_iter().find(|vm| vm.id == vm_id).ok_or("VM locale introuvable")?
+        let vm = read_local_vms()?.into_iter().find(|vm| vm.id == vm_id).ok_or("VM locale introuvable")?;
+        if vm.state != "stopped" || vm.pid.is_some() {
+            return Err(format!("Arrêtez « {} » avant d’en faire une base.", vm.name));
+        }
+        if vm.disposable.is_some() {
+            return Err("Une VM jetable ne peut pas servir de base : convertissez-la d’abord en VM normale.".into());
+        }
+        // Started during the copy, it would have given a torn disk.
+        let claim = busy::claim(&vm.id, &vm.name, "création d’une base")?;
+        (vm, claim)
     };
-    if vm.state != "stopped" || vm.pid.is_some() {
-        return Err(format!("Arrêtez « {} » avant d’en faire une base.", vm.name));
-    }
-    if vm.disposable.is_some() {
-        return Err("Une VM jetable ne peut pas servir de base : convertissez-la d’abord en VM normale.".into());
-    }
     let os = os.map(str::to_string).unwrap_or_else(|| {
         if vm.guest_os == "windows" { "windows11".into() } else { "debian13".into() }
     });
@@ -239,6 +242,7 @@ pub fn base_from_vm(vm_id: &str, os: Option<&str>, remove_source: bool) -> Resul
     match result {
         Ok(manifest) => {
             fs::rename(&partial, &dir).map_err(|e| e.to_string())?;
+            drop(claim);
             if remove_source {
                 let _guard = inventory_guard();
                 let _ = local_delete_vm_blocking(vm.id.clone(), true);
@@ -285,9 +289,10 @@ pub fn export_base(id: &str) -> Result<String, String> {
     platform::output(convert, Duration::from_secs(4 * 3600)).map_err(|e| format!("Compression du disque impossible : {e}"))?;
     manifest.disk_sha256 = Some(sha256_file(&scratch.join("disk.qcow2"))?);
     manifest.source = "depot".into();
-    let name = format!("{}-{}.vmtmp", manifest.os, manifest.architecture);
+    let name = format!("{}.vmtmp", safe_file_name(&format!("{}-{}", manifest.os, manifest.architecture))?);
     let out = PathBuf::from(&config.export_dir).join(&name);
-    let file = fs::File::create(&out).map_err(|e| e.to_string())?;
+    let draft = busy::Draft::new(&out);
+    let file = fs::File::create(draft.path()).map_err(|e| e.to_string())?;
     let mut tar = tar::Builder::new(file);
     let manifest_raw = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let mut header = tar::Header::new_gnu();
@@ -304,7 +309,8 @@ pub fn export_base(id: &str) -> Result<String, String> {
     }
     // The TPM state stays on this computer: a shared TPM identity is not what
     // a new copy wants.
-    tar.finish().map_err(|e| e.to_string())?;
+    tar.into_inner().map_err(|e| e.to_string())?;
+    draft.keep().map_err(|e| e.to_string())?;
     Ok(out.to_string_lossy().to_string())
 }
 
@@ -315,31 +321,72 @@ impl Drop for ScratchDirGuard {
     }
 }
 
-/// Unpack a `.vmtmp` into the bases (checked: safe paths, manifest, sha256).
-pub fn import_vmtmp(file: &Path) -> Result<BaseManifest, String> {
-    let staging = bases_dir()?.join(format!(".import-{}", now_id()));
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let _cleanup = ScratchDirGuard(staging.clone());
+/// The files of a `.vmtmp` worth unpacking. Ordinary files only: a symbolic
+/// link named `disk.qcow2` would have made a base out of any file (or device)
+/// of this computer.
+fn vmtmp_entry(kind: tar::EntryType, path: &Path) -> Option<String> {
+    let name = path.to_str()?.to_string();
+    let known = name == "manifest.json" || name == "disk.qcow2" || (name.starts_with("disk.") && name.ends_with(".fd"));
+    (known && !name.contains(['/', '\\']) && kind == tar::EntryType::Regular && tar_entry_is_safe(path)).then_some(name)
+}
+
+/// The manifest comes from the file: its values end up in QEMU's command line
+/// and in file names. Same rules as a VM created by hand.
+fn sanitize_manifest(manifest: &mut BaseManifest) {
+    let clean = |value: &str, max: usize| -> String { value.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string() };
+    manifest.os = match manifest.os.as_str() {
+        "windows11" => "windows11".into(),
+        "debian13" => "debian13".into(),
+        other => {
+            let short: String = other.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+            if short.is_empty() { "systeme".into() } else { short }
+        }
+    };
+    manifest.label = clean(&manifest.label, 80);
+    if manifest.label.is_empty() {
+        manifest.label = os_label(&manifest.os).to_string();
+    }
+    manifest.architecture = normalize_arch(&manifest.architecture);
+    manifest.guest_os = normalize_guest_os(Some(manifest.guest_os.clone()));
+    manifest.disk_bus = normalize_disk_bus(&manifest.architecture, Some(manifest.disk_bus.clone()));
+    manifest.network_model = normalize_network_model(Some(manifest.network_model.clone()));
+    manifest.gpu_model = normalize_gpu_model(Some(manifest.gpu_model.clone()));
+    manifest.cpu = manifest.cpu.clamp(1, 256);
+    manifest.memory_mib = manifest.memory_mib.clamp(256, 1024 * 1024);
+}
+
+fn unpack_vmtmp(file: &Path, staging: &Path) -> Result<BaseManifest, String> {
     let mut archive = tar::Archive::new(fs::File::open(file).map_err(|e| e.to_string())?);
     for entry in archive.entries().map_err(|e| format!("Fichier .vmtmp illisible : {e}"))? {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path().map_err(|e| e.to_string())?.to_path_buf();
-        let name = path.to_string_lossy().to_string();
-        let allowed = name == "manifest.json" || name == "disk.qcow2" || (name.starts_with("disk.") && name.ends_with(".fd") && !name.contains('/'));
-        if !allowed || !tar_entry_is_safe(&path) {
-            continue;
-        }
+        let Some(name) = vmtmp_entry(entry.header().entry_type(), &path) else { continue };
         entry.unpack(staging.join(&name)).map_err(|e| e.to_string())?;
     }
-    let mut manifest = read_manifest(&staging)?;
-    if !staging.join("disk.qcow2").is_file() {
+    let mut manifest = read_manifest(staging)?;
+    let disk = staging.join("disk.qcow2");
+    if !disk.is_file() {
         return Err("Le fichier .vmtmp ne contient pas de disque".into());
     }
     if let Some(expected) = &manifest.disk_sha256 {
-        if &sha256_file(&staging.join("disk.qcow2"))? != expected {
+        if &sha256_file(&disk)? != expected {
             return Err("Le disque du .vmtmp est corrompu (somme de contrôle)".into());
         }
     }
+    // The checksum comes from the same file: it says nothing about what the
+    // disk refers to. A backing or data file is a path of this computer.
+    check_template_disk(&disk)?;
+    sanitize_manifest(&mut manifest);
+    Ok(manifest)
+}
+
+/// Unpack a `.vmtmp` into the bases (checked: safe paths, manifest, sha256,
+/// self-contained disk).
+pub fn import_vmtmp(file: &Path) -> Result<BaseManifest, String> {
+    let staging = bases_dir()?.join(format!(".import-{}", now_id()));
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let _cleanup = ScratchDirGuard(staging.clone());
+    let mut manifest = unpack_vmtmp(file, &staging)?;
     let host = normalize_arch(env::consts::ARCH);
     if manifest.architecture != host {
         return Err(format!("Base {} : cet ordinateur est {}.", manifest.architecture, host));
@@ -427,7 +474,7 @@ pub fn launch(base_id: &str, strict: bool, network: &str) -> Result<LocalVm, Str
     validate_qemu_path(&dir.join("disk.qcow2").to_string_lossy(), "de base")?;
     new_overlay(&dir.join("disk.qcow2"), &overlay)?;
 
-    let vm = {
+    let registered = (|| -> Result<LocalVm, String> {
         let _guard = inventory_guard();
         let mut vms = read_local_vms()?;
         let number = (1..).find(|n| !vms.iter().any(|vm| vm.name == format!("Jetable {} #{n}", os_label(&manifest.os)))).unwrap_or(1);
@@ -456,8 +503,12 @@ pub fn launch(base_id: &str, strict: bool, network: &str) -> Result<LocalVm, Str
         seed_from_base(&dir, &vm)?;
         vms.push(vm.clone());
         write_local_vms(&vms)?;
-        vm
-    };
+        Ok(vm)
+    })();
+    let vm = registered.inspect_err(|_| {
+        // Nothing refers to it: it would stay on the disk for ever.
+        let _ = fs::remove_file(&overlay);
+    })?;
     if manifest.guest_os == "windows" {
         let _ = unified::remember_password(&vm.id, quickcreate::PASSWORD);
     }
@@ -467,7 +518,7 @@ pub fn launch(base_id: &str, strict: bool, network: &str) -> Result<LocalVm, Str
 
 /// `discard` | `reset` | `convert` | `keep` on a stopped disposable VM.
 pub fn act(vm_id: &str, action: &str) -> Result<Option<LocalVm>, String> {
-    let _guard = inventory_guard();
+    let guard = inventory_guard();
     let mut vms = read_local_vms()?;
     let index = vms.iter().position(|vm| vm.id == vm_id).ok_or("VM locale introuvable")?;
     let vm = vms[index].clone();
@@ -475,6 +526,7 @@ pub fn act(vm_id: &str, action: &str) -> Result<Option<LocalVm>, String> {
     if action == "keep" {
         return Ok(Some(vm));
     }
+    busy::ensure_free(&vm.id, &vm.name)?;
     if action != "discard" && vm_process_alive(&vm) {
         return Err("Arrêtez la VM d’abord.".into());
     }
@@ -486,37 +538,61 @@ pub fn act(vm_id: &str, action: &str) -> Result<Option<LocalVm>, String> {
         }
         "reset" => {
             let dir = base_dir(&disposable.base_id)?;
-            let _ = fs::remove_file(&vm.disk_path);
-            new_overlay(&dir.join("disk.qcow2"), Path::new(&vm.disk_path))?;
+            // The new overlay first: without its base (or qemu-img) the VM
+            // used to lose its disk for nothing.
+            let draft = busy::Draft::new(Path::new(&vm.disk_path));
+            new_overlay(&dir.join("disk.qcow2"), draft.path())?;
+            draft.keep().map_err(|e| format!("Disque jetable impossible : {e}"))?;
             seed_from_base(&dir, &vm)?;
             vms[index].updated_at = now_string();
             write_local_vms(&vms)?;
             Ok(Some(vms[index].clone()))
         }
         "convert" => {
-            let config = read_storage_config()?;
-            let name = vm.name.replacen("Jetable ", "", 1);
-            let target = PathBuf::from(&config.disk_dir).join(format!("{}-{}.qcow2", safe_file_name(&name)?, now_id()));
-            let mut convert = platform::command(&qemu_img()?);
-            convert.args(["convert", "-O", "qcow2"]).arg(&vm.disk_path).arg(&target);
-            platform::output(convert, Duration::from_secs(4 * 3600)).map_err(|e| format!("Conversion impossible : {e}"))?;
-            // Move the UEFI stores along with the disk, then drop the overlay.
-            for (path, suffix) in companion_files(Path::new(&vm.disk_path)) {
-                let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let _ = fs::rename(&path, target.with_file_name(format!("{stem}.{suffix}")));
-            }
-            let _ = fs::remove_file(&vm.disk_path);
-            let entry = &mut vms[index];
-            entry.disk_path = target.to_string_lossy().to_string();
-            entry.disposable = None;
-            entry.name = name;
-            entry.updated_at = now_string();
-            let converted = entry.clone();
-            write_local_vms(&vms)?;
-            Ok(Some(converted))
+            let _claim = busy::claim(&vm.id, &vm.name, "conversion")?;
+            drop(guard);
+            convert(&vm)
         }
         _ => Err("Action inconnue".into()),
     }
+}
+
+/// A disposable VM becomes an ordinary one: its disk no longer needs the base.
+/// The VM is claimed; the inventory is only locked to record the result.
+fn convert(vm: &LocalVm) -> Result<Option<LocalVm>, String> {
+    let config = read_storage_config()?;
+    let name = vm.name.replacen("Jetable ", "", 1);
+    let target = PathBuf::from(&config.disk_dir).join(format!("{}-{}.qcow2", safe_file_name(&name)?, now_id()));
+    let draft = busy::Draft::new(&target);
+    let mut convert = platform::command(&qemu_img()?);
+    convert.args(["convert", "-O", "qcow2"]).arg(&vm.disk_path).arg(draft.path());
+    platform::output(convert, Duration::from_secs(4 * 3600)).map_err(|e| format!("Conversion impossible : {e}"))?;
+    draft.keep().map_err(|e| format!("Conversion impossible : {e}"))?;
+
+    let recorded = (|| -> Result<LocalVm, String> {
+        let _guard = inventory_guard();
+        // UEFI stores next to the new disk; the old ones go once it is recorded.
+        for (path, suffix) in companion_files(Path::new(&vm.disk_path)) {
+            let stem = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            fs::copy(&path, target.with_file_name(format!("{stem}.{suffix}"))).map_err(|e| e.to_string())?;
+        }
+        let mut vms = read_local_vms()?;
+        let entry = vms.iter_mut().find(|other| other.id == vm.id).ok_or("VM locale introuvable")?;
+        entry.disk_path = target.to_string_lossy().to_string();
+        entry.disposable = None;
+        entry.name = name;
+        entry.updated_at = now_string();
+        let converted = entry.clone();
+        write_local_vms(&vms)?;
+        Ok(converted)
+    })();
+    // Whichever disk the inventory does not name goes, with its stores.
+    let unused = if recorded.is_ok() { Path::new(&vm.disk_path) } else { target.as_path() };
+    for (path, _) in companion_files(unused) {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_file(unused);
+    recorded.map(Some)
 }
 
 // ── Tauri commands ──────────────────────────────────────────────────────────
@@ -591,6 +667,75 @@ mod tests {
         assert!(!manifest.tpm2);
         let again: BaseManifest = serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
         assert_eq!(again, manifest);
+    }
+
+    fn vmtmp(dir: &Path, disk: &[u8], manifest: &str, link: Option<&str>) -> PathBuf {
+        let path = dir.join("base.vmtmp");
+        let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
+        let mut add = |name: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, data).unwrap();
+        };
+        add("manifest.json", manifest.as_bytes());
+        if link.is_none() {
+            add("disk.qcow2", disk);
+        }
+        if let Some(target) = link {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            tar.append_link(&mut header, "disk.qcow2", target).unwrap();
+        }
+        tar.finish().unwrap();
+        path
+    }
+
+    fn qcow2(backing: u64) -> Vec<u8> {
+        let mut header = vec![0_u8; 512];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[4..8].copy_from_slice(&3_u32.to_be_bytes());
+        header[8..16].copy_from_slice(&backing.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn a_vmtmp_never_brings_in_a_file_of_this_computer() {
+        let dir = std::env::temp_dir().join(format!("virtua-vmtmp-{}", random_token()));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let manifest = r#"{"id":"x","label":"Base","os":"debian13","architecture":"amd64","guestOs":"other","cpu":2,"memoryMib":4096,"diskGib":60,"createdAt":"0"}"#;
+        // Its disk is a copy-on-write layer over a private file.
+        let error = unpack_vmtmp(&vmtmp(&dir, &qcow2(256), manifest, None), &staging).unwrap_err();
+        assert!(error.contains("backing file"), "{error}");
+        // Its disk is a link to a private file: left out, so no disk at all.
+        let _ = fs::remove_file(staging.join("disk.qcow2"));
+        let secret = dir.join("id_ed25519");
+        fs::write(&secret, qcow2(0)).unwrap();
+        let error = unpack_vmtmp(&vmtmp(&dir, b"", manifest, Some(&secret.to_string_lossy())), &staging).unwrap_err();
+        assert!(error.contains("ne contient pas de disque"), "{error}");
+        assert!(fs::symlink_metadata(staging.join("disk.qcow2")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vmtmp_manifest_is_brought_back_to_known_values() {
+        let raw = r#"{"id":"x","label":"Base\nrouge","os":"../../tmp/x","architecture":"x86_64","guestOs":"beos","cpu":0,"memoryMib":1,"diskGib":60,
+            "createdAt":"0","diskBus":"virtio,file=/etc/shadow","networkModel":"e1000,netdev=x","gpuModel":"std -monitor stdio"}"#;
+        let mut manifest: BaseManifest = serde_json::from_str(raw).unwrap();
+        sanitize_manifest(&mut manifest);
+        assert_eq!(manifest.os, "tmpx");
+        assert_eq!(manifest.label, "Baserouge");
+        assert_eq!(manifest.architecture, "amd64");
+        assert_eq!((manifest.cpu, manifest.memory_mib), (1, 256));
+        for value in [&manifest.disk_bus, &manifest.network_model, &manifest.gpu_model, &manifest.guest_os] {
+            assert!(value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{value}");
+        }
+        assert!(vmtmp_entry(tar::EntryType::Regular, Path::new("disk.secboot-vars.fd")).is_some());
+        assert!(vmtmp_entry(tar::EntryType::Regular, Path::new("../disk.qcow2")).is_none());
+        assert!(vmtmp_entry(tar::EntryType::Link, Path::new("disk.qcow2")).is_none());
     }
 
     #[test]

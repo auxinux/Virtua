@@ -50,7 +50,7 @@ pub fn add_tool_dir(dir: &Path) -> Result<(), String> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&file, serde_json::to_string_pretty(&dirs).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    write_json_atomic(&file, &serde_json::to_string_pretty(&dirs).map_err(|e| e.to_string())?)?;
     forget_caches();
     Ok(())
 }
@@ -179,6 +179,8 @@ pub fn output(mut cmd: Command, timeout: Duration) -> Result<String, String> {
     let out = std::thread::spawn(move || read(Box::new(stdout)));
     let err = std::thread::spawn(move || read(Box::new(stderr)));
     let started = std::time::Instant::now();
+    // Most probes answer in a few milliseconds: do not make them all last 50.
+    let mut pause = Duration::from_millis(2);
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
@@ -188,7 +190,8 @@ pub fn output(mut cmd: Command, timeout: Duration) -> Result<String, String> {
             let _ = child.wait();
             return Err("Délai dépassé. Consultez les journaux puis réessayez.".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     };
     let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default())
         .trim()
@@ -327,15 +330,47 @@ pub fn forget_caches() {
 /// Windows hands a process its PATH at creation: a tool installed by winget
 /// during this session is invisible until relaunch. Re-read the machine and
 /// user PATH so the freshly installed engine is usable right away.
+/// The value in `reg query … /v Path`: `    Path    REG_EXPAND_SZ    C:\…`.
+/// Everything after the type: cut at the first space, "C:\Program Files\qemu"
+/// was lost and a tool just installed was only found after a restart.
+#[cfg(any(windows, test))]
+fn registry_value(raw: &str, key: &str) -> Option<String> {
+    raw.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(key)?.strip_prefix(char::is_whitespace)?.trim_start();
+        let (kind, value) = rest.split_once(char::is_whitespace)?;
+        kind.starts_with("REG_").then(|| value.trim().to_string()).filter(|value| !value.is_empty())
+    })
+}
+
+/// `%SystemRoot%\system32` as a REG_EXPAND_SZ stores it.
+#[cfg(any(windows, test))]
+fn expand_variables(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%').and_then(|end| Some((lookup(&after[..end])?, end))) {
+            Some((found, end)) => {
+                out.push_str(&found);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
 #[cfg(windows)]
 pub fn refresh_path_from_registry() {
     let query = |root: &str, key: &str| -> Option<String> {
         let mut cmd = command("reg");
         cmd.args(["query", root, "/v", key]);
         let raw = output(cmd, Duration::from_secs(10)).ok()?;
-        raw.lines()
-            .find(|line| line.trim_start().starts_with(key))
-            .and_then(|line| line.split_whitespace().nth(2).map(str::to_string))
+        registry_value(&raw, key).map(|value| expand_variables(&value, |name| env::var(name).ok()))
     };
     let machine = query(
         "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
@@ -645,50 +680,52 @@ pub fn terminate(pid: u32) -> Result<(), String> {
 /// uptime of several VMs from one process-table pass and two CPU samples.
 /// The inventory refresh used to check each VM with up to two full process
 /// refreshes, then sample metrics separately: four scans per VM per poll.
+///
+/// The process table entries are kept from one call to the next: the CPU use is
+/// then measured over the time in between, instead of a 200 ms pause in every
+/// call, with the inventory locked.
 pub fn qemu_processes(expected: &[(u32, Vec<String>)]) -> HashMap<u32, (f32, u64, u64)> {
+    struct Sampler {
+        system: sysinfo::System,
+        at: Option<std::time::Instant>,
+        cpu: HashMap<u32, f32>,
+    }
+    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+
     let mut result = HashMap::new();
     if expected.is_empty() {
         return result;
     }
-    let wanted: Vec<sysinfo::Pid> = expected.iter().map(|(p, _)| sysinfo::Pid::from_u32(*p)).collect();
-    let mut system = sysinfo::System::new();
-    let first = sysinfo::ProcessRefreshKind::nothing()
-        .with_cpu()
+    let mut guard = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
+    let sampler = guard.get_or_insert_with(|| Sampler { system: sysinfo::System::new(), at: None, cpu: HashMap::new() });
+    // Two samples too close to each other say nothing about the CPU.
+    let measured = sampler.at.is_some_and(|at| at.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut kind = sysinfo::ProcessRefreshKind::nothing()
         .with_memory()
-        .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet);
-    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&wanted), true, first);
-    let alive: Vec<sysinfo::Pid> = expected
-        .iter()
-        .filter(|(pid, names)| {
-            system.process(sysinfo::Pid::from_u32(*pid)).is_some_and(|process| {
-                process.status() != sysinfo::ProcessStatus::Zombie
-                    && process.cmd().windows(2).any(|pair| {
-                        pair[0] == "-name" && names.iter().any(|name| pair[1] == name.as_str())
-                    })
-            })
-        })
-        .map(|(pid, _)| sysinfo::Pid::from_u32(*pid))
-        .collect();
-    if alive.is_empty() {
-        return result;
+        // Read again each time: a recycled PID must not pass for the VM.
+        .with_cmd(sysinfo::UpdateKind::Always);
+    if measured || sampler.at.is_none() {
+        kind = kind.with_cpu();
+        sampler.at = Some(std::time::Instant::now());
     }
-    // A single sample always reports 0% CPU: sysinfo needs two.
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    let second = sysinfo::ProcessRefreshKind::nothing().with_cpu().with_memory();
-    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&alive), true, second);
+    let wanted: Vec<sysinfo::Pid> = expected.iter().map(|(p, _)| sysinfo::Pid::from_u32(*p)).collect();
+    sampler.system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&wanted), true, kind);
     let cores = logical_cores();
-    for pid in alive {
-        if let Some(process) = system.process(pid) {
-            result.insert(
-                pid.as_u32(),
-                (
-                    (process.cpu_usage() / cores).clamp(0.0, 100.0),
-                    process.memory(),
-                    process.run_time(),
-                ),
-            );
+    let mut cpu = HashMap::new();
+    for (pid, names) in expected {
+        let Some(process) = sampler.system.process(sysinfo::Pid::from_u32(*pid)) else { continue };
+        let ours = process.status() != sysinfo::ProcessStatus::Zombie
+            && process.cmd().windows(2).any(|pair| pair[0] == "-name" && names.iter().any(|name| pair[1] == name.as_str()));
+        if !ours {
+            continue;
         }
+        let known = sampler.cpu.get(pid).copied();
+        // The first sample of a process has nothing to compare with.
+        let usage = if measured { (process.cpu_usage() / cores).clamp(0.0, 100.0) } else { known.unwrap_or(0.0) };
+        cpu.insert(*pid, usage);
+        result.insert(*pid, (usage, process.memory(), process.run_time()));
     }
+    sampler.cpu = cpu;
     result
 }
 
@@ -877,6 +914,15 @@ mod process_tests {
         let _ = child.wait();
         assert!(valid);
         assert!(!wrong);
+    }
+    #[test]
+    fn the_registry_path_keeps_its_spaces_and_variables() {
+        let raw = "\r\nHKEY_CURRENT_USER\\Environment\r\n    PathExt    REG_SZ    .EXE\r\n    Path    REG_EXPAND_SZ    %LOCALAPPDATA%\\Apps;C:\\Program Files\\qemu;100%\r\n\r\n";
+        let value = registry_value(raw, "Path").unwrap();
+        assert_eq!(value, "%LOCALAPPDATA%\\Apps;C:\\Program Files\\qemu;100%");
+        let expanded = expand_variables(&value, |name| (name == "LOCALAPPDATA").then(|| "C:\\Users\\a b\\Local".to_string()));
+        assert_eq!(expanded, "C:\\Users\\a b\\Local\\Apps;C:\\Program Files\\qemu;100%");
+        assert_eq!(registry_value("ERROR: not found", "Path"), None);
     }
     #[test]
     fn qemu_processes_match_the_name_and_report_metrics() {

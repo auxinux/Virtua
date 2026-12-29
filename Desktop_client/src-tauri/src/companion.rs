@@ -337,6 +337,9 @@ fn prepare_inner(report: &dyn Fn(&str)) -> Result<(), String> {
             ));
         }
         vm.pid = Some(child.id());
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         save(&vm)?;
     }
     report(
