@@ -13,6 +13,7 @@ import { domainExists, listDomainNames, virsh, virshBatch } from "./virshCli.js"
 import { withGuestOp, withKeyedLock, type GuestOp } from "./guestOps.js";
 import { ReadCache } from "./readCache.js";
 import { assertFreeSpace } from "./diskSpace.js";
+import { clampTail, processUptimeSeconds, readFileTail } from "./procFs.js";
 import { writeFileAtomic } from "./atomicFile.js";
 import { sanitizeRestoredDomainXml } from "./restoredDomainXml.js";
 import { runnerTmpFile } from "./privateTmp.js";
@@ -74,20 +75,6 @@ import {
 import { createReadStream } from "fs";
 
 const execFileAsync = promisify(execFile);
-
-/** Elapsed running time (seconds) of a host process, from /proc (no `ps` per poll). */
-async function processUptimeSeconds(pid: number): Promise<number | undefined> {
-  if (!Number.isFinite(pid) || pid <= 0) return undefined;
-  try {
-    const [stat, uptime] = await Promise.all([fs.readFile(`/proc/${pid}/stat`, "utf8"), fs.readFile("/proc/uptime", "utf8")]);
-    // Field 22 (starttime, in USER_HZ = 100); the command name may contain spaces.
-    const startTicks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
-    const secs = Math.floor(parseFloat(uptime) - startTicks / 100);
-    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /** Whether the domain XML provisions the org.qemu.guest_agent.0 virtio channel. */
 function hasGuestAgentChannel(xml: string): boolean {
@@ -2550,27 +2537,10 @@ async function getVmStats(name: string) {
 }
 
 async function getVmLogs(name: string, tail: number) {
-  const lines = Math.min(Math.max(1, Math.floor(Number(tail)) || 100), 10_000);
   try {
-    return await readFileTail(`/var/log/libvirt/qemu/${name}.log`, lines);
+    return await readFileTail(`/var/log/libvirt/qemu/${name}.log`, clampTail(tail));
   } catch {
     return "";
-  }
-}
-
-/** Last lines of a log without loading all of it (a chatty VM log can reach gigabytes). */
-async function readFileTail(file: string, lines: number, maxBytes = 2 * 1024 * 1024): Promise<string> {
-  const handle = await fs.open(file, "r");
-  try {
-    const { size } = await handle.stat();
-    const length = Math.min(size, maxBytes);
-    const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, size - length);
-    const all = buffer.toString("utf8").split("\n");
-    if (size > length) all.shift(); // cut line
-    return all.slice(-lines).join("\n");
-  } finally {
-    await handle.close();
   }
 }
 

@@ -12,6 +12,26 @@ export function isExternalRootfs(containerDir: string, rootfsPath: string): bool
 }
 
 /**
+ * Extended attributes worth carrying in an archive: ACLs, file capabilities
+ * (ping, newuidmap… lost them in every backup) and user attributes. Never
+ * trusted.* and the like from an uploaded archive.
+ */
+export const XATTR_ARGS = ["--acls", "--xattrs", "--xattrs-include=security.capability", "--xattrs-include=user.*"];
+
+/**
+ * A config after its container moved: every path under the old container
+ * directory (rootfs, fstab, hooks, log) or the old external rootfs is
+ * repointed, and the host name follows.
+ */
+export function retargetContainerConfig(cfg: string, move: { from: string; to: string; name: string; rootfsFrom?: string; rootfsTo?: string }): string {
+  const repoint = (text: string, from: string, to: string) =>
+    text.replace(new RegExp(`${from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[/\\s:]|$)`, "gm"), () => to);
+  let out = repoint(cfg, move.from, move.to);
+  if (move.rootfsFrom && move.rootfsTo) out = repoint(out, move.rootfsFrom, move.rootfsTo);
+  return out.replace(/^(\s*lxc\.uts\.name\s*=).*$/gim, (_all, key: string) => `${key} ${move.name}`);
+}
+
+/**
  * tar members for an LXC backup.
  *
  * Relative members (-C <parent> <name>) rather than absolute paths, so the
@@ -25,6 +45,7 @@ export function buildBackupTarArgs(containerDir: string, externalRootfs?: string
     // Container uids/gids only mean something as numbers: stored as names they
     // would be remapped through the host's /etc/passwd on restore.
     "--numeric-owner",
+    ...XATTR_ARGS,
     "-cf",
     "-",
     "-C", path.dirname(containerDir), path.basename(containerDir),

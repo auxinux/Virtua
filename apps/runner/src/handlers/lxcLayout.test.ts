@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isExternalRootfs, buildBackupTarArgs, checkSnapshotRestorable } from "./lxcLayout";
+import { isExternalRootfs, buildBackupTarArgs, retargetContainerConfig, XATTR_ARGS, checkSnapshotRestorable } from "./lxcLayout";
 
 describe("isExternalRootfs", () => {
   it("treats the classic layout as internal", () => {
@@ -19,7 +19,7 @@ describe("buildBackupTarArgs", () => {
   it("archives only the container directory in the classic layout", () => {
     const args = buildBackupTarArgs("/var/lib/lxc/web");
     expect(args).toEqual([
-      "--warning=no-file-changed", "--warning=no-file-removed", "--numeric-owner", "-cf", "-",
+      "--warning=no-file-changed", "--warning=no-file-removed", "--numeric-owner", ...XATTR_ARGS, "-cf", "-",
       "-C", "/var/lib/lxc", "web",
     ]);
   });
@@ -29,7 +29,7 @@ describe("buildBackupTarArgs", () => {
   it("also archives a relocated rootfs as a sibling member", () => {
     const args = buildBackupTarArgs("/var/lib/lxc/web", "/srv/pool/web/rootfs");
     expect(args).toEqual([
-      "--warning=no-file-changed", "--warning=no-file-removed", "--numeric-owner", "-cf", "-",
+      "--warning=no-file-changed", "--warning=no-file-removed", "--numeric-owner", ...XATTR_ARGS, "-cf", "-",
       "-C", "/var/lib/lxc", "web",
       "-C", "/srv/pool/web", "rootfs",
     ]);
@@ -64,5 +64,16 @@ describe("checkSnapshotRestorable", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toContain("contains no filesystem data");
     expect(result.reason).toContain("/srv/pool/web/rootfs");
+  });
+});
+
+describe("retargetContainerConfig", () => {
+  const cfg = "lxc.include = /usr/share/lxc/config/common.conf\nlxc.uts.name = web\nlxc.rootfs.path = dir:/srv/pool/web/rootfs\nlxc.mount.fstab = /var/lib/lxc/web/fstab\nlxc.mount.entry = /var/lib/lxc/web2/x x none bind 0 0\n";
+  it("repoints the container's own paths only", () => {
+    const out = retargetContainerConfig(cfg, { from: "/var/lib/lxc/web", to: "/var/lib/lxc/a$&b", name: "shop", rootfsFrom: "/srv/pool/web/rootfs", rootfsTo: "/srv/pool/shop/rootfs" });
+    expect(out).toContain("lxc.uts.name = shop\n");
+    expect(out).toContain("dir:/srv/pool/shop/rootfs\n");
+    expect(out).toContain("lxc.mount.fstab = /var/lib/lxc/a$&b/fstab");
+    expect(out).toContain("/var/lib/lxc/web2/x");
   });
 });
