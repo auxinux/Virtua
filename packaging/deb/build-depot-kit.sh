@@ -122,7 +122,8 @@ Where to put files:
   - virtuaos-cli_<version>_amd64.deb
 
 What it does:
-  - optionally builds the two .deb files first
+  - with --build, builds virtuaos-cli first; auxinux-virtua is built from a full
+    source checkout and copied into packaging/deb/out/
   - runs packaging/deb/publish-repo.sh --deploy
   - syncs VirtuaOS/releases into /var/www/dep.auxinux.ca/VIRTUAOS
 HELP
@@ -133,8 +134,8 @@ HELP
 done
 
 if [[ "${MODE}" == "build-and-publish" ]]; then
+  # auxinux-virtua cannot be built here: the kit does not carry the sources.
   ./build-virtuaos-deb.sh
-  ./build-deb.sh
 fi
 
 GPG_KEY_ID="${GPG_KEY_ID:-repo@auxinux.ca}" ./publish-repo.sh --deploy
@@ -180,7 +181,7 @@ done
 
 cd "${ROOT}/Kernel/VirtuaOS"
 if [[ "${EUID}" -eq 0 ]]; then
-  exec GPG_KEY="${GPG_KEY:-repo@auxinux.ca}" ./build-depot-kernel.sh "${IMPORT_DIR}"
+  exec env GPG_KEY="${GPG_KEY:-repo@auxinux.ca}" ./build-depot-kernel.sh "${IMPORT_DIR}"
 else
   exec sudo GPG_KEY="${GPG_KEY:-repo@auxinux.ca}" ./build-depot-kernel.sh "${IMPORT_DIR}"
 fi
@@ -231,17 +232,19 @@ cd /home/debian/virtua-depot-kit___VERSION___all
 ./publish-kernel.sh /tmp/virtua-kernel
 ```
 
-If you want to build the app packages on the repository server too, run:
+To build virtuaos-cli on the repository server too, run:
 
 ```bash
 cd /home/debian/virtua-depot-kit___VERSION___all/packaging/deb
 ./build-virtuaos-deb.sh
-./build-deb.sh
 ```
 
+`auxinux-virtua` cannot be built from the kit, which does not carry the
+application sources: build it from a full checkout and copy the `.deb` here.
+
 The scripts expect to run from inside this extracted tree so their relative
-paths remain valid. `./publish-virtua.sh --build` now works because the crate is
-included in the kit.
+paths remain valid. `./publish-virtua.sh --build` builds `virtuaos-cli`, whose
+crate is included in the kit, then publishes.
 EOF
 perl -0pe "s/__VERSION__/${VERSION}/g" "${bundle_dir}/README.md" > "${bundle_dir}/README.md.tmp"
 mv -f "${bundle_dir}/README.md.tmp" "${bundle_dir}/README.md"

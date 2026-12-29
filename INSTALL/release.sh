@@ -218,7 +218,11 @@ create_archive() {
             --exclude=".git" \
             --exclude=".gitignore" \
             --exclude="*.env" \
-            --exclude="*.env.local" \
+            --include=".env.example" \
+            --exclude=".env.*" \
+            --exclude=".claude" \
+            --exclude="*.sqlite" \
+            --exclude="*.sqlite-*" \
             --exclude="*.log" \
             --exclude=".DS_Store" \
             --exclude="*.swp" \
@@ -239,11 +243,11 @@ create_archive() {
             "$dest/"
     else
         cp -r "$PROJECT_DIR/." "$dest/"
-        rm -rf "$dest/node_modules" "$dest/.git" "$dest/Client_Desktop" "$dest/OS" \
+        rm -rf "$dest/node_modules" "$dest/.git" "$dest/.claude" "$dest/Client_Desktop" "$dest/OS" \
                "$dest/packaging/deb/out" "$dest/packaging/deb/repo"
         find "$dest" -name "node_modules" -type d -exec rm -rf {} + 2>/dev/null || true
         find "$dest" -name "target" -type d -prune -exec rm -rf {} + 2>/dev/null || true
-        find "$dest" -name "*.env" -delete 2>/dev/null || true
+        find "$dest" \( -name "*.env" -o -name ".env.*" ! -name ".env.example" -o -name "*.sqlite" -o -name "*.sqlite-*" \) -delete 2>/dev/null || true
         find "$dest" -name "*.log" -delete 2>/dev/null || true
         find "$dest" -name ".DS_Store" -delete 2>/dev/null || true
     fi
