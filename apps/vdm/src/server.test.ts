@@ -150,6 +150,14 @@ describe("sessions", () => {
   });
 });
 
+describe("the web app's files", () => {
+  it("answers 404 for a file of an earlier build instead of the page's HTML", async () => {
+    const res = await app.inject({ method: "GET", url: "/assets/VmsPage-0ldHash0.js" });
+    expect(res.statusCode).toBe(404);
+    expect(res.headers["content-type"]).toMatch(/json/);
+  });
+});
+
 describe("what a viewer may read", () => {
   it("hides compose files, environment values and generated passwords", async () => {
     await registerNode("n1");

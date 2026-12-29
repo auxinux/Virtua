@@ -4034,6 +4034,9 @@ registerVdmDesktopApi({
 // ── SPA Fallback ──────────────────────────────────────────────────────────
 app.setNotFoundHandler(async (req, reply) => {
   if (req.url.startsWith("/api/")) return reply.status(404).send({ error: "Not found" });
+  // A tab opened before an update asks for files that are gone: the page's HTML
+  // in their place reached the browser as a broken script.
+  if (req.url.startsWith("/assets/")) return reply.status(404).send({ error: "Not found" });
   if (fs.existsSync(path.join(UI_DIST_DIR, "index.html"))) {
     return reply.sendFile("index.html");
   }
