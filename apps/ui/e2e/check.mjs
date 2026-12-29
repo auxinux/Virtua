@@ -269,7 +269,7 @@ const SCENARIOS = {
 };
 
 const wanted = process.argv[2]?.split(",");
-const queue = Object.keys(SCENARIOS).filter((name) => !wanted || wanted.some((w) => name === w || name.startsWith(`${w}-`)));
+const queue = Object.keys(SCENARIOS).filter((name) => !wanted || wanted.some((w) => name === w || name.startsWith(`${w}-`) || name.startsWith(`${w}/`)));
 if (!queue.length) throw new Error(`Unknown scenario. Known: pages, pages-phone, ${Object.keys(SCENARIOS).filter((n) => !n.startsWith("pages")).join(", ")}`);
 const total = queue.length;
 await Promise.all(Array.from({ length: 8 }, async () => {
