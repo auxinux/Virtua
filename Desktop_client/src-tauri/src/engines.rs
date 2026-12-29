@@ -293,7 +293,9 @@ fn winget(id: &str) -> Result<(), String> {
     }
 }
 fn brew_prefix() -> &'static str {
-    "if ! command -v brew >/dev/null 2>&1; then\n /usr/bin/curl --fail --location --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o \"${TMPDIR:-/tmp}/virtua-homebrew-install.sh\"\n /bin/bash \"${TMPDIR:-/tmp}/virtua-homebrew-install.sh\"\nfi\n"
+    // A fresh file of ours: a predictable name in a shared /tmp could be
+    // swapped by another account between the download and its execution.
+    "if ! command -v brew >/dev/null 2>&1; then\n virtua_brew=$(/usr/bin/mktemp -t virtua-homebrew.XXXXXX)\n /usr/bin/curl --fail --location --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o \"$virtua_brew\"\n /bin/bash \"$virtua_brew\"\n rm -f \"$virtua_brew\"\nfi\n"
 }
 /// Without access to /dev/kvm QEMU silently falls back to TCG, ten times
 /// slower: the `kvm` group is part of preparing QEMU on Linux.

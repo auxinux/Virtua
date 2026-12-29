@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { localVirtua } from "@/api/localVirtua";
 import { StatusBadge } from "@/components/StatusBadge";
 import type { LocalDockerImage, LocalStorageFile, LocalStorageInventory, RemoteTemplateItem, VirtuaResource, VmArchitecture } from "@/types";
+import { errorText } from "../api/errors";
 
 type StorageTab = "iso" | "floppies" | "templates" | "disks" | "snapshots" | "docker" | "depot";
 type DeletableStorageKind = "iso" | "template" | "disk" | "snapshot";
@@ -177,7 +178,7 @@ export function StoragePage({ resources, hostArch, onChanged }: { resources: Vir
     try {
       await refreshInventory();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Inventaire de stockage illisible");
+      setError(errorText(err, "Inventaire de stockage illisible"));
     }
   };
 
@@ -190,7 +191,7 @@ export function StoragePage({ resources, hostArch, onChanged }: { resources: Vir
       return nextRemoteItems;
     } catch (err) {
       setRemoteItems([]);
-      setError(err instanceof Error ? err.message : "Depot template inaccessible");
+      setError(errorText(err, "Depot template inaccessible"));
       return [];
     } finally {
       setPending(null);
@@ -279,7 +280,7 @@ export function StoragePage({ resources, hostArch, onChanged }: { resources: Vir
       }
       setInfo(vm ? `VM creee depuis le template: ${vm.name}` : `ISO telechargee: ${item.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Telechargement impossible");
+      setError(errorText(err, "Telechargement impossible"));
     } finally {
       setPending(null);
       window.setTimeout(() => {
@@ -304,7 +305,7 @@ export function StoragePage({ resources, hostArch, onChanged }: { resources: Vir
       setTemplateDescription("");
       setInfo(`Template cree: ${file.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Export template impossible");
+      setError(errorText(err, "Export template impossible"));
     } finally {
       setPending(null);
     }
@@ -333,7 +334,7 @@ export function StoragePage({ resources, hostArch, onChanged }: { resources: Vir
       });
       setInfo(`${file.name} supprime`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Suppression impossible");
+      setError(errorText(err, "Suppression impossible"));
     } finally {
       setPending(null);
     }

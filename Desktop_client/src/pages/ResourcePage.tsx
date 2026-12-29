@@ -9,6 +9,7 @@ import { virtuaClient, type CreateResourcePayload } from "@/api/virtuaClient";
 import { guessGuestOs } from "@/api/localVirtua";
 import { StatusBadge } from "@/components/StatusBadge";
 import type { DesktopCreateOptionsResponse, PowerAction, ResourceKind, UsageMode, VirtuaResource, VirtuaUser, VmArchitecture } from "@/types";
+import { errorText } from "../api/errors";
 
 const labels: Record<ResourceKind | "all", string> = {
   all: "Inventaire",
@@ -267,7 +268,7 @@ function CreateResourceDialog({
         networkModel: dirtyFieldsRef.current.has("networkModel") ? current.networkModel : current.architecture === "amd64" ? "e1000" : "virtio",
       }));
     }).catch((err) => {
-      if (isCurrent) setError(err instanceof Error ? err.message : "Options de creation indisponibles");
+      if (isCurrent) setError(errorText(err, "Options de creation indisponibles"));
     }).finally(() => {
       if (isCurrent) setLoadingOptions(false);
     });
@@ -316,7 +317,7 @@ function CreateResourceDialog({
       onCreated?.();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Creation impossible");
+      setError(errorText(err, "Creation impossible"));
     } finally {
       setSaving(false);
     }
@@ -334,7 +335,7 @@ function CreateResourceDialog({
       if (typeof selected !== "string") return;
       setField("image", selected);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Selection ISO impossible");
+      setError(errorText(err, "Selection ISO impossible"));
     }
   };
 
@@ -772,7 +773,7 @@ export function ResourcePage({
       await runResourceAction(target.id, action);
       await onChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err || "Action impossible"));
+      setError(errorText(err, "Action impossible"));
     } finally {
       setPendingAction(null);
     }
