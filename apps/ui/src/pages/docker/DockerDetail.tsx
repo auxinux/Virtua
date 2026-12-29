@@ -376,6 +376,7 @@ function DockerVolumesTab({ ct }: { ct: DockerContainerDetail }) {
 
 // ─── Edit Tab ──────────────────────────────────────────────────────────────────
 function DockerEditTab({ ct, id }: { ct: DockerContainerDetail; id: string }) {
+  const navigate = useNavigate();
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [image, setImage] = useState(ct.image ?? "");
@@ -400,10 +401,12 @@ function DockerEditTab({ ct, id }: { ct: DockerContainerDetail; id: string }) {
   });
 
   const save = useMutation({
-    mutationFn: (payload: Record<string, unknown>) => apiPut(`/api/docker/containers/${id}/recreate`, payload),
-    onSuccess: () => {
+    mutationFn: (payload: Record<string, unknown>) => apiPut<{ id?: string } | null>(`/api/docker/containers/${id}/recreate`, payload),
+    onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ["docker"] });
       setError("");
+      // Docker gives the recreated container a new id: this page's no longer exists.
+      if (result?.id && !result.id.startsWith(id) && !id.startsWith(result.id)) navigate(`/docker/${result.id}`, { replace: true });
     },
     onError: (err: Error) => setError(err.message),
   });

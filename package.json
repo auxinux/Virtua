@@ -21,13 +21,14 @@
     "build:ui": "npm run build --workspace=apps/ui",
     "build:cli": "npm run build --workspace=apps/cli",
     "build:vdm": "npm run build --workspace=apps/vdm && npm run build --workspace=apps/vdm-ui",
-    "test": "npm run test:shared && npm run test:api && npm run test:runner && npm run test:vdm && npm run test:vdm-ui",
+    "test": "npm run test:shared && npm run test:api && npm run test:cli && npm run test:runner && npm run test:vdm && npm run test:vdm-ui",
     "test:runner": "npm test --workspace=apps/runner",
     "test:shared": "npm test --workspace=packages/shared",
     "test:vdm": "npm test --workspace=apps/vdm",
     "check": "npm run build && npm test",
     "test:vdm-ui": "npm test --workspace=apps/vdm-ui",
     "test:api": "npm test --workspace=apps/api",
+    "test:cli": "npm test --workspace=apps/cli",
     "test:ui": "npm run test:browser --workspace=apps/ui --"
   },
   "allowScripts": {
