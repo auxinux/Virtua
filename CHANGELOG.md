@@ -3,9 +3,27 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.9.1 — 2026-12-29 — Console des VM : la dernière ligne est de nouveau visible
+
+**Gravité : faible.**
+
+### Interface web et VDM
+- Console graphique et SPICE : la console changeait la résolution de la VM pour
+  celle de la fenêtre. Un Linux en mode texte garde son nombre de lignes de
+  départ : les dernières, dont l'invite, sortaient de l'image, en plein écran
+  aussi. La résolution n'est plus touchée et l'image est mise à l'échelle.
+  Une VM déjà touchée se répare en la redémarrant une fois.
+- Bouton « Adapter la résolution » (par VM, désactivé au départ) pour les bureaux
+  graphiques, dans l'interface web. Le désactiver rend sa résolution à la VM.
+
+### Installation et mises à jour
+- Rappel : `apt upgrade` ne met pas le VDM à jour. Lancer `vos vdm update` sur
+  l'hôte qui le porte, après la mise à jour de cet hôte.
+
 ## 0.9.0 — 2026-12-29 — Nouvelle interface, audit complet, mises à jour qui savent revenir en arrière
 
-**Gravité : élevée. Mettre à jour tous les hôtes (et le VDM) : `apt update && apt upgrade`.**
+**Gravité : élevée. Mettre à jour tous les hôtes : `apt update && apt upgrade`.
+Le VDM ne suit pas apt : lancer ensuite `vos vdm update` sur l'hôte qui le porte.**
 
 ### Interface web
 - Refonte complète, pensée pour l'ordinateur, le portable, la tablette et le

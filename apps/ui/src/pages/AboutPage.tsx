@@ -12,6 +12,20 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.9.1",
+      items: fr
+        ? [
+            "Console des VM : la dernière ligne n'est plus cachée sous la fenêtre, en plein écran non plus. La console ne change plus la résolution de la VM. Si l'affichage est encore coupé, redémarrez la VM une fois.",
+            "Nouveau bouton « Adapter la résolution » dans la console d'une VM, pour les bureaux graphiques.",
+            "Rappel : « apt upgrade » ne met pas le VDM à jour. Lancez ensuite « vos vdm update » sur l'hôte qui le porte.",
+          ]
+        : [
+            "VM console: the last line is no longer hidden below the window, in full screen either. The console no longer changes the resolution of the VM. If the picture is still cut, restart the VM once.",
+            "New \"Match window size\" button in the console of a VM, for graphical desktops.",
+            "Reminder: \"apt upgrade\" does not update the VDM. Run \"vos vdm update\" afterwards on the host that runs it.",
+          ],
+    },
+    {
       v: "0.9.0",
       items: fr
         ? [

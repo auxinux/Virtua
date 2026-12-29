@@ -213,7 +213,7 @@ const IS_ACTIVE = INSTANCE_ROLE === "active";
 // Before anything is written: a second copy sharing the database would run the
 // schedulers twice and clear the tasks and locks of the first one.
 const lease = IS_ACTIVE && CLUSTER_ID !== "standalone"
-  ? new LeaderLease(db, { clusterId: CLUSTER_ID, instanceId: INSTANCE_ID, version: "0.9.0" })
+  ? new LeaderLease(db, { clusterId: CLUSTER_ID, instanceId: INSTANCE_ID, version: "0.9.1" })
   : null;
 if (lease) {
   const attempt = await lease.acquire();
@@ -235,7 +235,7 @@ if (lease) {
     try {
       db.prepare(`INSERT INTO vdm_instances (instance_id, cluster_id, role, leader_epoch, last_heartbeat, metadata)
         VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(instance_id) DO UPDATE SET role = excluded.role, last_heartbeat = excluded.last_heartbeat, metadata = excluded.metadata`)
-        .run(INSTANCE_ID, CLUSTER_ID, INSTANCE_ROLE, new Date().toISOString(), JSON.stringify({ version: "0.9.0", pid: process.pid }));
+        .run(INSTANCE_ID, CLUSTER_ID, INSTANCE_ROLE, new Date().toISOString(), JSON.stringify({ version: "0.9.1", pid: process.pid }));
     } catch (error) {
       console.error("[vdm] instance heartbeat not written:", error);
     }
@@ -1264,7 +1264,7 @@ app.get("/api/vdm/health", async (_req, reply) => {
   const unhealthy = nodes.some((row) => row.status === "offline") || recoveryRequired > 0;
   return reply.status(unhealthy ? 503 : 200).send({
     ok: !unhealthy,
-    version: "0.9.0",
+    version: "0.9.1",
     role: INSTANCE_ROLE,
     clusterId: CLUSTER_ID,
     database: "sqlite",
