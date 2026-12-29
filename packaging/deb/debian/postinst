@@ -95,6 +95,8 @@ case "$1" in
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
       systemctl enable "${SETUP_UNIT}" >/dev/null 2>&1 || true
+      # Earlier failed attempts must not make systemd refuse this start.
+      systemctl reset-failed "${SETUP_UNIT}" >/dev/null 2>&1 || true
       # --no-block: return immediately so the apt transaction can finish and
       # release the dpkg lock; the unit waits for the lock then runs install.sh.
       systemctl start --no-block "${SETUP_UNIT}" || true
@@ -125,6 +127,12 @@ case "$1" in
     fi
     ;;
   abort-upgrade|abort-remove|abort-deconfigure)
+    # prerm stopped the panel for a removal that did not happen: bring it back.
+    if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/auxinuxvirtual-api.service ]; then
+      systemctl enable "${SETUP_UNIT}" >/dev/null 2>&1 || true
+      systemctl start --no-block auxinuxvirtual-runner.service >/dev/null 2>&1 || true
+      systemctl start --no-block auxinuxvirtual-api.service >/dev/null 2>&1 || true
+    fi
     ;;
 esac
 

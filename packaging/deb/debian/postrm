@@ -14,6 +14,17 @@ remove_units() {
   rm -f /etc/systemd/system/auxinuxvirtual-runner.service 2>/dev/null || true
   rm -f /etc/systemd/system/auxinuxvirtual-netguard.service 2>/dev/null || true
   rm -f /usr/local/sbin/auxinuxvirtual-netguard 2>/dev/null || true
+  # Default-deny firewall loaded at boot: the runner kept it in step with sshd.
+  # Without the runner a later change of SSH port would lock the server out at
+  # its next reboot. The table in memory is left as it is.
+  if [ -f /etc/systemd/system/auxinux-virtua-firewall.service ]; then
+    if [ -d /run/systemd/system ]; then
+      systemctl disable auxinux-virtua-firewall.service >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/systemd/system/auxinux-virtua-firewall.service 2>/dev/null || true
+    echo "auxinux-virtua: the Virtua firewall is no longer loaded at boot. To drop it now:"
+    echo "  nft delete table inet auxinux_virtua"
+  fi
   rm -f /usr/bin/virtua 2>/dev/null || true
   if [ -L /usr/local/bin/virtua ]; then
     rm -f /usr/local/bin/virtua 2>/dev/null || true
@@ -43,20 +54,26 @@ case "$1" in
     # Purge panel data + env. Guest data under the data dir (VM disks in pools/
     # and images/, snapshots, templates, compose projects) is KEPT: the former
     # `rm -rf /var/lib/auxinuxvirtual` erased every VM disk of the default pool.
-    # Same list as VIRTUA_GUEST_DATA_ENTRIES in INSTALL/storage-permissions.sh
+    # Only known portal entries are deleted: a storage pool may have been created
+    # anywhere, and a disk, NFS share or S3 bucket mounted below this directory
+    # would have been emptied with it.
+    # Same list as VIRTUA_PORTAL_ENTRIES in INSTALL/storage-permissions.sh
     # (that file is already gone when purge runs).
     if [ -d /var/lib/auxinuxvirtual ]; then
       for entry in /var/lib/auxinuxvirtual/* /var/lib/auxinuxvirtual/.[!.]*; do
         [ -e "$entry" ] || continue
         case "${entry##*/}" in
-          pools|snapshots|images|templates|compose) echo "auxinux-virtua: kept guest data $entry" ;;
-          *) rm -rf -- "$entry" 2>/dev/null || true ;;
+          db|ssl|usb|rdp|firewall|initial-admin-password|.install-completed|.system-xrdp-disabled-*)
+            rm -rf --one-file-system -- "$entry" 2>/dev/null || true ;;
+          *) echo "auxinux-virtua: kept $entry" ;;
         esac
       done
       rmdir /var/lib/auxinuxvirtual 2>/dev/null || true
     fi
     rm -f /var/lib/auxinux-virtua-setup.done 2>/dev/null || true
-    rm -f /opt/auxinux-virtua/apps/api/.env 2>/dev/null || true
+    rm -f /opt/auxinux-virtua/apps/api/.env /opt/auxinux-virtua/apps/api/.env.bak 2>/dev/null || true
+    # Built on the host, so unknown to dpkg.
+    rm -rf -- /opt/auxinux-virtua.staging /opt/auxinux-virtua.previous 2>/dev/null || true
     # Remove the service user if present.
     if id auxinuxvirtual >/dev/null 2>&1; then
       userdel auxinuxvirtual 2>/dev/null || true

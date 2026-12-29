@@ -31,6 +31,20 @@ Watch the provisioning:
 journalctl -fu auxinux-virtua-setup
 ```
 
+If the network is down during an upgrade the previous version keeps running and
+the unit tries again every 15 minutes (6 attempts, then at the next boot or
+`systemctl start auxinux-virtua-setup`). A new version that does not start is
+rolled back (exit status 3, not retried). The database is copied to
+`/var/lib/auxinuxvirtual/db/backups` before each switch (5 kept).
+
+Tests (no root, nothing touched on the host):
+
+```bash
+bash packaging/deb/tests/maintainer-scripts.test.sh
+bash INSTALL/tests/runtime-deploy.test.sh
+bash INSTALL/tests/install-functions.test.sh
+```
+
 ## Build the package
 
 ```bash
@@ -106,8 +120,9 @@ Signed-By: /usr/share/keyrings/auxinux-archive-keyring.gpg
 
 ## Notes
 
-- `apt purge auxinux-virtua` removes panel data (`/var/lib/auxinuxvirtual`) and
-  the service user; guest VMs/LXC/Docker are never touched.
+- `apt purge auxinux-virtua` removes the panel's own data (database, TLS keys,
+  firewall settings) and the service user; pools, images, snapshots, templates
+  and anything else under `/var/lib/auxinuxvirtual` are kept.
 - `apt remove` keeps data, only stops/removes the panel services.
 - The signing key is yours; generate one with `gpg --full-generate-key` and use
   its id/email as `GPG_KEY_ID`.

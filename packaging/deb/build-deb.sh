@@ -52,6 +52,14 @@ do_build_native() {
   command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb not found (run with --docker on macOS)"
   command -v rsync >/dev/null 2>&1 || die "rsync not found"
 
+  # The depot kit carries this script without the sources: building there gave
+  # a package that installs nothing but still replaces the working version.
+  local required
+  for required in INSTALL/install.sh INSTALL/runtime-deploy.sh INSTALL/storage-permissions.sh \
+    apps/api/src/server.ts apps/runner/package.json apps/ui/package.json package.json package-lock.json; do
+    [[ -f "${PROJECT_ROOT}/${required}" ]] || die "Incomplete source tree, ${required} is missing in ${PROJECT_ROOT}"
+  done
+
   local stage pkgroot
   stage="$(mktemp -d)"
   pkgroot="${stage}/pkgroot"
@@ -65,7 +73,12 @@ do_build_native() {
     --exclude='.git' \
     --exclude='.vscode' \
     --exclude='.idea' \
+    --exclude='.claude' \
     --exclude='*.env' \
+    --include='.env.example' \
+    --exclude='.env.*' \
+    --exclude='*.sqlite' \
+    --exclude='*.sqlite-*' \
     --exclude='*.log' \
     --exclude='.DS_Store' \
     --exclude='*.iso' \
@@ -99,7 +112,10 @@ do_build_native() {
   mkdir -p "${OUT_DIR}"
   local deb="${OUT_DIR}/${PKG_NAME}_${VERSION}_amd64.deb"
   info "Building ${deb}"
-  dpkg-deb --root-owner-group --build "${pkgroot}" "${deb}"
+  # Built aside: an interrupted build must not leave a truncated .deb in out/,
+  # which publish-repo.sh would pick up.
+  dpkg-deb --root-owner-group --build "${pkgroot}" "${deb}.part"
+  mv -f "${deb}.part" "${deb}"
 
   if [[ "${DEPLOY}" == "1" ]]; then
     info "Deploying ${deb} -> ${DEPLOY_TARGET}"

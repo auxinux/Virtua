@@ -97,13 +97,16 @@ sudo bash auxinux-vdm/INSTALL/vdm-install.sh
 # Default: Install + preserve existing data
 sudo bash auxinux-vdm/INSTALL/vdm-install.sh
 
-# Update: Rebuild app, preserve data
+# Update: the new version is built next to the running one, the database is
+# copied to /var/lib/auxinux-vdm/backups, then the versions are swapped. If the
+# new one does not start, the previous one is put back.
 sudo bash auxinux-vdm/INSTALL/vdm-install.sh -update
 
-# Repair: Clean runtime, preserve db
+# Repair: same as an update, with a clean build; preserves the db
 sudo bash auxinux-vdm/INSTALL/vdm-install.sh -repair
 
 # Reset: Recreate LXC + reinstall from scratch
+# (the old data is first copied to /var/backups/auxinux-vdm on the host)
 sudo bash auxinux-vdm/INSTALL/vdm-install.sh -reset
 
 # Help
@@ -125,7 +128,7 @@ sudo bash auxinux-vdm/INSTALL/vdm-install.sh -h
 - Host node as Node 1 (API URL + auth token)
 ✅ Builds and configures VDM in the LXC
 ✅ Enables VDM systemd service in LXC
-✅ Configures nftables firewall in LXC (allow 22 and 8440)
+✅ Configures nftables firewall in LXC (allow the container's SSH port and the VDM port; an existing file that already admits the VDM port is kept)
 ✅ Starts VDM service
 
 ---
@@ -367,7 +370,7 @@ ls -la /var/lib/auxinux-vdm/
 sqlite3 /var/lib/auxinux-vdm/vdm.sqlite ".backup '/var/lib/auxinux-vdm/vdm.sqlite.backup'"
 
 # Verify database integrity
-sqlite3 /var/lib/auxinux-vdm/vdm.db "PRAGMA integrity_check;"
+sqlite3 /var/lib/auxinux-vdm/vdm.sqlite "PRAGMA integrity_check;"
 
 # If corrupt, perform reset
 sudo INSTALL/vdm-install.sh -reset

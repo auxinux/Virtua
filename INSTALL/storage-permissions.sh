@@ -265,7 +265,9 @@ virtua_restrict_db_dir() {
 # images, templates and Docker compose projects. reset/clean and the automatic
 # recovery of an aborted install remove the portal state only — up to 0.8.2
 # they deleted the whole directory, taking every pool-backed container with it.
-VIRTUA_GUEST_DATA_ENTRIES=(pools snapshots images templates compose)
+# Listing what may go, not what must stay: a storage pool can be created under
+# any name in here, and a disk or share mounted below would be emptied too.
+VIRTUA_PORTAL_ENTRIES=(db ssl usb rdp firewall initial-admin-password .install-completed)
 
 virtua_remove_portal_data() {
     local data_dir="$1" entry saved
@@ -273,11 +275,11 @@ virtua_remove_portal_data() {
     saved="$(shopt -p nullglob dotglob || true)"
     shopt -s nullglob dotglob
     for entry in "$data_dir"/*; do
-        if [[ " ${VIRTUA_GUEST_DATA_ENTRIES[*]} " == *" ${entry##*/} "* ]]; then
-            _virtua_log_info "Kept guest data: $entry"
+        if [[ " ${VIRTUA_PORTAL_ENTRIES[*]} " != *" ${entry##*/} "* && "${entry##*/}" != .system-xrdp-disabled-* ]]; then
+            _virtua_log_info "Kept: $entry"
             continue
         fi
-        rm -rf -- "$entry"
+        rm -rf --one-file-system -- "$entry"
         _virtua_log_info "Removed: $entry"
     done
     eval "$saved"

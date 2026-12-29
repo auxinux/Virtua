@@ -26,6 +26,8 @@
 #    ARCH         architecture (default: amd64)
 #    BASE_URI     public URL   (default: https://dep.auxinux.ca/VIRTUA)
 #    ORIGIN/LABEL Release meta  (default: AuxiNux / VIRTUA)
+#    FORCE_INDEX  1 = allow --deploy to drop a published package or to go back
+#                 to an older version of it (default: 0, refused)
 # =============================================================================
 set -euo pipefail
 
@@ -53,6 +55,72 @@ info(){ echo -e "${C}[INFO]${N} $*"; }
 ok(){ echo -e "${G}[OK]${N} $*"; }
 die(){ echo -e "${R}[ERR]${N} $*"; exit 1; }
 
+# A truncated .deb still has a readable control file: read it to the end. An
+# auxinux-virtua package built from an incomplete tree would break every node.
+check_deb() {
+  local deb="$1" listing file
+  listing="$(dpkg-deb --contents "$deb" 2>/dev/null)" || die "Damaged or incomplete package: ${deb}"
+  [[ "$(dpkg-deb -f "$deb" Package)" == "auxinux-virtua" ]] || return 0
+  for file in INSTALL/install.sh packaging/deb/run-setup.sh apps/api/src/server.ts apps/runner/package.json package-lock.json; do
+    grep -qF "./opt/auxinux-virtua/${file}" <<<"$listing" || die "${deb}: ${file} is missing; refusing to publish it"
+  done
+}
+
+# Both signatures must verify with the exported key, the one clients have.
+verify_signatures() {
+  local dist="$1" keyring="$2"
+  local -a verify=(gpgv --keyring "$keyring")
+  command -v gpgv >/dev/null 2>&1 || verify=(gpg --batch --no-default-keyring --keyring "$keyring" --verify)
+  "${verify[@]}" "${dist}/InRelease" >/dev/null 2>&1 || die "InRelease does not verify with ${keyring}"
+  "${verify[@]}" "${dist}/Release.gpg" "${dist}/Release" >/dev/null 2>&1 || die "Release.gpg does not verify with ${keyring}"
+}
+
+# "name:arch version" of every package in a Packages file.
+index_versions() {
+  awk '/^Package:/ { p = $2 } /^Version:/ { v = $2 } /^Architecture:/ { a = $2 }
+    /^$/ { if (p) print p ":" a, v; p = "" } END { if (p) print p ":" a, v }' "$1"
+}
+
+# The index is built from the LOCAL pool: from a fresh checkout or a new depot
+# kit it would silently drop every package published from elsewhere.
+check_against_live_index() {
+  local new_index="$1" live_index="$2" name version new_version
+  [[ -f "$live_index" && "${FORCE_INDEX:-0}" != "1" ]] || return 0
+  while read -r name version; do
+    new_version="$(index_versions "$new_index" | awk -v n="$name" '$1 == n { print $2 }')"
+    [[ -n "$new_version" ]] || die "${name} ${version} is published but not in the new index. Put its .deb in ${OUT_DIR}, or set FORCE_INDEX=1 to withdraw it."
+    dpkg --compare-versions "$new_version" ge "$version" || die "${name}: ${version} is published, the new index only has ${new_version}. Set FORCE_INDEX=1 to go back."
+  done < <(index_versions "$live_index")
+}
+
+# Every package the index names must be there, complete, before clients see it.
+verify_pool() {
+  local index="$1" root="$2"
+  awk '/^Filename:/ { f = $2 } /^SHA256:/ { h = $2 }
+    /^$/ { if (f) print h "  " f; f = "" } END { if (f) print h "  " f }' "$index" \
+    | (cd "$root" && sha256sum --check --quiet --strict -) || die "The pool in ${root} does not match the new index; the published index was not changed."
+}
+
+# Replace a published suite in one step: with a file-by-file copy, a client (or
+# an interrupted upload) gets an InRelease that does not match Packages.
+switch_suite() {
+  local new="$1" live="$2"
+  local -a run=()
+  [[ -z "${3:-}" ]] || run=("$3")
+  if [[ -d "$live" ]] && "${run[@]}" mv --exchange -T "$new" "$live" 2>/dev/null; then
+    "${run[@]}" rm -rf -- "$new"
+    return 0
+  fi
+  # coreutils before 9.5 or a file system without exchange: two renames.
+  "${run[@]}" rm -rf -- "${new}.old"
+  [[ ! -d "$live" ]] || "${run[@]}" mv -T "$live" "${new}.old"
+  if ! "${run[@]}" mv -T "$new" "$live"; then
+    [[ ! -d "${new}.old" ]] || "${run[@]}" mv -T "${new}.old" "$live"
+    die "Could not put the new index in place; the previous one is still published."
+  fi
+  "${run[@]}" rm -rf -- "${new}.old"
+}
+
 run_native() {
   command -v apt-ftparchive >/dev/null 2>&1 || die "apt-ftparchive missing (apt-utils). Use Docker mode."
   command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb missing (dpkg)."
@@ -69,8 +137,10 @@ run_native() {
   local debs=( "${OUT_DIR}"/*.deb "$@" )
   [[ ${#debs[@]} -gt 0 ]] || die "No .deb found in ${OUT_DIR} (run build-deb.sh first)."
   for d in "${debs[@]}"; do
-    [[ -f "$d" ]] && cp -f "$d" "${REPO_DIR}/${pooldir}/"
+    [[ -f "$d" ]] || die "Package not found: $d"
+    check_deb "$d"
   done
+  cp -f "${debs[@]}" "${REPO_DIR}/${pooldir}/"
 
   cd "${REPO_DIR}"
 
@@ -96,6 +166,7 @@ run_native() {
   done < <(find "${pooldir}" -maxdepth 1 -type f -name '*.deb' -print0)
   [[ ${#latest_deb[@]} -gt 0 ]] || die "No indexable ${ARCH}/all package found in ${pooldir}."
   for key in "${!latest_deb[@]}"; do
+    check_deb "${latest_deb[$key]}"
     ln -s "${REPO_DIR}/${latest_deb[$key]}" "${index_root}/${pooldir}/$(basename "${latest_deb[$key]}")"
   done
 
@@ -123,6 +194,8 @@ run_native() {
   gpg --armor --export "${GPG_KEY_ID}" > "${KEYRING_ASC}"
   gpg --export "${GPG_KEY_ID}" > "${KEYRING_NAME}"
 
+  verify_signatures "dists/${SUITE}" "./${KEYRING_NAME}"
+
   # Modern deb822 client file with the (same-as-kernel) key INLINED.
   # Armored key is indented one space; blank lines become " .".
   {
@@ -141,16 +214,23 @@ run_native() {
     [[ -d "${DEPLOY_DIR}" ]] || die "DEPLOY_DIR not found: ${DEPLOY_DIR} (set DEPLOY_DIR=…)"
     local SUDO=""
     [[ -w "${DEPLOY_DIR}" ]] || SUDO="sudo"
+    local live="${DEPLOY_DIR}/dists/${SUITE}" incoming="${DEPLOY_DIR}/dists/.${SUITE}.new"
+    check_against_live_index "${bindir}/Packages" "${live}/${COMPONENT}/binary-${ARCH}/Packages"
     info "Deploying to ${DEPLOY_DIR} (suite '${SUITE}' + public keyring; kernel suite untouched)"
-    ${SUDO} mkdir -p "${DEPLOY_DIR}/dists/${SUITE}" "${DEPLOY_DIR}/${pooldir}"
-    # Suite metadata: --delete is safe here (only this suite's own dir).
-    ${SUDO} rsync -av --delete "dists/${SUITE}/" "${DEPLOY_DIR}/dists/${SUITE}/"
-    # Pool: ADDITIVE (no --delete) so kernel/template debs are never removed.
+    ${SUDO} mkdir -p "${DEPLOY_DIR}/dists" "${DEPLOY_DIR}/${pooldir}"
+    # Packages first, index last: the index must never name a file that is not
+    # there yet. Pool: ADDITIVE (no --delete) so kernel/template debs are kept.
     ${SUDO} rsync -av "${pooldir}/" "${DEPLOY_DIR}/${pooldir}/"
+    verify_pool "${bindir}/Packages" "${DEPLOY_DIR}"
     # Shared public keyring used by both /VIRTUA and /KERNEL helper scripts.
     ${SUDO} rsync -av "${KEYRING_ASC}" "${KEYRING_NAME}" "${DEPLOY_DIR}/"
     # Client sources file.
     ${SUDO} rsync -av "virtua.sources" "${DEPLOY_DIR}/"
+    # Suite metadata: copied aside, checked, then switched in one step.
+    ${SUDO} rm -rf -- "${incoming}"
+    ${SUDO} rsync -av "dists/${SUITE}/" "${incoming}/"
+    verify_signatures "${incoming}" "${DEPLOY_DIR}/${KEYRING_NAME}"
+    switch_suite "${incoming}" "${live}" "${SUDO}"
     ok "Deployed → live at ${BASE_URI}/dists/${SUITE}/InRelease"
     echo ""
     echo "── Verify ──────────────────────────────────────────────────"
@@ -170,11 +250,12 @@ run_native() {
   echo ""
   echo "── Manual upload (SAFE — never deletes your 'kernel' suite) ─"
   echo "  REMOTE=user@dep.auxinux.ca:/var/www/dep.auxinux.ca/VIRTUA"
-  echo "  # the app's own suite dir may use --delete (only its own files):"
-  echo "  rsync -av --delete '${REPO_DIR}/dists/${SUITE}/' \"\$REMOTE/dists/${SUITE}/\""
-  echo "  # pool + keyring + sources are ADDITIVE (no --delete → kernel debs kept):"
+  echo "  # 1. pool + keyring + sources, ADDITIVE (no --delete → kernel debs kept):"
   echo "  rsync -av '${REPO_DIR}/${pooldir}/'        \"\$REMOTE/${pooldir}/\""
   echo "  rsync -av '${REPO_DIR}/${KEYRING_ASC}' '${REPO_DIR}/${KEYRING_NAME}' '${REPO_DIR}/virtua.sources' \"\$REMOTE/\""
+  echo "  # 2. the index LAST, once the packages it names are there"
+  echo "  #    (the app's own suite dir may use --delete, only its own files):"
+  echo "  rsync -av --delete --delay-updates '${REPO_DIR}/dists/${SUITE}/' \"\$REMOTE/dists/${SUITE}/\""
   echo ""
   echo "── Client setup (deb822, ONE file, same key as the kernel) ──"
   echo "  sudo curl -fsSL ${BASE_URI}/virtua.sources \\"
@@ -193,7 +274,7 @@ _args=()
 for a in "$@"; do
   case "$a" in
     --deploy) DEPLOY=1 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
     *) _args+=("$a") ;;
   esac
 done

@@ -82,6 +82,8 @@ REQUIRED_RELEASE_FILES=(
     "INSTALL/vdm-install.sh"
     "INSTALL/vdm-ha-agent"
     "INSTALL/storage-permissions.sh"
+    "INSTALL/runtime-deploy.sh"
+    "package-lock.json"
     "lang/FR.json"
     "lang/EN.json"
 )
@@ -93,11 +95,25 @@ REQUIRED_RELEASE_FILES=(
 # shellcheck source=storage-permissions.sh
 source "$INSTALL_DIR/INSTALL/storage-permissions.sh"
 
+# Staged build, version switch and rollback.
+[[ -f "$INSTALL_DIR/INSTALL/runtime-deploy.sh" ]] \
+    || error "Missing $INSTALL_DIR/INSTALL/runtime-deploy.sh. Recreate the archive with INSTALL/release.sh and rerun install.sh."
+# shellcheck source=runtime-deploy.sh
+source "$INSTALL_DIR/INSTALL/runtime-deploy.sh"
+
 export DEBIAN_FRONTEND=noninteractive
 # DPkg::Lock::Timeout lets apt WAIT for the dpkg lock instead of failing — this
 # matters when install.sh is invoked right after an apt transaction (e.g. by the
 # auxinux-virtua .deb setup service), where the lock may still be briefly held.
-APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600)
+# Conffiles: always keep the administrator's version. Nobody can answer dpkg's
+# "keep or replace?" question here (stdin is /dev/null in the setup unit): dpkg
+# then fails with "end of file on stdin at conffile prompt", leaves the package
+# half-configured and blocks this run and every later apt command. It happens
+# on files Virtua itself edits (/etc/default/lxc-net, the libvirt AppArmor
+# abstractions) as soon as their package ships a new version.
+DPKG_CONFFILE_ARGS=(--force-confdef --force-confold)
+APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600
+         -o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
 APT_LOCK_OPT=(-o DPkg::Lock::Timeout=600)
 MODE=""
 
@@ -116,10 +132,16 @@ Usage:
 Mode behavior:
   install  Default mode. Ensures dependencies are present, rebuilds the panel, preserves data.
   update   Safe update mode for the panel, preserving data and configuration.
-  repair   Removes panel runtime artifacts (node_modules/dist/socket) before reinstalling.
+  repair   Reinstalls every panel runtime artifact (node_modules/dist) from scratch.
   reset    Removes AuxiNux portal data/config/runtime artifacts, then reinstalls the panel.
   clean    Like reset but goes further: removes node_modules, dist/, build artifacts,
            systemd units, .bak backup files, and iptables rules — then reinstalls fresh.
+
+Failed update:
+  The new version is built beside the running one, which is only stopped for
+  the switch. If the build fails nothing changes; if the new version does not
+  start, the previous one is put back (exit status 3). The database is copied
+  to /var/lib/auxinuxvirtual/db/backups before each switch.
 
 Previously aborted install:
   When systemd units are present without the completion marker, install.sh
@@ -161,6 +183,10 @@ parse_args() {
             -reset|--reset)
                 set_mode "reset"
                 ;;
+            --recover)
+                # Internal (run-setup.sh): undo an interrupted version switch.
+                set_mode "recover"
+                ;;
             -clean|--clean|-fresh|--fresh)
                 set_mode "clean"
                 ;;
@@ -181,10 +207,26 @@ parse_args() {
 # was aborted mid-way.
 INSTALL_COMPLETION_MARKER="${AUXINUX_DATA_DIR}/.install-completed"
 
+# Private (0700, unpredictable) scratch directory. Fixed names in /tmp let any
+# local account pre-create /tmp/auxinux-install.out: with fs.protected_regular
+# root's redirection is then refused and every apt call "fails"; without it
+# root writes through a planted symlink.
+INSTALL_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/auxinux-install.XXXXXXXX")"
+APT_OUT="${INSTALL_TMP_DIR}/apt.out"
+APT_ERR="${INSTALL_TMP_DIR}/apt.err"
+
 cleanup_tmp() {
-    rm -f /tmp/auxinux-install.err /tmp/auxinux-install.out 2>/dev/null || true
+    [[ -n "${INSTALL_TMP_DIR:-}" ]] && rm -rf -- "$INSTALL_TMP_DIR" 2>/dev/null || true
 }
-trap cleanup_tmp EXIT
+on_exit() {
+    runtime_exit_guard
+    cleanup_tmp
+}
+trap on_exit EXIT
+# Without these a signal runs the EXIT trap but the script reports success.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 detect_project_version() {
     local version_file="$INSTALL_DIR/.auxinux-release-version"
@@ -409,8 +451,13 @@ arm_bridge_watchdog() {
     } > "$BRIDGE_WATCHDOG_SCRIPT"
     chmod +x "$BRIDGE_WATCHDOG_SCRIPT"
     rm -f "$BRIDGE_OK_SENTINEL"
-    setsid bash "$BRIDGE_WATCHDOG_SCRIPT" </dev/null >/dev/null 2>&1 &
-    disown 2>/dev/null || true
+    # Own systemd unit first: setsid survives a dropped SSH session, but not the
+    # end of the unit or session scope install.sh runs in, which kills every
+    # process of its cgroup — watchdog included.
+    if ! systemd-run --quiet --collect --unit="auxinux-bridge-watchdog-$$" /bin/bash "$BRIDGE_WATCHDOG_SCRIPT" >/dev/null 2>&1; then
+        setsid bash "$BRIDGE_WATCHDOG_SCRIPT" </dev/null >/dev/null 2>&1 9>&- &
+        disown 2>/dev/null || true
+    fi
     info "Anti-lockout watchdog armed (auto-restores network in 120s if not confirmed)"
 }
 
@@ -451,8 +498,9 @@ install_netguard_service() {
 # AuxiNux Virtua network self-heal — auto-generated by install.sh
 UPLINK="${uplink}"
 GW="${gateway}"
-BRIDGE_CFG=/etc/network/interfaces.d/auxinuxvirtual-bridge-vmbr0.cfg
-UPLINK_CFG=/etc/network/interfaces.d/auxinuxvirtual-uplink-\${UPLINK}.cfg
+CFG_DIR="\${NETGUARD_CFG_DIR:-/etc/network/interfaces.d}"
+BRIDGE_CFG="\${CFG_DIR}/auxinuxvirtual-bridge-vmbr0.cfg"
+UPLINK_CFG="\${CFG_DIR}/auxinuxvirtual-uplink-\${UPLINK}.cfg"
 
 reachable() {
   command -v arping >/dev/null 2>&1 && arping -f -c 2 -w 3 -I vmbr0 "\$GW" >/dev/null 2>&1 && return 0
@@ -484,17 +532,41 @@ fi
 
 logger -t auxinuxvirtual-netguard "Host unreachable after boot — reverting vmbr0 to restore connectivity"
 ts=\$(date +%Y%m%d%H%M%S)
+# The bridge file holds the host's own address: read it before disabling it.
+ADDR=""
+if [ -f "\$BRIDGE_CFG" ] && grep -Eq '^iface vmbr0 inet static' "\$BRIDGE_CFG"; then
+  ADDR=\$(awk '\$1 == "address" { print \$2; exit }' "\$BRIDGE_CFG")
+  BRIDGE_GW=\$(awk '\$1 == "gateway" { print \$2; exit }' "\$BRIDGE_CFG")
+  GW="\${BRIDGE_GW:-\$GW}"
+fi
 [ -f "\$BRIDGE_CFG" ] && mv "\$BRIDGE_CFG" "\${BRIDGE_CFG}.netguard-disabled-\${ts}"
 [ -f "\$UPLINK_CFG" ] && mv "\$UPLINK_CFG" "\${UPLINK_CFG}.netguard-disabled-\${ts}"
 ip link set vmbr0 down 2>/dev/null || true
 ip link delete vmbr0 type bridge 2>/dev/null || true
 ip link set dev "\$UPLINK" up 2>/dev/null || true
-# Restore connectivity via DHCP on the bare uplink.
-if command -v dhclient >/dev/null 2>&1; then
-  dhclient -4 -nw "\$UPLINK" 2>/dev/null || true
-fi
+# The uplink needs its own persistent stanza: the original one was removed when
+# the bridge was created, so without this the host is gone again at next boot.
+{
+  echo "# Written by auxinuxvirtual-netguard \${ts} (vmbr0 was unusable)"
+  echo "auto \${UPLINK}"
+  if [ -n "\$ADDR" ]; then
+    echo "iface \${UPLINK} inet static"
+    echo "    address \${ADDR}"
+    [ -n "\$GW" ] && echo "    gateway \${GW}"
+  else
+    echo "iface \${UPLINK} inet dhcp"
+  fi
+} > "\$UPLINK_CFG"
 systemctl restart networking 2>/dev/null || true
-logger -t auxinuxvirtual-netguard "vmbr0 reverted; uplink \$UPLINK brought back (DHCP)."
+if ! ip -4 -o addr show dev "\$UPLINK" scope global 2>/dev/null | grep -q .; then
+  if [ -n "\$ADDR" ]; then
+    ip addr add "\$ADDR" dev "\$UPLINK" 2>/dev/null || true
+    [ -n "\$GW" ] && ip route replace default via "\$GW" dev "\$UPLINK" 2>/dev/null || true
+  elif command -v dhclient >/dev/null 2>&1; then
+    dhclient -4 -nw "\$UPLINK" 2>/dev/null || true
+  fi
+fi
+logger -t auxinuxvirtual-netguard "vmbr0 reverted; uplink \$UPLINK brought back (\${ADDR:-DHCP})."
 exit 0
 GUARD
     chmod 0755 "$guard"
@@ -627,6 +699,16 @@ ensure_vmbr0_bridge() {
     fi
     uplink_mac="$(get_interface_mac "$uplink")"
 
+    # Only IPv4 is migrated and restored below. A static IPv6 address would stay
+    # on the enslaved port, unusable: whoever administers over IPv6 is cut off
+    # while the IPv4 checks still pass.
+    if ip -6 -o addr show dev "$uplink" scope global 2>/dev/null | grep -v ' dynamic' | grep -q . \
+        && [[ "${AUXINUX_VMBR0_IGNORE_IPV6:-0}" != "1" ]]; then
+        warn "$uplink has a static IPv6 address, which this automatic migration does not move; vmbr0 was not created"
+        warn "Create the bridge from the UI, or accept losing that address with AUXINUX_VMBR0_IGNORE_IPV6=1"
+        return 0
+    fi
+
     # If the primary IP is a DHCP lease, the persistent bridge must use DHCP too
     # (never freeze a lease as static — that is what made the IP go stale).
     local bridge_ip_mode="static"
@@ -655,7 +737,7 @@ ensure_vmbr0_bridge() {
         warn "Unable to bring vmbr0 up"; ip link delete vmbr0 type bridge 2>/dev/null || true; disarm_bridge_watchdog; return 0
     fi
 
-    ip addr flush dev "$uplink" 2>/dev/null || true
+    ip -4 addr flush dev "$uplink" 2>/dev/null || true
     if ! ip link set dev "$uplink" master vmbr0 2>/dev/null; then
         warn "Unable to enslave $uplink into vmbr0 — rolling back"
         rollback_vmbr0 "$uplink" "$gateway" "${original_cidrs[@]}"
@@ -760,6 +842,7 @@ remove_legacy_uplink_stanza_from_interfaces() {
 
     if ! cmp -s "$main_file" "$tmp_file"; then
         backup_file_if_exists "$main_file"
+        chmod --reference="$main_file" "$tmp_file"
         mv "$tmp_file" "$main_file"
         info "Removed legacy ${uplink} stanza from /etc/network/interfaces"
     else
@@ -791,13 +874,14 @@ ensure_command() {
     local pkg="$2"
     command -v "$cmd" >/dev/null 2>&1 || {
         info "Missing command detected: $cmd -> installing $pkg"
-        "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err \
+        "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR" \
             || error "Unable to install $pkg"
     }
 }
 
 pkg_installed() {
-    dpkg -s "$1" >/dev/null 2>&1
+    # `dpkg -s` also succeeds for a package removed but not purged.
+    grep -qx installed <<<"$(dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null)"
 }
 
 pkg_available() {
@@ -808,17 +892,17 @@ repair_apt_state() {
     local reason="${1:-unknown}"
     warn "APT/DPKG state needs repair (${reason})"
 
-    if dpkg --configure -a >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if dpkg "${DPKG_CONFFILE_ARGS[@]}" --configure -a >"$APT_OUT" 2>"$APT_ERR"; then
         info "dpkg --configure -a completed"
     else
-        cat /tmp/auxinux-install.err >&2 || true
+        cat "$APT_ERR" >&2 || true
         error "Unable to repair interrupted dpkg state"
     fi
 
-    if "${APT_GET[@]}" install -f >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install -f >"$APT_OUT" 2>"$APT_ERR"; then
         info "apt-get install -f completed"
     else
-        cat /tmp/auxinux-install.err >&2 || true
+        cat "$APT_ERR" >&2 || true
         error "Unable to repair broken APT dependencies"
     fi
 }
@@ -837,7 +921,7 @@ ensure_apt_state_healthy() {
 }
 
 should_attempt_apt_repair() {
-    local err_file="/tmp/auxinux-install.err"
+    local err_file="$APT_ERR"
     [[ -f "$err_file" ]] || return 1
     grep -Eqi \
         "dpkg was interrupted|run 'dpkg --configure -a'|unmet dependencies|fix-broken install|package database is locked|could not get lock|is another process using it" \
@@ -858,26 +942,26 @@ install_packages() {
     fi
 
     info "Installing missing packages: ${missing[*]}"
-    if "${APT_GET[@]}" install "${missing[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install "${missing[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
         return
     fi
 
     if should_attempt_apt_repair; then
         repair_apt_state "bulk package installation failed"
-        if "${APT_GET[@]}" install "${missing[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "${missing[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
             return
         fi
     fi
 
     warn "Bulk installation failed, retrying package by package"
-    cat /tmp/auxinux-install.err >&2 || true
+    cat "$APT_ERR" >&2 || true
 
     local failed=()
     for pkg in "${missing[@]}"; do
         if pkg_installed "$pkg"; then
             continue
         fi
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Package installed: $pkg"
         else
             warn "Package unavailable or not installable: $pkg"
@@ -902,7 +986,7 @@ install_optional_packages() {
             warn "Optional package not found in APT: $pkg"
             continue
         fi
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Optional package installed: $pkg"
         else
             warn "Optional package unavailable or not installed: $pkg"
@@ -927,23 +1011,23 @@ install_or_upgrade_packages() {
     fi
 
     info "Installing/updating packages: ${requested[*]}"
-    if "${APT_GET[@]}" install "${requested[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install "${requested[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
         return
     fi
 
     if should_attempt_apt_repair; then
         repair_apt_state "bulk package synchronization failed"
-        if "${APT_GET[@]}" install "${requested[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "${requested[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
             return
         fi
     fi
 
     warn "Bulk install/update failed, retrying package by package"
-    cat /tmp/auxinux-install.err >&2 || true
+    cat "$APT_ERR" >&2 || true
 
     local failed=()
     for pkg in "${requested[@]}"; do
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Package synchronized: $pkg"
         else
             warn "Critical package could not be synchronized: $pkg"
@@ -1129,8 +1213,9 @@ apply_mode_preflight() {
         update)
             ;;
         repair)
-            stop_auxinux_services_if_present
-            prepare_runtime_reinstall
+            # deploy_runtime rebuilds node_modules and dist from scratch and
+            # replaces them: deleting them here only meant that a repair
+            # without network finished off the panel.
             ;;
         reset)
             confirm_reset_mode
@@ -1149,10 +1234,19 @@ apply_mode_preflight() {
     esac
 }
 
+# One broken third-party repository (expired key, removed suite) makes
+# `apt-get update` fail as a whole although every other index was refreshed.
+# That must not block a Virtua update: a package that is really missing still
+# stops the run in install_packages / install_or_upgrade_packages.
+refresh_apt_indexes() {
+    apt-get update -qq "${APT_LOCK_OPT[@]}" \
+        || warn "apt-get update reported errors (see above); continuing with the indexes available"
+}
+
 ensure_apt_prereqs() {
     step "Bootstrap APT and minimum tools"
     ensure_apt_state_healthy
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
     install_packages apt ca-certificates curl wget gnupg lsb-release
     install_optional_packages gpg apt-transport-https software-properties-common
     install_packages bash coreutils sed grep gawk findutils util-linux procps systemd systemd-sysv kmod
@@ -1203,18 +1297,21 @@ ensure_host_dns_resolution() {
     fi
 
     warn "Host cannot resolve ${probe_host} via the default resolver."
-    warn "Installing a fallback DNS configuration (Cloudflare + Google) so package + image downloads can proceed."
+    warn "Trying public resolvers (Cloudflare + Google) so package + image downloads can proceed."
 
+    local file="${RESOLV_CONF_PATH:-/etc/resolv.conf}" dropin="${RESOLVED_DROPIN:-/etc/systemd/resolved.conf.d/auxinux-dns.conf}"
+    local changed="" backup="${INSTALL_TMP_DIR}/dns.before"
     if systemctl is-enabled systemd-resolved >/dev/null 2>&1 || systemctl is-active systemd-resolved >/dev/null 2>&1; then
-        install -d -m 0755 /etc/systemd/resolved.conf.d
-        backup_file_if_exists /etc/systemd/resolved.conf.d/auxinux-dns.conf
-        cat > /etc/systemd/resolved.conf.d/auxinux-dns.conf <<'EOF'
+        install -d -m 0755 "$(dirname "$dropin")"
+        [[ -f "$dropin" ]] && cp -a "$dropin" "$backup"
+        cat > "$dropin" <<'EOF'
 [Resolve]
 DNS=1.1.1.1 8.8.8.8
 FallbackDNS=9.9.9.9 1.0.0.1
 DNSStubListener=yes
 EOF
-        systemctl restart systemd-resolved
+        changed="$dropin"
+        systemctl restart systemd-resolved || true
     elif resolv_conf_is_managed; then
         # A symlink (resolvconf, a stub of an inactive systemd-resolved) or a
         # file generated by NetworkManager / resolvconf: writing it
@@ -1222,23 +1319,36 @@ EOF
         warn "/etc/resolv.conf is managed by another tool ($(resolv_conf_owner)); not rewriting it."
         warn "Configure an upstream DNS server there (e.g. nmcli connection modify <conn> ipv4.dns 1.1.1.1) and rerun."
     else
-        local fallback_content
-        fallback_content="$(printf '%s\n' \
-            "# Written by AuxiNux installer because no resolver was configured." \
-            "nameserver 1.1.1.1" \
-            "nameserver 8.8.8.8")"
-        if [[ "$(cat /etc/resolv.conf 2>/dev/null)" != "$fallback_content" ]]; then
-            backup_file_if_exists /etc/resolv.conf
-            printf '%s\n' "$fallback_content" > /etc/resolv.conf
+        # The administrator's servers and search domains stay first: this may be
+        # a passing outage of an internal resolver the site depends on. glibc
+        # reads three nameservers at most, so with three there is no room.
+        local count
+        count="$(grep -cE '^[[:space:]]*nameserver[[:space:]]' "$file" 2>/dev/null || true)"
+        if (( ${count:-0} < 3 )); then
+            [[ -f "$file" ]] && cp -a "$file" "$backup"
+            printf '%s\n' \
+                "# Added by the AuxiNux installer: the servers above did not answer." \
+                "nameserver 1.1.1.1" \
+                "nameserver 8.8.8.8" >> "$file"
+            changed="$file"
+        else
+            warn "${file} already lists ${count} name servers and none answers; leaving it untouched."
         fi
     fi
 
     # Re-test. If it still fails, the issue is outbound network (firewall, no
-    # internet, …) and the rest of the install would fail too — fail loud.
+    # internet, …) and the rest of the install would fail too — fail loud, with
+    # the host's DNS configuration as it was.
     if ! getent hosts "$probe_host" >/dev/null 2>&1; then
+        if [[ -n "$changed" ]]; then
+            if [[ -f "$backup" ]]; then cp -a "$backup" "$changed"; else rm -f -- "$changed"; fi
+            [[ "$changed" == "$dropin" ]] && { systemctl restart systemd-resolved || true; }
+            warn "Restored the previous DNS configuration (${changed})"
+        fi
         error "DNS resolution still fails for ${probe_host}. Check that the host has outbound network access (try: ping -c 2 1.1.1.1)."
     fi
-    info "DNS resolution working again — using 1.1.1.1 / 8.8.8.8"
+    if [[ -n "$changed" && -f "$backup" ]]; then cp -a "$backup" "${changed}.bak"; fi
+    info "DNS resolution working again — 1.1.1.1 / 8.8.8.8 added"
 }
 
 # Who owns /etc/resolv.conf, if not the administrator by hand.
@@ -1372,13 +1482,13 @@ install_system_packages() {
 install_docker_stack() {
     step "Install recent Docker CE"
     configure_docker_repo
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
 
-    if ! "${APT_GET[@]}" install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if ! "${APT_GET[@]}" install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >"$APT_OUT" 2>"$APT_ERR"; then
         warn "Docker CE is unavailable on this mirror/release, using docker.io as a temporary fallback"
         install_or_upgrade_packages docker.io
         if ! pkg_installed docker-compose-plugin; then
-            if ! "${APT_GET[@]}" install docker-compose-plugin >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+            if ! "${APT_GET[@]}" install docker-compose-plugin >"$APT_OUT" 2>"$APT_ERR"; then
                 install_optional_packages docker-compose
             fi
         fi
@@ -1402,6 +1512,53 @@ install_node_stack() {
     # every run).
     success "Node.js $(node --version)"
     success "npm $(npm --version)"
+}
+
+SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.d/99-auxinuxvirtual.conf}"
+PROC_IPV6_CONF="${PROC_IPV6_CONF:-/proc/sys/net/ipv6/conf}"
+
+# Interfaces whose IPv6 default route comes from router advertisements handled
+# by the kernel (accept_ra 1 or 2; networkd and NetworkManager set 0 and
+# process the advertisements themselves).
+kernel_ra_interfaces() {
+    local iface value
+    ip -6 route show default 2>/dev/null \
+        | awk '/proto ra/ { for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u \
+        | while IFS= read -r iface; do
+            value="$(cat "${PROC_IPV6_CONF}/${iface}/accept_ra" 2>/dev/null || echo 0)"
+            [[ "$value" == 1 || "$value" == 2 ]] && printf '%s\n' "$iface"
+        done
+    return 0
+}
+
+# Turning IPv6 forwarding on makes the kernel drop the default routes learnt
+# from router advertisements and ignore new ones, unless accept_ra is 2: a
+# server administered over IPv6 lost SSH and the web UI on the spot. Give those
+# interfaces accept_ra=2 BEFORE forwarding is enabled, and at every boot.
+write_sysctl_config() {
+    local iface ra_lines=""
+    # Interfaces recorded by an earlier run stay recorded.
+    ra_lines="$(grep -E '^net/ipv6/conf/[^/]+/accept_ra = 2$' "$SYSCTL_CONF" 2>/dev/null || true)"
+    while IFS= read -r iface; do
+        [[ -n "$iface" ]] || continue
+        echo 2 > "${PROC_IPV6_CONF}/${iface}/accept_ra" \
+            || error "Cannot keep the IPv6 default route of ${iface}; IPv6 forwarding was not enabled"
+        ra_lines+=$'\n'"net/ipv6/conf/${iface}/accept_ra = 2"
+        info "IPv6 router advertisements stay accepted on ${iface} (forwarding is enabled)"
+    done <<<"$(kernel_ra_interfaces)"
+    ra_lines="$(sort -u <<<"$ra_lines" | sed '/^$/d')"
+
+    backup_file_if_exists "$SYSCTL_CONF"
+    {
+        [[ -n "$ra_lines" ]] && printf '%s\n' "$ra_lines"
+        cat <<'EOF'
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+EOF
+    } > "${SYSCTL_CONF}.new"
+    mv -f -- "${SYSCTL_CONF}.new" "$SYSCTL_CONF"
 }
 
 configure_kernel_and_runtime() {
@@ -1462,13 +1619,7 @@ EOF
         modprobe "$mod" 2>/dev/null || true
     done
 
-    backup_file_if_exists /etc/sysctl.d/99-auxinuxvirtual.conf
-    cat > /etc/sysctl.d/99-auxinuxvirtual.conf <<'EOF'
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
-net.bridge.bridge-nf-call-iptables = 1
-net.bridge.bridge-nf-call-ip6tables = 1
-EOF
+    write_sysctl_config
     sysctl --system >/dev/null 2>&1 || warn "sysctl changes were only partially applied"
 
     configure_docker_daemon_json
@@ -1595,7 +1746,7 @@ configure_virtualization_networking() {
     step "Configure libvirt and Docker networking"
 
     if command -v virsh >/dev/null 2>&1; then
-        local default_net_xml="/tmp/auxinux-libvirt-default-network.xml"
+        local default_net_xml="${INSTALL_TMP_DIR}/libvirt-default-network.xml"
         if ! virsh net-info default >/dev/null 2>&1; then
             cat > "$default_net_xml" <<'EOF'
 <network>
@@ -1822,22 +1973,13 @@ configure_libvirt_storage_apparmor() {
 
 install_node_modules() {
     step "Install Node.js dependencies"
-    cd "$INSTALL_DIR"
+    prepare_runtime_staging
+    cd "$RUNTIME_STAGING_DIR"
 
-    # If a node_modules tree was copied over from another machine (e.g. a
-    # developer's macOS workstation), the prebuilt native binaries inside it
-    # are Mach-O / wrong-ABI and will fail at runtime with:
-    #     "invalid ELF header"
-    # `npm install --prefer-offline` does NOT detect this — it sees the
-    # package already extracted and skips re-extraction. Wipe the native
-    # module dirs up-front so npm freshly re-extracts the right prebuilds
-    # (or falls through to the source build below).
-    info "Clearing native module trees to avoid cross-platform binaries"
-    rm -rf node_modules/argon2 node_modules/better-sqlite3 node_modules/node-pty \
-           apps/api/node_modules/argon2 apps/api/node_modules/better-sqlite3 \
-           apps/api/node_modules/node-pty 2>/dev/null || true
-
-    npm install --no-audit --prefer-offline
+    # The staging tree has no node_modules, so npm always extracts everything
+    # (a tree copied from another machine would hold wrong-platform binaries).
+    npm install --no-audit --prefer-offline \
+        || error "npm install failed (network?). The installed version was not touched and keeps running."
 
     # Re-run native lifecycle scripts after extraction. npm 12 removed the
     # legacy --build-from-source CLI config and blocks unapproved dependency
@@ -1858,15 +2000,17 @@ install_node_modules() {
 
 build_project() {
     step "Build project"
+    cd "$RUNTIME_STAGING_DIR"
+    npm run build || error "The build failed. The installed version was not touched and keeps running."
+    local artefact
+    for artefact in apps/api/dist/server.js apps/runner/dist/runner.js apps/ui/dist/index.html apps/cli/dist/cli.js; do
+        [[ -s "$artefact" ]] || error "The build did not produce ${artefact}; the installed version was not touched"
+    done
     cd "$INSTALL_DIR"
-
-    rm -rf apps/api/dist apps/runner/dist apps/ui/dist apps/cli/dist packages/shared/dist
-    npm run build
     success "Build completed"
 }
 
 install_cli_binary() {
-    step "Install CLI"
     install -d -m 0755 /usr/bin
     ln -sf "${INSTALL_DIR}/apps/cli/dist/cli.js" /usr/bin/virtua
     chmod 0755 "${INSTALL_DIR}/apps/cli/dist/cli.js" /usr/bin/virtua
@@ -1914,7 +2058,12 @@ write_env_file() {
         info "Creating .env file"
     fi
 
-    cat > "$env_file" <<EOF
+    # Written aside and renamed: a full disk or a crash must not truncate the
+    # file that holds the session secret, and it is never world-readable.
+    local env_tmp="${env_file}.new"
+    rm -f -- "$env_tmp"
+    (umask 077; : > "$env_tmp")
+    cat > "$env_tmp" <<EOF
 # AuxiNux API — configuration
 AUXINUX_PORT=${env_port}
 AUXINUX_DATA_DIR=${env_data_dir}
@@ -1928,9 +2077,10 @@ VM_DISKS_DIR=${env_vm_disks_dir}
 NODE_ENV=${env_node_env}
 EOF
     if [[ -n "$extra_lines" ]]; then
-        printf '%s\n' "$extra_lines" >> "$env_file"
+        printf '%s\n' "$extra_lines" >> "$env_tmp"
     fi
-    chmod 0600 "$env_file"
+    chmod 0600 "$env_tmp"
+    mv -f -- "$env_tmp" "$env_file"
 }
 
 write_systemd_units() {
@@ -1953,9 +2103,15 @@ User=root
 Group=root
 WorkingDirectory=${INSTALL_DIR}/apps/runner
 ExecStart=/usr/bin/node "${INSTALL_DIR}/apps/runner/dist/runner.js"
-Restart=on-failure
+# "always": nobody is there to restart it by hand; systemctl stop still works.
+Restart=always
 RestartSec=5
 TimeoutStopSec=30
+# Only the runner itself is stopped, as for libvirtd and dockerd. S3 pools are
+# served by "rclone mount" processes it started: the default (control-group)
+# killed them at every update or restart, pulling the disks from under the
+# running guests. A network change or a backup in progress also completes.
+KillMode=process
 Environment=AUXINUX_RUNNER_SOCK=${AUXINUX_RUNNER_SOCK}
 RuntimeDirectory=auxinuxvirtual
 RuntimeDirectoryMode=0750
@@ -1984,7 +2140,7 @@ Group=root
 WorkingDirectory=${INSTALL_DIR}/apps/api
 EnvironmentFile=${INSTALL_DIR}/apps/api/.env
 ExecStart=/usr/bin/node "${INSTALL_DIR}/apps/api/dist/server.js"
-Restart=on-failure
+Restart=always
 RestartSec=5
 TimeoutStopSec=30
 StandardOutput=journal
@@ -1995,10 +2151,12 @@ LimitNPROC=8192
 # The API owns the host maintenance PTY. Keep setuid helpers available so
 # root shell commands such as apt, su, kernel packages and Debian package hooks
 # work normally from the web maintenance terminal.
+# No ProtectClock: it implies DeviceAllow=char-rtc, which turns the unit's
+# device access into an allow-list. Every block device was then refused in that
+# terminal: grub-install during a kernel upgrade, fdisk, mkfs, smartctl...
 NoNewPrivileges=false
 ProtectKernelTunables=false
 ProtectKernelModules=false
-ProtectClock=true
 RestrictSUIDSGID=false
 
 [Install]
@@ -2057,6 +2215,31 @@ ufw_ensure_admin_port() {
     info "ufw: allowed ${port}/tcp (${comment}) — no rule admitted it"
 }
 
+# Every TCP port sshd listens on or is configured for (same sources as
+# detectSshPorts in apps/runner/src/handlers/firewall.ts).
+detect_ssh_ports() {
+    local ports
+    ports="$({
+        "$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null | awk '$1 == "port" { print $2 }' || true
+        if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+            systemctl show ssh.socket -p Listen --value 2>/dev/null | sed -nE 's/^(.*[^0-9])?([0-9]+) \(Stream\).*/\2/p' || true
+        fi
+    } | { grep -xE '[0-9]{1,5}' || true; } | sort -un)"
+    if [[ -z "$ports" ]]; then
+        # sshd -T refused its configuration: ask the listening sockets instead.
+        ports="$(ss -Hltnp 2>/dev/null | awk '/"sshd"/ && $4 !~ /^(127\.|\[::1\])/ { n = split($4, a, ":"); print a[n] }' | sort -un || true)"
+    fi
+    [[ -n "$ports" ]] && printf '%s\n' "$ports"
+    return 0
+}
+
+# A rule admitting a source or an interface on every port, e.g.
+# `ufw allow from 198.51.100.7` or `ufw allow in on wg0`.
+ufw_has_blanket_rule() {
+    grep -Eq "^ufw (allow|limit)( in)?( on [^ ]+)?( from [^ ]+)?( to any)?( comment '.*')?\$" \
+        <<<"$(grep -Ev '^ufw (allow|limit) (from any)?( to any)?$' <<<"$1")"
+}
+
 configure_firewall() {
     step "Configure firewall"
 
@@ -2076,22 +2259,43 @@ configure_firewall() {
         # when ufw has no allow/limit rule for it at all: re-adding a plain
         # `allow` at every update cancelled an admin's source restriction
         # (e.g. `ufw allow from 203.0.113.0/24 to any port 22 proto tcp`).
-        local added spec port comment
-        added="$(ufw show added 2>/dev/null || true)"
-        ufw_ensure_admin_port "${AUXINUX_PORT}" "AuxiNux Web UI" "$added"
-        ufw_ensure_admin_port 22 "SSH" "$added" "OpenSSH|ssh"
+        local added spec port comment ssh_ports ssh_app panel_port data_dir https_on=0
+        added="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+        panel_port="$(runtime_env_value AUXINUX_PORT "$AUXINUX_PORT")"
+        ufw_ensure_admin_port "$panel_port" "AuxiNux Web UI" "$added"
+        ssh_ports="$(detect_ssh_ports)"
+        ssh_ports="${ssh_ports:-22}"
+        if LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' && ufw_has_blanket_rule "$added"; then
+            # SSH already goes through the active ufw one way or another, and the
+            # admin may allow it only from a trusted source or VPN interface:
+            # adding a public rule at every update would undo that.
+            info "ufw: SSH rules left as they are (a rule admits a whole source or interface)"
+        else
+            for port in $ssh_ports; do
+                ssh_app=""
+                [[ "$port" == 22 ]] && ssh_app="OpenSSH|ssh"
+                ufw_ensure_admin_port "$port" "SSH" "$added" "$ssh_app"
+            done
+        fi
+        # With a certificate the panel is also served on 443 (and 80 redirects
+        # to it and answers Let's Encrypt): those rules are in use.
+        data_dir="$(runtime_env_value AUXINUX_DATA_DIR "$AUXINUX_DATA_DIR")"
+        [[ -s "${data_dir}/ssl/cert.pem" && -s "${data_dir}/ssl/key.pem" ]] && https_on=1
         # Remove the rules older installers added without being asked (matched on
         # our own comments, so an admin's rule for the same port is left alone).
         for spec in "3389/tcp|AuxiNux RDP Remote console" \
                     "80/tcp|AuxiNux HTTP (Let's Encrypt challenge + redirect)" \
                     "443/tcp|AuxiNux HTTPS"; do
             port="${spec%%|*}"; comment="${spec#*|}"
+            [[ "$https_on" == 1 && ( "$port" == 80/tcp || "$port" == 443/tcp ) ]] && continue
+            grep -qx "${port%/tcp}" <<<"$ssh_ports" && continue
+            [[ "${port%/tcp}" == "$panel_port" ]] && continue
             if grep -qF "ufw allow ${port} comment '${comment}'" <<<"$added"; then
                 ufw delete allow "${port}" >/dev/null 2>&1 || true
                 info "Removed ufw rule ${port} added by an older installer (${comment})"
             fi
         done
-        info "ufw: only ${AUXINUX_PORT}/tcp (web UI) and 22/tcp (SSH) are ensured (existing rules kept)"
+        info "ufw: only ${panel_port}/tcp (web UI) and SSH (${ssh_ports//$'\n'/, }) are ensured (existing rules kept)"
     fi
     info "Host ports are opened only by explicit Virtua firewall rules (Network → Firewall)"
 }
@@ -2113,23 +2317,6 @@ disable_system_xrdp_once() {
     fi
     mkdir -p "$AUXINUX_DATA_DIR"
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "$marker"
-}
-
-start_auxinux_services() {
-    step "Start AuxiNux services"
-    systemctl enable auxinuxvirtual-runner auxinuxvirtual-api >/dev/null 2>&1
-    systemctl restart auxinuxvirtual-runner
-
-    info "Waiting for runner socket..."
-    local i
-    for i in $(seq 1 20); do
-        [[ -S "$AUXINUX_RUNNER_SOCK" ]] && break
-        sleep 1
-    done
-
-    [[ -S "$AUXINUX_RUNNER_SOCK" ]] || warn "Runner socket not detected: $AUXINUX_RUNNER_SOCK"
-    systemctl restart auxinuxvirtual-api
-    info "Running deployed Virtua version: ${PROJECT_VERSION}"
 }
 
 final_summary() {
@@ -2180,10 +2367,32 @@ final_summary() {
     fi
 }
 
+# The web maintenance terminal runs inside auxinuxvirtual-api.service. An update
+# started there kills itself when it stops the API, with nobody left to start
+# the services again: hand it over to its own systemd unit.
+leave_api_service_cgroup() {
+    grep -q 'auxinuxvirtual-api\.service' "${PROC_SELF_CGROUP:-/proc/self/cgroup}" 2>/dev/null || return 0
+    local unit="auxinux-virtua-manual-setup" name
+    local -a env_args=()
+    for name in AUXINUX_ASSUME_YES AUXINUX_SETUP_VMBR0 AUXINUX_VMBR0_IGNORE_IPV6 AUXINUX_MIN_FREE_MB AUXINUX_HEALTH_TIMEOUT; do
+        [[ -n "${!name:-}" ]] && env_args+=("--setenv=${name}=${!name}")
+    done
+    systemd-run --quiet --collect --unit="$unit" "${env_args[@]}" \
+        /bin/bash "$INSTALL_DIR/INSTALL/install.sh" "$@" \
+        || error "This terminal belongs to the panel being updated. Run the installer over SSH instead."
+    info "This terminal belongs to the panel being updated and will close during the switch."
+    info "The installer continues in the background. Follow it with: journalctl -fu ${unit}"
+    exit 0
+}
+
 main() {
     parse_args "$@"
     detect_project_version
     require_root
+    leave_api_service_cgroup "$@"
+    acquire_install_lock
+    recover_interrupted_swap
+    [[ "$MODE" == "recover" ]] && return 0
     ensure_apt_prereqs
     validate_platform
     validate_release_sources
@@ -2191,7 +2400,7 @@ main() {
     apply_mode_preflight
 
     step "Update system packages"
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
     "${APT_GET[@]}" upgrade >/dev/null 2>&1 || warn "System upgrade was only partially completed"
 
     install_system_packages
@@ -2207,17 +2416,13 @@ main() {
     configure_service_user
     create_data_dirs
     configure_libvirt_storage_apparmor
-    if [[ "$MODE" == "install" || "$MODE" == "update" ]]; then
-        stop_auxinux_services_if_present
-    fi
     install_node_modules
     build_project
-    install_cli_binary
     write_env_file
     write_systemd_units
     configure_firewall
     disable_system_xrdp_once
-    start_auxinux_services
+    deploy_runtime
     final_summary
     write_install_completion_marker
     PROGRESS_STEP="${PROGRESS_TOTAL}"

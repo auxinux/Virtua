@@ -146,58 +146,68 @@ run_debmirror() {
   shift 2
 
   info "Starting ${label}"
-  debmirror "${BASE_OPTS[@]}" "$@" "${target}"
+  # Explicit return: "set -e" is off when the caller tests the result.
+  debmirror "${BASE_OPTS[@]}" "$@" "${target}" || return $?
   info "Finished ${label}"
 }
 
+# SHA256 that the suite's Release file announces for a path (empty: not listed).
+i18n_release_sha256() {
+  awk -v path="$2" '
+    /^[^ ]/ { in_sha256 = ($1 == "SHA256:") }
+    in_sha256 && $3 == path { print $1; exit }' "$1"
+}
+
+i18n_file_matches() {
+  [[ -f "$1" ]] && { [[ -z "$2" ]] || [[ "$(sha256sum < "$1")" == "$2 "* ]]; }
+}
+
+# debmirror itself only follows the English translations. The others used to be
+# downloaded once and never again: at the next Release their checksum was wrong
+# and "apt update" failed on clients with a non-English locale.
 fetch_i18n_path() {
   local base_url="$1"
   local dist="$2"
   local path="$3"
   local target_root="$4"
-  local out="${target_root}/dists/${dist}/${path}"
+  local dist_dir="${target_root}/dists/${dist}"
+  local out="${dist_dir}/${path}"
   local url="${base_url}/dists/${dist}/${path}"
-  local compressed
+  local compressed expected
 
-  [[ -f "${out}" ]] && return 0
+  expected="$(i18n_release_sha256 "${dist_dir}/Release" "${path}")"
+  i18n_file_matches "${out}" "${expected}" && return 0
   install -d -m 0755 "$(dirname "${out}")"
 
-  if curl -fsSL --retry 3 --connect-timeout 20 --max-time "${TIMEOUT}" -o "${out}.tmp" "${url}" 2>/dev/null; then
+  if curl -fsSL --retry 3 --connect-timeout 20 --max-time "${TIMEOUT}" -o "${out}.tmp" "${url}" 2>/dev/null \
+    && i18n_file_matches "${out}.tmp" "${expected}"; then
     mv "${out}.tmp" "${out}"
     return 0
   fi
   rm -f "${out}.tmp"
 
   case "${path}" in
-    *.xz|*.bz2|*.gz) return 0 ;;
+    *.xz|*.bz2|*.gz) ;;
+    *)
+      for compressed in "${path}.xz" "${path}.bz2" "${path}.gz"; do
+        [[ -n "$(i18n_release_sha256 "${dist_dir}/Release" "${compressed}")" ]] || continue
+        fetch_i18n_path "${base_url}" "${dist}" "${compressed}" "${target_root}"
+        [[ -f "${dist_dir}/${compressed}" ]] || continue
+        case "${compressed}" in
+          *.xz) xz -dc "${dist_dir}/${compressed}" > "${out}.tmp" || true ;;
+          *.bz2) bzip2 -dc "${dist_dir}/${compressed}" > "${out}.tmp" || true ;;
+          *.gz) gzip -dc "${dist_dir}/${compressed}" > "${out}.tmp" || true ;;
+        esac
+        if i18n_file_matches "${out}.tmp" "${expected}"; then
+          mv "${out}.tmp" "${out}"
+          return 0
+        fi
+        rm -f "${out}.tmp"
+      done
+      ;;
   esac
 
-  for compressed in "${path}.xz" "${path}.bz2" "${path}.gz"; do
-    if [[ -f "${target_root}/dists/${dist}/${compressed}" ]]; then
-      case "${compressed}" in
-        *.xz) xz -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-        *.bz2) bzip2 -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-        *.gz) gzip -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-      esac
-      mv "${out}.tmp" "${out}"
-      return 0
-    fi
-  done
-
-  for compressed in "${path}.xz" "${path}.bz2" "${path}.gz"; do
-    if fetch_i18n_path "${base_url}" "${dist}" "${compressed}" "${target_root}" \
-      && [[ -f "${target_root}/dists/${dist}/${compressed}" ]]; then
-      case "${compressed}" in
-        *.xz) xz -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-        *.bz2) bzip2 -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-        *.gz) gzip -dc "${target_root}/dists/${dist}/${compressed}" > "${out}.tmp" ;;
-      esac
-      mv "${out}.tmp" "${out}"
-      return 0
-    fi
-  done
-
-  info "WARNING: missing i18n file upstream or unavailable: ${dist}/${path}"
+  info "WARNING: i18n file unavailable or not matching Release: ${dist}/${path}"
 }
 
 sync_i18n_from_release() {
