@@ -1100,6 +1100,8 @@
   "vm.agentSilent": "Connected — not answering",
   "vm.agentNeedsRestart": "No channel — stop then start the VM",
   "tab.acl": "Permissions",
+  "console.adapt": "Match window size",
+  "console.adaptHelp": "For a graphical desktop: the VM takes the resolution of this window. Leave it off for a text console: its last lines would be cut.",
   "console.keyboard": "Keyboard",
   "machine.consoleStopped": "The container must be running to open its console.",
   "vm.agentMissing": "Not detected in the guest",

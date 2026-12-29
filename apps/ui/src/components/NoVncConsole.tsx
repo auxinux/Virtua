@@ -10,7 +10,8 @@ interface NoVncConsoleProps {
   ticketPath: string;
   className?: string;
   bare?: boolean;
-  resizeSession?: boolean;
+  /** Let the console change the VM's resolution (see AdaptResolution). The picture is always scaled to fit. */
+  adapt?: boolean;
 }
 
 type RfbInstance = RFB & {
@@ -22,6 +23,15 @@ type RfbInstance = RFB & {
   sendCredentials?: (credentials: { password?: string }) => void;
   sendKey: (keysym: number, code?: string | null, down?: boolean) => void;
   sendCtrlAltDel: () => void;
+};
+
+/** What noVNC keeps to itself: it can only ask for the size of the window. */
+interface RfbInternals { _sock: unknown; _supportsSetDesktopSize: boolean; _screenID: number; _screenFlags: number }
+type Size = { width: number; height: number };
+const setDesktopSize = (rfb: RfbInstance, size: Size) => {
+  const inner = rfb as unknown as RfbInternals;
+  const { messages } = RFB as unknown as { messages?: { setDesktopSize?: (sock: unknown, w: number, h: number, id: number, flags: number) => void } };
+  if (inner._supportsSetDesktopSize) messages?.setDesktopSize?.(inner._sock, size.width, size.height, inner._screenID, inner._screenFlags);
 };
 
 /** Waits between automatic reconnections; after the last one, only the button. */
@@ -62,12 +72,15 @@ function TouchKeys({ rfb }: { rfb: React.RefObject<RfbInstance | null> }) {
   );
 }
 
-export function NoVncConsole({ ticketPath, className = "", bare = false, resizeSession = true }: NoVncConsoleProps) {
+export function NoVncConsole({ ticketPath, className = "", bare = false, adapt = false }: NoVncConsoleProps) {
   const { t } = useTranslation();
   const touch = useMediaQuery("(pointer: coarse)");
   const containerRef = useRef<HTMLDivElement>(null);
   const rfbRef = useRef<RfbInstance | null>(null);
   const reconnectRef = useRef<() => void>(() => undefined);
+  const adaptRef = useRef(adapt);
+  /** Resolution of the VM before this console changed it. */
+  const originalRef = useRef<Size | null>(null);
   const [status, setStatus] = useState<{ text: string; lost?: boolean } | null>(() => ({ text: t("msg.connectionConnecting") }));
 
   useEffect(() => {
@@ -118,9 +131,8 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
         credentials: password ? { password } : undefined,
       }) as RfbInstance;
       rfb.viewOnly = false;
-      rfb.clipViewport = !resizeSession;
       rfb.scaleViewport = true;
-      rfb.resizeSession = resizeSession;
+      rfb.resizeSession = adaptRef.current;
       rfb.background = "#000";
       rfb.qualityLevel = 7;
       rfb.compressionLevel = 2;
@@ -132,6 +144,8 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
 
       rfb.addEventListener("connect", () => {
         if (rfbRef.current !== rfb) return;
+        const canvas = containerRef.current?.querySelector("canvas");
+        if (canvas) originalRef.current ??= { width: canvas.width, height: canvas.height };
         setStatus({ text: t("msg.connectionConnected") });
         // Back to the first delay only once the session has held for a while.
         later(1_200, () => { setStatus(null); later(10_000, () => { attempt = 0; }); });
@@ -168,7 +182,17 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
       window.clearTimeout(timer);
       disconnectCurrent();
     };
-  }, [resizeSession, t, ticketPath, touch]);
+  }, [t, ticketPath, touch]);
+
+  useEffect(() => {
+    if (adaptRef.current === adapt) return;
+    adaptRef.current = adapt;
+    const rfb = rfbRef.current;
+    if (!rfb) return;
+    rfb.resizeSession = adapt;
+    // A text console left on the smaller screen would stay cut.
+    if (!adapt && originalRef.current) setDesktopSize(rfb, originalRef.current);
+  }, [adapt]);
 
   return (
     <div className={`relative h-full min-h-[240px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>

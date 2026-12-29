@@ -6,6 +6,7 @@ import { apiGet, apiPost, apiDelete, apiPut } from "../../api/client";
 import { Tabs } from "../../components/ui/Tabs";
 import { Modal, ConfirmModal } from "../../components/ui/Modal";
 import { MiniGauge } from "../../components/ui/Gauge";
+import { AdaptResolutionButton, useAdaptResolution } from "../../components/AdaptResolution";
 import { NotesCard } from "../../components/NotesCard";
 import { DisplayNameCard } from "../../components/DisplayNameCard";
 import { useResourceLock } from "../../components/LockControl";
@@ -768,6 +769,7 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
 function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolean }) {
   const { t } = useTranslation();
   const [mode, setMode] = useState<"vnc" | "spice" | "rdp" | "serial">("vnc");
+  const [adapt, toggleAdapt] = useAdaptResolution(vmName);
   const navigate = useNavigate();
 
   const openDetached = (mode: "serial" | "vnc" | "spice", fullscreen = false) => {
@@ -788,7 +790,7 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
   };
 
   const modeTabs = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
     <div className="inline-flex items-center rounded-md border border-surface-500 bg-surface-700/70 p-0.5 text-2xs">
       <button
         onClick={() => setMode("vnc")}
@@ -815,6 +817,7 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
         {tr("Serial")}
       </button>
     </div>
+    {(mode === "vnc" || mode === "spice") && <AdaptResolutionButton on={adapt} onToggle={toggleAdapt} />}
     <div id="vm-detail-spice-toolbar" className="flex items-center gap-2" />
     </div>
   );
@@ -829,9 +832,9 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
       >
         {isRunning ? (
           mode === "vnc"
-            ? <NoVncConsole ticketPath={`/api/vms/${vmName}/vnc-ticket`} className="h-full" />
+            ? <NoVncConsole ticketPath={`/api/vms/${vmName}/vnc-ticket`} className="h-full" adapt={adapt} />
             : mode === "spice"
-              ? <SpiceConsole ticketPath={`/api/vms/${vmName}/spice-ticket`} className="h-full" toolbarId="vm-detail-spice-toolbar" />
+              ? <SpiceConsole ticketPath={`/api/vms/${vmName}/spice-ticket`} className="h-full" toolbarId="vm-detail-spice-toolbar" adapt={adapt} />
               : mode === "rdp"
                 ? <VmRdpRemotePanel vmName={vmName} isRunning={isRunning} />
                 : <Terminal ticketPath={`/api/vms/${vmName}/console-ticket`} className="h-full" />
@@ -862,6 +865,8 @@ function DetachedVmConsole({
   const title = mode === "serial" ? "Serial Console" : mode === "spice" ? "SPICE Console" : "Graphical Console";
   const wrapperRef = useRef<HTMLDivElement>(null);
   const showOverlay = !fullscreen;
+  const [adapt, toggleAdapt] = useAdaptResolution(vm.name);
+  const adaptButton = mode !== "serial" && <AdaptResolutionButton on={adapt} onToggle={toggleAdapt} />;
   const [controlsOpen, setControlsOpen] = useState(!fullscreen);
 
   useEffect(() => {
@@ -894,6 +899,7 @@ function DetachedVmConsole({
             <div className="text-xs text-text-500 font-mono">{vm.uuid}</div>
           </div>
           <div className="flex items-center gap-2">
+            {adaptButton}
             <div id="detached-spice-toolbar" className="flex items-center gap-2" />
             <button onClick={onBack} className="btn-secondary btn-sm">{tr("Back to VM")}</button>
           </div>
@@ -907,6 +913,7 @@ function DetachedVmConsole({
                 <button onClick={() => setControlsOpen(false)} className="btn-secondary btn-sm">
                   {tr("Hide Bar")}
                 </button>
+                {adaptButton}
                 <div id="detached-spice-toolbar" className="flex items-center gap-2" />
                 <button onClick={() => void document.exitFullscreen?.().catch(() => undefined)} className="btn-secondary btn-sm">
                   {tr("Exit Fullscreen")}
@@ -936,13 +943,13 @@ function DetachedVmConsole({
             mode === "serial"
               ? <Terminal ticketPath={`/api/vms/${vm.name}/console-ticket`} className="h-full w-full" />
               : mode === "spice"
-                ? <SpiceConsole ticketPath={`/api/vms/${vm.name}/spice-ticket`} className="h-full w-full min-h-0" bare={fullscreen} toolbarId="detached-spice-toolbar" />
+                ? <SpiceConsole ticketPath={`/api/vms/${vm.name}/spice-ticket`} className="h-full w-full min-h-0" bare={fullscreen} toolbarId="detached-spice-toolbar" adapt={adapt} />
                 : (
                 <NoVncConsole
                   ticketPath={`/api/vms/${vm.name}/vnc-ticket`}
                   className="h-full w-full min-h-0"
                   bare={fullscreen}
-                  resizeSession={fullscreen && vm.qemuAgentEnabled !== false}
+                  adapt={adapt}
                 />
               )
           ) : (

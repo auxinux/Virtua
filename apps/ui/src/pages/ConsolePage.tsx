@@ -8,6 +8,7 @@ import { StatusBadge } from "../components/ui/Badge";
 import { LoadingSpinner } from "../components/ui/LoadingSpinner";
 import { ConfirmModal } from "../components/ui/Modal";
 import { Select } from "../components/ui/Select";
+import { AdaptResolutionButton, useAdaptResolution } from "../components/AdaptResolution";
 import { SnapshotModal } from "../components/SnapshotModal";
 import { useAuth, type ResourceType } from "../utils/useAuth";
 import { useInventory } from "../utils/useInventory";
@@ -59,6 +60,7 @@ export default function ConsolePage() {
   ], [inventory]);
   const current = machines.find((machine) => `${machine.type}:${machine.key}` === selected) ?? null;
   const usage = useLiveUsage(current);
+  const [adapt, toggleAdapt] = useAdaptResolution(current?.type === "vm" ? current.key : "");
   const open = (value: string) => {
     const at = value.indexOf(":");
     navigate(`/console?m=${value.slice(0, at)}:${encodeURIComponent(value.slice(at + 1))}`);
@@ -122,6 +124,7 @@ export default function ConsolePage() {
               <button type="button" aria-pressed={mode === "spice"} className={mode === "spice" ? "segmented-on" : ""} onClick={() => setMode("spice")}>SPICE</button>
             </div>
           )}
+          {current.type === "vm" && <AdaptResolutionButton on={adapt} onToggle={toggleAdapt} />}
           <div id="console-page-spice-toolbar" className="flex items-center gap-2 empty:hidden" />
           <span>{[current.type.toUpperCase(), current.node, current.ip].filter(Boolean).join(" · ")}</span>
           {usage && (
@@ -144,8 +147,8 @@ export default function ConsolePage() {
         ) : (
           <Suspense fallback={<LoadingSpinner />}>
             {current.type !== "vm" ? <Terminal key={consoleKey} ticketPath={`${base}/console-ticket`} className="h-full" />
-              : mode === "spice" ? <SpiceConsole key={`spice:${consoleKey}`} ticketPath={`${base}/spice-ticket`} className="h-full" bare toolbarId="console-page-spice-toolbar" />
-                : <NoVncConsole key={`vnc:${consoleKey}`} ticketPath={`${base}/vnc-ticket`} className="h-full" bare />}
+              : mode === "spice" ? <SpiceConsole key={`spice:${consoleKey}`} ticketPath={`${base}/spice-ticket`} className="h-full" bare toolbarId="console-page-spice-toolbar" adapt={adapt} />
+                : <NoVncConsole key={`vnc:${consoleKey}`} ticketPath={`${base}/vnc-ticket`} className="h-full" bare adapt={adapt} />}
           </Suspense>
         )}
       </div>

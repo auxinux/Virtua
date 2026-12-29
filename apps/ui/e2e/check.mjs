@@ -216,23 +216,32 @@ const SCENARIOS = {
   /** A tiny VNC server: the session must come back after a cut. */
   async vnc() {
     const sockets = [];
+    const asked = []; // resolutions the console asked the VM to take
     const vncServer = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     vncServer.on("connection", (socket) => {
       sockets.push(socket);
       let step = 0;
       socket.send(Buffer.from("RFB 003.008\n"));
-      socket.on("message", () => {
+      socket.on("message", (data) => {
+        if (step > 3 && data[0] === 251) asked.push(`${data.readUInt16BE(2)}x${data.readUInt16BE(4)}`);
         step++;
         if (step === 1) socket.send(Buffer.from([1, 1])); // one security type: none
         else if (step === 2) socket.send(Buffer.from([0, 0, 0, 0]));
         else if (step === 3) {
           const init = Buffer.alloc(24 + 4);
-          init.writeUInt16BE(640, 0);
-          init.writeUInt16BE(480, 2);
+          init.writeUInt16BE(1280, 0);
+          init.writeUInt16BE(800, 2);
           Buffer.from([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0]).copy(init, 4);
           init.writeUInt32BE(4, 20);
           init.write("test", 24);
           socket.send(init);
+          // "This screen can be resized" (ExtendedDesktopSize), as QEMU says.
+          const screen = Buffer.alloc(4 + 12 + 4 + 16);
+          screen.writeUInt16BE(1, 2);
+          for (const at of [8, 28]) { screen.writeUInt16BE(1280, at); screen.writeUInt16BE(800, at + 2); }
+          screen.writeInt32BE(-308, 12);
+          screen[16] = 1;
+          setTimeout(() => socket.send(screen), 100);
         }
       });
     });
@@ -248,6 +257,19 @@ const SCENARIOS = {
     await page.waitForTimeout(2_500);
     check("VNC: reconnects by itself after a cut", sockets.length === before + 1, `${before} then ${sockets.length} connections`);
     check("VNC: no message left once back", !(await main.getByText(/Connexion perdue/).count()));
+    // A Linux text console does not follow a smaller resolution: its last lines are cut.
+    const canvas = await main.locator("canvas").first().boundingBox();
+    const box = await main.locator("canvas").first().evaluate((el) => { const r = el.parentElement.parentElement.getBoundingClientRect(); return { bottom: r.bottom, right: r.right }; });
+    check("VNC: the VM keeps its resolution", asked.length === 0, asked.join());
+    check("VNC: the whole screen is visible", canvas.y + canvas.height <= box.bottom + 1 && canvas.x + canvas.width <= box.right + 1, JSON.stringify({ canvas, box }));
+    await shot(page, "vnc");
+    const adapt = main.getByRole("button", { name: "Adapter la résolution" });
+    await adapt.click();
+    await page.waitForTimeout(400);
+    check("VNC: adapts when asked to", asked.length === 1 && asked[0] !== "1280x800", asked.join());
+    await adapt.click();
+    await page.waitForTimeout(400);
+    check("VNC: gives the resolution back", asked.at(-1) === "1280x800", asked.join());
     vncServer.close();
   },
 

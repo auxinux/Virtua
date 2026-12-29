@@ -13,14 +13,20 @@ interface SpiceConsoleProps {
   className?: string;
   bare?: boolean;
   toolbarId?: string;
+  /** Let the console change the VM's resolution (see AdaptResolution). The picture is always scaled to fit. */
+  adapt?: boolean;
 }
 
-export function SpiceConsole({ ticketPath, className = "", bare = false, toolbarId }: SpiceConsoleProps) {
+export function SpiceConsole({ ticketPath, className = "", bare = false, toolbarId, adapt = false }: SpiceConsoleProps) {
   const { t } = useTranslation();
   const rawId = useId().replace(/[:]/g, "");
   const screenId = `spice-screen-${rawId}`;
   const containerRef = useRef<HTMLDivElement>(null);
   const connRef = useRef<SpiceMainConn | null>(null);
+  const adaptRef = useRef(adapt);
+  const resizeRef = useRef<() => void>(() => undefined);
+  /** Resolution of the VM before this console changed it. */
+  const originalRef = useRef<{ width: number; height: number } | null>(null);
   const [status, setStatus] = useState(() => t("msg.connectionConnecting"));
   const [statusVisible, setStatusVisible] = useState(true);
   const [connected, setConnected] = useState(false);
@@ -53,7 +59,9 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
     const resizeGuest = () => {
       const conn = connRef.current;
       const container = containerRef.current;
-      if (!conn || !container) return;
+      if (!conn || !container || !adaptRef.current) return;
+      const canvas = container.querySelector("canvas");
+      if (canvas) originalRef.current ??= { width: canvas.width, height: canvas.height };
       const width = Math.max(640, Math.floor(container.clientWidth / 8) * 8);
       const height = Math.max(480, Math.floor(container.clientHeight / 8) * 8);
       conn.resize_window(0, width, height, 32, 0, 0);
@@ -63,6 +71,7 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(resizeGuest, 200);
     };
+    resizeRef.current = scheduleGuestResize;
 
     const fitDisplay = () => {
       const screen = document.getElementById(screenId);
@@ -188,6 +197,13 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screenId, t, ticketPath, session]);
+
+  useLayoutEffect(() => {
+    if (adaptRef.current === adapt) return;
+    adaptRef.current = adapt;
+    if (adapt) resizeRef.current();
+    else if (originalRef.current) connRef.current?.resize_window(0, originalRef.current.width, originalRef.current.height, 32, 0, 0);
+  }, [adapt]);
 
   return (
     <div className={`relative h-full min-h-[240px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>

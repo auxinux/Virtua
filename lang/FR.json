@@ -1100,6 +1100,8 @@
   "vm.agentSilent": "Connecté — ne répond pas",
   "vm.agentNeedsRestart": "Canal absent — arrêt puis démarrage requis",
   "tab.acl": "Permissions",
+  "console.adapt": "Adapter la résolution",
+  "console.adaptHelp": "Pour un bureau graphique : la VM prend la résolution de cette fenêtre. À laisser désactivé pour une console en mode texte : ses dernières lignes seraient coupées.",
   "console.keyboard": "Clavier",
   "machine.consoleStopped": "Le conteneur doit être en marche pour ouvrir sa console.",
   "vm.agentMissing": "Non détecté dans l'invité",
