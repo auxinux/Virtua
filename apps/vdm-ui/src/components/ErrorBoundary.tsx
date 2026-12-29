@@ -1,6 +1,10 @@
 import { Component, type ReactNode } from "react";
 
-interface Props { children: ReactNode; }
+interface Props {
+  children: ReactNode;
+  /** A new value clears the error: leaving a broken page through the menu must show the next one. */
+  resetKey?: string;
+}
 interface State { error: Error | null; }
 
 // Catches any render-time crash so a bug shows a readable error + a way back,
@@ -12,7 +16,23 @@ export class ErrorBoundary extends Component<Props, State> {
     return { error };
   }
 
+  componentDidUpdate(previous: Props) {
+    if (this.state.error && previous.resetKey !== this.props.resetKey) this.setState({ error: null });
+  }
+
   render() {
+    // After a VDM update the files this tab was built from are gone.
+    if (this.state.error && isStaleBuild(this.state.error)) {
+      return (
+        <div className="p-6 max-w-xl mx-auto mt-10">
+          <div className="vdm-card p-5 space-y-3">
+            <h2 className="text-base font-semibold text-vdm-text">Reload needed</h2>
+            <p className="text-sm text-vdm-textMuted">This part of the page could not be loaded. The VDM was probably updated since this tab was opened.</p>
+            <button className="vdm-btn-primary" onClick={() => window.location.reload()}>Reload the page</button>
+          </div>
+        </div>
+      );
+    }
     if (this.state.error) {
       return (
         <div className="p-6 max-w-xl mx-auto mt-10">
@@ -30,4 +50,8 @@ export class ErrorBoundary extends Component<Props, State> {
     }
     return this.props.children;
   }
+}
+/** The browser's wording for an import() whose file cannot be fetched. */
+export function isStaleBuild(error: Error): boolean {
+  return /dynamically imported module|importing a module script failed|unable to preload css|failed to load module script/i.test(error.message);
 }

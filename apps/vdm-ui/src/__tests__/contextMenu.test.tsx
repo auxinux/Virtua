@@ -5,9 +5,10 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ResourceContextMenu, type ResourceMenuTarget } from "@/components/ResourceContextMenu";
 
-vi.mock("@/api/client", () => ({
+vi.mock("@/api/client", async (original) => ({
+  ...(await original<typeof import("@/api/client")>()),
   api: {
-    get: vi.fn(async () => []),
+    get: vi.fn(async (path: string) => (path === "/api/vdm/auth/me" ? { id: 1, username: "admin", role: "admin" } : [])),
     post: vi.fn(async () => ({})),
     put: vi.fn(async () => ({})),
     delete: vi.fn(async () => ({})),

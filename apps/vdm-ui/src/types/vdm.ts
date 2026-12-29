@@ -45,6 +45,9 @@ export interface VdmJoinToken {
 }
 
 export interface VdmNodeSummary {
+  /** The node does not answer: the figures are the last known ones, or absent. */
+  stale?: boolean;
+  staleSince?: string;
   node: {
     name: string;
     displayName: string;
@@ -73,6 +76,9 @@ export interface VdmNodeSummary {
 }
 
 export interface VdmVm {
+  /** The node does not answer: this row is its last known state. */
+  stale?: boolean;
+  staleSince?: string;
   name: string;
   state: ResourceState;
   /** Operator-chosen label overriding `name`; does not rename the resource. */
@@ -134,6 +140,9 @@ export interface VdmSnapshot {
 }
 
 export interface VdmLxc {
+  /** The node does not answer: this row is its last known state. */
+  stale?: boolean;
+  staleSince?: string;
   name: string;
   state: ResourceState;
   /** Operator-chosen label overriding `name`; does not rename the resource. */
@@ -157,6 +166,9 @@ export interface VdmDockerPort {
 }
 
 export interface VdmDocker {
+  /** The node does not answer: this row is its last known state. */
+  stale?: boolean;
+  staleSince?: string;
   id: string;
   name: string;
   /** Operator-chosen label overriding `name`; does not rename the resource. */

@@ -207,6 +207,9 @@ function migrate(db: Database.Database) {
       token_hash TEXT NOT NULL UNIQUE,
       expires_at TEXT NOT NULL,
       revoked INTEGER NOT NULL DEFAULT 0,
+      -- Set when the token was replaced by a refresh (and not revoked): it may
+      -- be presented again for a minute if that answer got lost.
+      rotated_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -289,6 +292,7 @@ function migrate(db: Database.Database) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_vdm_tasks_status ON vdm_tasks(status, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_vdm_tasks_created ON vdm_tasks(created_at);
     CREATE INDEX IF NOT EXISTS idx_vdm_backup_items_resource ON vdm_backup_items(resource_type, resource_name, created_at);
     CREATE INDEX IF NOT EXISTS idx_vdm_backup_jobs_next_run ON vdm_backup_jobs(enabled, next_run_at);
     CREATE INDEX IF NOT EXISTS idx_vdm_audit_created ON vdm_audit_log(created_at);
@@ -325,6 +329,9 @@ function migrateColumns(db: Database.Database) {
   // SHA-256 of the node TLS certificate, pinned on first contact (TOFU).
   add("vdm_nodes", "tls_fingerprint", "TEXT");
   add("vdm_users", "must_change_password", "INTEGER NOT NULL DEFAULT 0");
+  // Bumped by a password change: web sessions opened before it are refused.
+  add("vdm_users", "session_version", "INTEGER NOT NULL DEFAULT 0");
+  add("vdm_desktop_refresh_tokens", "rotated_at", "TEXT");
   add("vdm_tasks", "operation_key", "TEXT");
   add("vdm_tasks", "attempt", "INTEGER NOT NULL DEFAULT 1");
   add("vdm_tasks", "max_attempts", "INTEGER NOT NULL DEFAULT 1");

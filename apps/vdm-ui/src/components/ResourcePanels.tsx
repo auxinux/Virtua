@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useConfirm, usePrompt } from "@/hooks/useDialog";
+import { NumberInput } from "@/components/ui/NumberInput";
+import { SearchSelect } from "@/components/ui/SearchSelect";
 import type { VdmVmInfo } from "@/types/vdm";
 import { cpuLabel, cpuModelsForArch, isVintageCpu, machineChoice, nicModelsForArch } from "./vmHardwareOptions";
 
@@ -49,8 +51,8 @@ export function VmConfigForm({ node, name, vm }: { node: string; name: string; v
     <div className="vdm-card p-4 space-y-3 max-w-md">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Configuration</h3>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">vCPUs</label><input className="vdm-input" type="number" min={1} value={vcpus} onChange={(e) => setVcpus(parseInt(e.target.value, 10) || 1)} /></div>
-        <div><label className="vdm-label">Memory (MB)</label><input className="vdm-input" type="number" min={128} step={128} value={memoryMb} onChange={(e) => setMemoryMb(parseInt(e.target.value, 10) || 512)} /></div>
+        <div><label className="vdm-label">vCPUs</label><NumberInput min={1} value={vcpus} onChange={setVcpus} /></div>
+        <div><label className="vdm-label">Memory (MB)</label><NumberInput min={128} step={128} value={memoryMb} onChange={setMemoryMb} /></div>
       </div>
       <div className="grid grid-cols-2 gap-3">
         {x86 && (
@@ -63,9 +65,9 @@ export function VmConfigForm({ node, name, vm }: { node: string; name: string; v
           </div>
         )}
         <div><label className="vdm-label">CPU model</label>
-          <select className="vdm-input" value={cpuModel} onChange={(e) => { const c = e.target.value; setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }}>
-            {cpuModelsForArch(arch).map((c) => <option key={c} value={c}>{cpuLabel(c)}</option>)}
-          </select>
+          <SearchSelect ariaLabel="CPU model" value={cpuModel}
+            options={[...(cpuModelsForArch(arch).includes(cpuModel) ? [] : [cpuModel]), ...cpuModelsForArch(arch)].map((c) => ({ value: c, label: cpuLabel(c) }))}
+            onChange={(c) => { setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }} />
         </div>
       </div>
       {x86 && (
@@ -92,6 +94,7 @@ export function LxcConfigForm({ node, name, ct }: { node: string; name: string; 
   const qc = useQueryClient();
   const [cpuCores, setCpuCores] = useState<number>(Number(ct.cpus) || 1);
   const [memoryMb, setMemoryMb] = useState<number>(Number(ct.memoryMb) || 512);
+  const currentDiskGb = Number(ct.rootfsSizeGb) || 1;
   const [diskGb, setDiskGb] = useState<number>(Number(ct.rootfsSizeGb) || 8);
   const [autostart, setAutostart] = useState<boolean>(!!ct.autostart);
   const [err, setErr] = useState("");
@@ -105,10 +108,10 @@ export function LxcConfigForm({ node, name, ct }: { node: string; name: string; 
   return (
     <div className="vdm-card p-4 space-y-3 max-w-md">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Configuration</h3>
-      <div className="grid grid-cols-3 gap-3">
-        <div><label className="vdm-label">CPUs</label><input className="vdm-input" type="number" min={1} value={cpuCores} onChange={(e) => setCpuCores(parseInt(e.target.value, 10) || 1)} /></div>
-        <div><label className="vdm-label">Memory (MB)</label><input className="vdm-input" type="number" min={64} step={64} value={memoryMb} onChange={(e) => setMemoryMb(parseInt(e.target.value, 10) || 512)} /></div>
-        <div><label className="vdm-label">Disk (GB)</label><input className="vdm-input" type="number" min={diskGb} value={diskGb} onChange={(e) => setDiskGb(parseInt(e.target.value, 10) || diskGb)} /></div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div><label className="vdm-label">CPUs</label><NumberInput min={1} value={cpuCores} onChange={setCpuCores} /></div>
+        <div><label className="vdm-label">Memory (MB)</label><NumberInput min={64} step={64} value={memoryMb} onChange={setMemoryMb} /></div>
+        <div><label className="vdm-label">Disk (GB)</label><NumberInput min={currentDiskGb} value={diskGb} onChange={setDiskGb} /></div>
       </div>
       <p className="text-xs text-vdm-textMuted/70">Disk can only be expanded, not shrunk.</p>
       <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> Autostart</label>
@@ -129,6 +132,7 @@ export function DockerConfigForm({ node, id, ct }: { node: string; id: string; c
   const [memoryMb, setMemoryMb] = useState<number>(0);
   const [cpuLimit, setCpuLimit] = useState<number>(0);
   const [privileged, setPrivileged] = useState<boolean>(Boolean(ct.privileged));
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [err, setErr] = useState("");
 
   const save = useMutation({
@@ -148,7 +152,7 @@ export function DockerConfigForm({ node, id, ct }: { node: string; id: string; c
     <div className="vdm-card p-4 space-y-3 max-w-md">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Edit Container (recreates)</h3>
       <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-        Editing recreates the container (stop + remove + recreate). Volumes and data are preserved.
+        Editing recreates the container (stop + remove + recreate). Volumes are kept; files written outside a volume are lost.
       </p>
       <div>
         <label className="vdm-label">Image</label>
@@ -165,17 +169,22 @@ export function DockerConfigForm({ node, id, ct }: { node: string; id: string; c
         </select>
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">CPU limit (0 = keep)</label><input className="vdm-input" type="number" min={0} value={cpuLimit} onChange={(e) => setCpuLimit(parseInt(e.target.value, 10) || 0)} /></div>
-        <div><label className="vdm-label">Memory MB (0 = keep)</label><input className="vdm-input" type="number" min={0} value={memoryMb} onChange={(e) => setMemoryMb(parseInt(e.target.value, 10) || 0)} /></div>
+        <div><label className="vdm-label">CPU limit (0 = keep)</label><NumberInput min={0} value={cpuLimit} onChange={setCpuLimit} /></div>
+        <div><label className="vdm-label">Memory MB (0 = keep)</label><NumberInput min={0} value={memoryMb} onChange={setMemoryMb} /></div>
       </div>
       <label className="flex items-center gap-2 cursor-pointer">
         <input type="checkbox" className="accent-vdm-accent" checked={privileged} onChange={(e) => setPrivileged(e.target.checked)} />
         <span className="text-sm text-vdm-text">Privileged mode</span>
       </label>
       <div className="flex items-center gap-3">
-        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => { setErr(""); save.mutate(); }}>{save.isPending ? "Recreating…" : "Save & Recreate"}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending} onClick={async () => {
+          if (!(await confirm({ title: "Recreate this container?", message: "It is stopped, removed and created again with these settings. Files it wrote outside a volume are lost.", confirmLabel: "Recreate", tone: "warning" }))) return;
+          setErr("");
+          save.mutate();
+        }}>{save.isPending ? "Recreating…" : "Save & Recreate"}</button>
         <SavedHint saved={save.isSuccess} error={err || undefined} />
       </div>
+      {confirmDialog}
     </div>
   );
 }
@@ -195,13 +204,24 @@ export function DockerExec({ node, id }: { node: string; id: string }) {
       <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Execute</h3>
       <div className="flex gap-2">
         <input className="vdm-input font-mono flex-1" placeholder="e.g. ls -la /app" value={command} onChange={(e) => setCommand(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && command.trim()) run.mutate(); }} />
+          onKeyDown={(e) => { if (e.key === "Enter" && command.trim() && !run.isPending) run.mutate(); }} />
         <button className="vdm-btn-primary" disabled={run.isPending || !command.trim()} onClick={() => run.mutate()}>{run.isPending ? "Running…" : "Run"}</button>
       </div>
       {err && <p className="text-xs text-vdm-danger">{err}</p>}
       {output && <pre className="bg-[#0d1117] rounded-lg p-3 text-xs font-mono text-vdm-textMuted overflow-auto max-h-72 whitespace-pre-wrap break-all">{output}</pre>}
     </div>
   );
+}
+
+/**
+ * Bridge list of a network card form. The lists arrive after the form: the value
+ * it started with (or one the node does not list) must be the one displayed.
+ */
+function useBridgeChoice(bridges: Array<{ name: string }>, current: string | undefined, fallback: string) {
+  const [picked, setPicked] = useState<string | null>(null);
+  const names = bridges.map((b) => b.name);
+  const value = picked ?? current ?? names[0] ?? fallback;
+  return { value, setValue: setPicked, options: names.includes(value) ? names : [value, ...names] };
 }
 
 // ── LXC multi-NIC ─────────────────────────────────────────────────────────
@@ -211,11 +231,12 @@ export function LxcNetworks({ node, name }: { node: string; name: string }) {
   const qc = useQueryClient();
   const base = `/api/vdm/lxc/${encodeURIComponent(node)}/${encodeURIComponent(name)}/networks`;
   const nics = useQuery<LxcNic[]>({ queryKey: ["vdm-lxc-nics", node, name], queryFn: () => api.get(base) });
-  const bridges = useQuery<Array<{ name: string }>>({ queryKey: ["vdm-node-bridges", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/bridges`) });
+  const bridges = useQuery<Array<{ name: string }>>({ queryKey: ["vdm-node-bridges", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/bridges`) });
   const [adding, setAdding] = useState(false);
   const [editIndex, setEditIndex] = useState<number | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["vdm-lxc-nics", node, name] });
   const remove = useMutation({ mutationFn: (i: number) => api.delete(`${base}/${i}`), onSuccess: refresh });
+  const { confirm, dialog: confirmDialog } = useConfirm();
 
   return (
     <div className="space-y-3 max-w-2xl">
@@ -227,12 +248,15 @@ export function LxcNetworks({ node, name }: { node: string; name: string }) {
       ) : (
         <NicCard key={nic.index} title={`eth${nic.index}`} primary={!!nic.primary || nic.index === 0}
           rows={[["Bridge", nic.link], ["MAC", nic.hwaddr || "—"], ["IP", nic.ipv4 || "DHCP"], ...(nic.ipv4Gateway ? [["Gateway", nic.ipv4Gateway] as [string, string]] : [])]}
-          onEdit={() => setEditIndex(nic.index)} onDelete={() => remove.mutate(nic.index)} deleting={remove.isPending} />
+          onEdit={() => setEditIndex(nic.index)} onDelete={async () => {
+            if (await confirm({ title: `Remove eth${nic.index}?`, message: `The container ${name} loses its network card on ${nic.link} at its next start.`, confirmLabel: "Remove" })) remove.mutate(nic.index);
+          }} deleting={remove.isPending} />
       ))}
       {remove.error && <p className="text-xs text-vdm-danger">{(remove.error as Error).message}</p>}
       {adding
         ? <LxcNicForm base={base} bridges={bridges.data ?? []} onDone={() => { setAdding(false); refresh(); }} onCancel={() => setAdding(false)} />
         : <button className="vdm-btn-ghost" onClick={() => setAdding(true)}>+ Add network card</button>}
+      {confirmDialog}
     </div>
   );
 }
@@ -241,7 +265,7 @@ function LxcNicForm({ base, bridges, nic, onDone, onCancel }: {
   base: string; bridges: Array<{ name: string }>; nic?: LxcNic; onDone: () => void; onCancel: () => void;
 }) {
   const editing = !!nic;
-  const [bridge, setBridge] = useState(nic?.link || bridges[0]?.name || "lxcbr0");
+  const { value: bridge, setValue: setBridge, options: bridgeOptions } = useBridgeChoice(bridges, nic?.link || undefined, "lxcbr0");
   const [mac, setMac] = useState(nic?.hwaddr || "");
   const [mode, setMode] = useState<"dhcp" | "static">(nic?.ipv4 ? "static" : "dhcp");
   const [ip, setIp] = useState(nic?.ipv4 || "");
@@ -259,8 +283,7 @@ function LxcNicForm({ base, bridges, nic, onDone, onCancel }: {
       <div className="grid grid-cols-2 gap-3">
         <div><label className="vdm-label">Bridge</label>
           <select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
-            {bridges.length === 0 && <option value={bridge}>{bridge}</option>}
-            {bridges.map((b) => <option key={b.name} value={b.name}>{b.name}</option>)}
+            {bridgeOptions.map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
         </div>
         <div><label className="vdm-label">MAC</label><input className="vdm-input font-mono" value={mac} onChange={(e) => setMac(e.target.value.toLowerCase())} placeholder="auto" /></div>
@@ -283,12 +306,13 @@ export function DockerNetworks({ node, id }: { node: string; id: string }) {
   const qc = useQueryClient();
   const base = `/api/vdm/docker/${encodeURIComponent(node)}/${encodeURIComponent(id)}/networks`;
   const nics = useQuery<DockerNic[]>({ queryKey: ["vdm-docker-nics", node, id], queryFn: () => api.get(base) });
-  const allNets = useQuery<Array<{ name: string }>>({ queryKey: ["vdm-node-dnets", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/docker-networks`) });
+  const allNets = useQuery<Array<{ name: string }>>({ queryKey: ["vdm-node-dnets", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/docker-networks`) });
   const [adding, setAdding] = useState(false);
   const [network, setNetwork] = useState("");
   const [ipv4, setIpv4] = useState("");
   const refresh = () => qc.invalidateQueries({ queryKey: ["vdm-docker-nics", node, id] });
   const connect = useMutation({ mutationFn: () => api.post(base, { network, ...(ipv4 ? { ipv4 } : {}) }), onSuccess: () => { setAdding(false); setNetwork(""); setIpv4(""); refresh(); } });
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const disconnect = useMutation({ mutationFn: (n: string) => api.delete(`${base}/${encodeURIComponent(n)}`), onSuccess: refresh });
 
   const attached = new Set((nics.data ?? []).map((n) => n.network));
@@ -300,7 +324,9 @@ export function DockerNetworks({ node, id }: { node: string; id: string }) {
       {(nics.data ?? []).map((nic) => (
         <NicCard key={nic.network} title={nic.network} primary={nic.primary || !canDelete}
           rows={[["IP", nic.ipAddress ? `${nic.ipAddress}${nic.ipPrefixLen ? `/${nic.ipPrefixLen}` : ""}` : "—"], ["Gateway", nic.gateway || "—"], ["MAC", nic.macAddress || "—"]]}
-          onDelete={() => disconnect.mutate(nic.network)} deleting={disconnect.isPending} />
+          onDelete={async () => {
+            if (await confirm({ title: `Disconnect from ${nic.network}?`, message: "The container leaves this network at once; its connections through it are cut.", confirmLabel: "Disconnect" })) disconnect.mutate(nic.network);
+          }} deleting={disconnect.isPending} />
       ))}
       {disconnect.error && <p className="text-xs text-vdm-danger">{(disconnect.error as Error).message}</p>}
       {adding ? (
@@ -318,6 +344,7 @@ export function DockerNetworks({ node, id }: { node: string; id: string }) {
       ) : (
         <button className="vdm-btn-ghost" disabled={available.length === 0} onClick={() => setAdding(true)}>+ Connect to a network</button>
       )}
+      {confirmDialog}
     </div>
   );
 }
@@ -358,21 +385,22 @@ export function LxcSnapshots({ node, name }: { node: string; name: string }) {
   const del = useMutation({ mutationFn: (s: string) => api.delete(`${base}/snapshot/${encodeURIComponent(s)}`), onSuccess: refresh });
   const { confirm, dialog: confirmDialog } = useConfirm();
   const { prompt, dialog: promptDialog } = usePrompt();
+  const busy = create.isPending || rollback.isPending || del.isPending;
 
   return (
     <div className="space-y-3">
       <div className="flex justify-end">
-        <button className="vdm-btn-primary" onClick={async () => { const n = await prompt({ title: "New snapshot", label: "Snapshot name", placeholder: "snapshot-name" }); if (n) create.mutate(n); }}>+ New Snapshot</button>
+        <button className="vdm-btn-primary" disabled={busy} onClick={async () => { const n = await prompt({ title: "New snapshot", label: "Snapshot name", placeholder: "snapshot-name" }); if (n) create.mutate(n); }}>{create.isPending ? "Creating…" : "+ New Snapshot"}</button>
       </div>
       <div className="vdm-card divide-y divide-vdm-border/50">
         {(snaps.data ?? []).length === 0 ? (
-          <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">No snapshots</p>
+          <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">{snaps.isLoading ? "Loading…" : snaps.error?.message ?? "No snapshots"}</p>
         ) : (snaps.data ?? []).map((s) => (
-          <div key={s.name} className="flex items-center gap-3 px-4 py-3">
-            <span className="font-mono text-sm text-vdm-text flex-1">{s.name}</span>
-            <span className="text-xs text-vdm-textMuted">{s.createdAt ? new Date(s.createdAt).toLocaleString() : "—"}</span>
-            <button className="vdm-btn-warning text-xs" onClick={async () => { if (await confirm({ title: `Rollback to ${s.name}?`, message: "The container state will be reverted to this snapshot.", confirmLabel: "Rollback", tone: "warning" })) rollback.mutate(s.name); }}>Rollback</button>
-            <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete snapshot ${s.name}?`, message: "This snapshot will be permanently removed.", confirmLabel: "Delete" })) del.mutate(s.name); }}>Delete</button>
+          <div key={s.name} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+            <span className="font-mono text-sm text-vdm-text flex-1 basis-full sm:basis-0 break-all">{s.name}</span>
+            <span className="text-xs text-vdm-textMuted basis-full sm:basis-auto">{s.createdAt ? new Date(s.createdAt).toLocaleString() : "—"}</span>
+            <button className="vdm-btn-warning text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Rollback to ${s.name}?`, message: "The container state will be reverted to this snapshot.", confirmLabel: "Rollback", tone: "warning" })) rollback.mutate(s.name); }}>Rollback</button>
+            <button className="vdm-btn-danger text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Delete snapshot ${s.name}?`, message: "This snapshot will be permanently removed.", confirmLabel: "Delete" })) del.mutate(s.name); }}>Delete</button>
           </div>
         ))}
       </div>
@@ -489,10 +517,10 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
             )}
           </div>
           <div className="flex items-center gap-2">
-            <select aria-label="Insert an ISO" className="vdm-input flex-1" defaultValue="" onChange={(e) => { if (e.target.value) { setErr(""); attachIso.mutate(e.target.value); e.target.value = ""; } }}>
-              <option value="">{nodeIsos.length ? "Insert an ISO…" : "No ISO available on this node"}</option>
-              {nodeIsos.map((i) => <option key={i.filename} value={i.filename}>{i.filename} ({formatBytes(i.sizeBytes)})</option>)}
-            </select>
+            <SearchSelect ariaLabel="Insert an ISO" className="flex-1" value="" disabled={attachIso.isPending}
+              placeholder={nodeIsos.length ? "Insert an ISO…" : "No ISO available on this node"}
+              options={nodeIsos.map((i) => ({ value: i.filename, label: `${i.filename} (${formatBytes(i.sizeBytes)})` }))}
+              onChange={(filename) => { if (filename) { setErr(""); attachIso.mutate(filename); } }} />
           </div>
         </div>
       </section>
@@ -521,10 +549,10 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
                 )}
               </div>
             </div>
-            <select aria-label="Insert a floppy" className="vdm-input w-full" defaultValue="" onChange={(e) => { if (e.target.value) { setErr(""); attachFloppy.mutate(e.target.value); e.target.value = ""; } }}>
-              <option value="">{nodeFloppies.length ? "Insert a floppy image (write-protected)…" : "No floppy image on this node"}</option>
-              {nodeFloppies.map((i) => <option key={i.filename} value={i.filename}>{i.filename} ({formatBytes(i.sizeBytes)})</option>)}
-            </select>
+            <SearchSelect ariaLabel="Insert a floppy" value="" disabled={attachFloppy.isPending}
+              placeholder={nodeFloppies.length ? "Insert a floppy image (write-protected)…" : "No floppy image on this node"}
+              options={nodeFloppies.map((i) => ({ value: i.filename, label: `${i.filename} (${formatBytes(i.sizeBytes)})` }))}
+              onChange={(filename) => { if (filename) { setErr(""); attachFloppy.mutate(filename); } }} />
             {floppyNote && <p className="text-xs text-vdm-warning">{floppyNote}</p>}
           </div>
         </section>
@@ -544,7 +572,8 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
               const currentGb = Math.max(1, Math.round(d.sizeBytes / 1024 ** 3));
               const v = await prompt({ title: `Resize ${d.device}`, label: `New size in GB (current: ${currentGb} GB — growing only)`, placeholder: String(currentGb + 10) });
               const sizeGb = Number(v);
-              if (!v || !Number.isFinite(sizeGb) || sizeGb <= 0) return;
+              if (!v) return;
+              if (!Number.isInteger(sizeGb) || sizeGb * 1024 ** 3 <= d.sizeBytes) { setErr(`${d.device}: the new size must be a whole number of GB above ${formatBytes(d.sizeBytes)}`); return; }
               setErr("");
               resizeDisk.mutate({ device: d.device, sizeGb });
             }}
@@ -601,7 +630,9 @@ function AttachDiskForm({ base, pools, onDone, onCancel }: {
   const [sizeGb, setSizeGb] = useState(10);
   const [bus, setBus] = useState<"virtio" | "sata" | "scsi" | "ide">("virtio");
   const [format, setFormat] = useState<"qcow2" | "raw">("qcow2");
-  const [storagePool, setStoragePool] = useState(pools[0]?.name ?? "");
+  const [pickedPool, setStoragePool] = useState("");
+  // The pools may arrive after the form: what is sent is what the list shows.
+  const storagePool = pools.some((p) => p.name === pickedPool) ? pickedPool : pools[0]?.name ?? "";
   const save = useMutation({
     mutationFn: () => api.post(`${base}/disk/attach`, { sizeGb, bus, format, ...(storagePool ? { storagePool } : {}) }),
     onSuccess: onDone,
@@ -610,7 +641,7 @@ function AttachDiskForm({ base, pools, onDone, onCancel }: {
     <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
       <h4 className="text-sm font-semibold text-vdm-text">Add disk</h4>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">Size (GB)</label><input className="vdm-input" type="number" min={1} value={sizeGb} onChange={(e) => setSizeGb(parseInt(e.target.value, 10) || 1)} /></div>
+        <div><label className="vdm-label">Size (GB)</label><NumberInput min={1} value={sizeGb} onChange={setSizeGb} /></div>
         <div><label className="vdm-label">Storage pool</label>
           <select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
             {pools.length === 0 && <option value="">default</option>}
@@ -642,7 +673,7 @@ function VmNicForm({ base, bridges, nic, arch, onDone, onCancel }: {
   onDone: () => void; onCancel: () => void;
 }) {
   const editing = !!nic;
-  const [bridge, setBridge] = useState(nic?.source || bridges[0]?.name || "vmbr0");
+  const { value: bridge, setValue: setBridge, options: bridgeOptions } = useBridgeChoice(bridges, nic?.source || undefined, "vmbr0");
   const [model, setModel] = useState<string>(nic?.model || "virtio");
   const [mac, setMac] = useState(editing ? nic!.mac : "");
   const save = useMutation({
@@ -656,11 +687,10 @@ function VmNicForm({ base, bridges, nic, arch, onDone, onCancel }: {
   return (
     <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
       <h4 className="text-sm font-semibold text-vdm-text">{editing ? `Edit ${nic!.mac}` : "Add network card"}</h4>
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div><label className="vdm-label">Bridge</label>
           <select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
-            {bridges.length === 0 && <option value={bridge}>{bridge}</option>}
-            {bridges.map((b) => <option key={b.name} value={b.name}>{b.name}</option>)}
+            {bridgeOptions.map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
         </div>
         <div><label className="vdm-label">Model</label>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import type { VdmComposeProject, VdmComposeService, VdmNode } from "@/types/vdm";
+import { useVdmAuth } from "@/hooks/useVdmAuth";
 import { useConfirm } from "@/hooks/useDialog";
 
 interface ComposeDetail {
@@ -13,6 +14,7 @@ interface ComposeDetail {
 
 export default function DockerComposePage() {
   const qc = useQueryClient();
+  const { isAdmin } = useVdmAuth();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [selected, setSelected] = useState<{ node: string; name: string } | null>(null);
   const [editYaml, setEditYaml] = useState("");
@@ -54,12 +56,15 @@ export default function DockerComposePage() {
       ]);
       return { name: selected!.name, yaml, services, logs };
     },
-    enabled: !!selected,
+    // Compose files hold passwords: the VDM only gives them to an administrator.
+    enabled: !!selected && isAdmin,
   });
 
+  // Also when the project changes: two projects with the same file kept the
+  // unsaved text of the first, and Save wrote it into the second.
   useEffect(() => {
     if (detailQuery.data?.yaml !== undefined) setEditYaml(detailQuery.data.yaml);
-  }, [detailQuery.data?.yaml]);
+  }, [selected?.node, selected?.name, detailQuery.data?.yaml]);
 
   const runAction = useMutation({
     mutationFn: ({ node, name, action }: { node: string; name: string; action: string }) =>
@@ -95,9 +100,9 @@ export default function DockerComposePage() {
           <h1 className="text-lg font-semibold text-vdm-text">Docker Compose</h1>
           <p className="text-sm text-vdm-textMuted">Persistent Compose projects across nodes</p>
         </div>
-        <button className="vdm-btn-primary" onClick={() => setCreating((v) => !v)}>
+        {isAdmin && <button className="vdm-btn-primary" onClick={() => setCreating((v) => !v)}>
           {creating ? "Cancel" : "+ New project"}
-        </button>
+        </button>}
       </div>
 
       {error && <div className="rounded-lg border border-vdm-danger/40 bg-vdm-danger/10 px-3 py-2 text-sm text-vdm-danger">{error}</div>}
@@ -114,7 +119,7 @@ export default function DockerComposePage() {
               <label className="vdm-label">Node</label>
               <select className="vdm-input" value={newNode} onChange={(e) => setNewNode(e.target.value)}>
                 <option value="">Select node…</option>
-                {(nodesQuery.data ?? []).map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
+                {(nodesQuery.data ?? []).filter((n) => n.status === "online").map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
               </select>
             </div>
           </div>
@@ -123,7 +128,7 @@ export default function DockerComposePage() {
             <textarea className="vdm-input font-mono text-xs h-48 w-full" placeholder={`services:\n  web:\n    image: nginx:latest\n    ports:\n      - "8080:80"`} value={newYaml} onChange={(e) => setNewYaml(e.target.value)} spellCheck={false} />
           </div>
           <div className="flex gap-2">
-            <button className="vdm-btn-primary text-xs" disabled={create.isPending || !newName || !newNode || !newYaml} onClick={() => create.mutate({ node: newNode, name: newName, yaml: newYaml })}>
+            <button className="vdm-btn-primary text-xs" disabled={create.isPending || !newName || !newNode || !newYaml} onClick={() => { setError(""); create.mutate({ node: newNode, name: newName, yaml: newYaml }); }}>
               {create.isPending ? "Creating…" : "Create project"}
             </button>
             <button className="vdm-btn-ghost text-xs" onClick={() => setCreating(false)}>Cancel</button>
@@ -136,7 +141,7 @@ export default function DockerComposePage() {
           {projectsQuery.isLoading ? (
             <div className="text-center py-8 text-vdm-textMuted">Loading…</div>
           ) : (projectsQuery.data ?? []).length === 0 ? (
-            <div className="text-center py-8 text-vdm-textMuted">No Compose projects yet</div>
+            <div className="text-center py-8 text-vdm-textMuted">{projectsQuery.error?.message ?? "No Compose projects yet"}</div>
           ) : (
             (projectsQuery.data ?? []).map((p) => (
               <button
@@ -161,15 +166,15 @@ export default function DockerComposePage() {
         <div className="lg:col-span-2 space-y-4">
           {selected && detail ? (
             <div className="vdm-card p-4 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="font-medium text-vdm-text">{detail.name}</h2>
                   <p className="text-xs text-vdm-textMuted">{selected.node}</p>
                 </div>
                 <div className="flex gap-2 flex-wrap">
                   <button className="vdm-btn-primary text-xs" disabled={busy} onClick={() => runAction.mutate({ ...selected, action: "up" })}>Up</button>
-                  <button className="vdm-btn-ghost text-xs" disabled={busy} onClick={() => runAction.mutate({ ...selected, action: "down" })}>Down</button>
-                  <button className="vdm-btn-ghost text-xs" disabled={busy} onClick={() => runAction.mutate({ ...selected, action: "restart" })}>Restart</button>
+                  <button className="vdm-btn-ghost text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Down ${detail.name}?`, message: "The containers of this project are stopped and removed; its volumes are kept.", confirmLabel: "Down", tone: "warning" })) runAction.mutate({ ...selected, action: "down" }); }}>Down</button>
+                  <button className="vdm-btn-ghost text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Restart ${detail.name}?`, message: "Every container of this project restarts.", confirmLabel: "Restart", tone: "warning" })) runAction.mutate({ ...selected, action: "restart" }); }}>Restart</button>
                   <button className="vdm-btn-danger text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Delete ${detail.name}?`, message: "This removes the Compose project and its containers.", confirmLabel: "Delete" })) remove.mutate(selected); }}>Delete</button>
                 </div>
               </div>
@@ -177,7 +182,7 @@ export default function DockerComposePage() {
               {detail.services.length > 0 && (
                 <div>
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted mb-2">Services</h3>
-                  <table className="vdm-table">
+                  <div className="overflow-x-auto"><table className="vdm-table">
                     <thead>
                       <tr><th>Service</th><th>Name</th><th>State</th><th>Ports</th></tr>
                     </thead>
@@ -191,7 +196,7 @@ export default function DockerComposePage() {
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </table></div>
                 </div>
               )}
 
@@ -220,7 +225,12 @@ export default function DockerComposePage() {
               </div>
             </div>
           ) : (
-            <div className="vdm-card p-10 text-center text-vdm-textMuted">Select a Compose project to manage it</div>
+            <div className="vdm-card p-6 sm:p-10 text-center text-sm text-vdm-textMuted">
+              {!isAdmin ? "Read-only account: Compose files, logs and actions are reserved to administrators."
+                : selected && detailQuery.isLoading ? "Loading…"
+                  : selected && detailQuery.error ? <span className="text-vdm-danger">{detailQuery.error.message}</span>
+                    : "Select a Compose project to manage it"}
+            </div>
           )}
         </div>
       </div>

@@ -17,6 +17,8 @@ function Icon({ path, className = "w-4 h-4" }: { path: string; className?: strin
  */
 export const Z_CONTEXT_MENU = 1000;
 export const Z_MODAL = 1100;
+/** Lists opened from a field, which may itself be in a dialog. */
+export const Z_POPOVER = 1200;
 
 export interface ContextMenuEntry {
   label: string;
@@ -41,7 +43,7 @@ export interface ContextMenuState {
  * scroll. Each entry carries its own onClick; for destructive actions the
  * caller wraps the target in a ConfirmDialog.
  */
-export function ContextMenu({ state, onClose }: { state: ContextMenuState | null; onClose: () => void }) {
+export function ContextMenu({ state, onClose, zIndex = Z_CONTEXT_MENU }: { state: ContextMenuState | null; onClose: () => void; zIndex?: number }) {
   const ref = useRef<HTMLDivElement>(null);
   // Render off-screen for the first paint so the measuring pass never flashes
   // the menu at the wrong spot.
@@ -71,17 +73,19 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState | null
       if (ref.current?.contains(e.target as Node)) return;
       close();
     };
+    // On a short screen the menu itself scrolls.
+    const onScroll = (e: Event) => { if (!ref.current?.contains(e.target as Node)) close(); };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
     window.addEventListener("mousedown", onPointerDown, true);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("mousedown", onPointerDown, true);
       window.removeEventListener("blur", close);
       window.removeEventListener("resize", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey);
     };
   }, [state, close]);
@@ -94,23 +98,24 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState | null
       role="menu"
       // Right-clicking the menu must not surface the native browser menu.
       onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-      className="fixed min-w-[210px] max-w-[280px] rounded-lg border border-vdm-border bg-vdm-surface shadow-xl py-1.5 text-sm"
+      className="fixed min-w-[210px] max-w-[280px] max-h-[calc(100vh-1rem)] overflow-y-auto overscroll-contain rounded-lg border border-vdm-border bg-vdm-surface shadow-xl py-1.5 text-sm"
       style={{
         left: pos?.x ?? state.x,
         top: pos?.y ?? state.y,
-        zIndex: Z_CONTEXT_MENU,
+        zIndex,
         visibility: pos ? "visible" : "hidden",
       }}
     >
       {state.entries.map((entry, i) => (
         <div key={`${entry.label}-${i}`}>
           {entry.divider && <div className="my-1 h-px bg-vdm-border/60" />}
-          <button
+          {/* An entry without label only draws the divider. */}
+          {entry.label && <button
             type="button"
             role="menuitem"
             disabled={entry.disabled}
             onClick={() => { if (!entry.disabled) { entry.onClick(); close(); } }}
-            className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors ${
+            className={`vdm-menu-item flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors ${
               entry.disabled
                 ? "text-vdm-textMuted/40 cursor-not-allowed"
                 : entry.danger
@@ -120,7 +125,7 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState | null
           >
             {entry.icon && <Icon path={entry.icon} className="w-3.5 h-3.5 flex-shrink-0" />}
             <span className="flex-1 truncate">{entry.label}</span>
-          </button>
+          </button>}
         </div>
       ))}
     </div>,

@@ -3,6 +3,8 @@ import { useParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { useSubmit } from "@/hooks/useSubmit";
+import { Modal } from "@/components/ui/Dialogs";
 import { useConfirm } from "@/hooks/useDialog";
 import { mountFailureMessage, type StorageMountResult } from "@/lib/storageMountResults";
 import type { VdmSharedStorage, VdmNode, VdmStorageNodeStatus, VdmStorageContentItem, VdmNodePool } from "@/types/vdm";
@@ -91,12 +93,9 @@ function contentTypeLabel(type: string): string {
 }
 
 // ── Add Storage Modal ────────────────────────────────────────────────────────
-function AddStorageModal({ open, onClose, onSave, isPending }: {
-  open: boolean; onClose: () => void;
-  onSave: (f: StorageForm) => void; isPending: boolean;
-}) {
+function AddStorageModal({ onClose, onSave }: { onClose: () => void; onSave: (f: StorageForm) => Promise<unknown> }) {
   const [form, setForm] = useState<StorageForm>(DEFAULT_FORM);
-  if (!open) return null;
+  const { submit, pending: isPending, error } = useSubmit(onClose);
 
   const set = <K extends keyof StorageForm>(k: K, v: StorageForm[K]) => setForm((f) => ({ ...f, [k]: v }));
   const isSmb = form.type === "smb" || form.type === "cifs";
@@ -110,21 +109,18 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
     if (!form.name || !form.localMountPath) return;
     if (form.type !== "s3" && !form.source) return;
     if (isS3 && (!form.s3Bucket || !form.s3AccessKey || !form.s3SecretKey)) return;
-    onSave(form);
-    onClose();
-    setForm(DEFAULT_FORM);
+    void submit(() => onSave(form));
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-xl p-6 space-y-5 overflow-y-auto max-h-[90vh]">
+    <Modal open onClose={onClose} maxWidth="max-w-xl" closeOnBackdrop={false} className="p-4 sm:p-6 space-y-5">
         <div>
           <h3 className="text-base font-semibold text-vdm-text">Add Shared Storage</h3>
           <p className="text-xs text-vdm-textMuted mt-0.5">NFS, SMB, GlusterFS, or S3 object storage used by VDM for migration and backup operations.</p>
         </div>
 
         {/* Name / Display Name */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="vdm-label">Internal Name <span className="text-vdm-danger">*</span></label>
             <input className="vdm-input font-mono" placeholder="nas-backups" value={form.name}
@@ -166,7 +162,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
         {isS3 && (
           <div className="rounded-lg border border-vdm-border bg-vdm-bg p-4 space-y-4">
             <p className="text-xs font-semibold text-vdm-textMuted uppercase tracking-wider">S3 / Object Storage</p>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="vdm-label">Provider</label>
                 <select className="vdm-input" value={form.s3Provider} onChange={(e) => set("s3Provider", e.target.value)}>
@@ -180,7 +176,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
                 <label className="vdm-label">Bucket <span className="text-vdm-danger">*</span></label>
                 <input className="vdm-input font-mono" placeholder="my-bucket" value={form.s3Bucket} onChange={(e) => set("s3Bucket", e.target.value)} />
               </div>
-              <div className="col-span-2">
+              <div className="sm:col-span-2">
                 <label className="vdm-label">Endpoint (optional for AWS)</label>
                 <input className="vdm-input font-mono" placeholder="https://s3.amazonaws.com or http://minio:9000" value={form.s3Endpoint} onChange={(e) => set("s3Endpoint", e.target.value)} />
               </div>
@@ -223,7 +219,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
             <div className="flex gap-2 flex-wrap">
               {["", "3", "4", "4.1", "4.2"].map((v) => (
                 <button key={v} type="button"
-                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${form.nfsVersion === v
+                  className={`vdm-chip rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${form.nfsVersion === v
                     ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent"
                     : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/40"}`}
                   onClick={() => set("nfsVersion", v)}>
@@ -241,7 +237,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
             <div className="flex gap-2 flex-wrap">
               {["", "1.0", "2.0", "2.1", "3.0", "3.1.1"].map((v) => (
                 <button key={v} type="button"
-                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${form.smbVersion === v
+                  className={`vdm-chip rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${form.smbVersion === v
                     ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent"
                     : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/40"}`}
                   onClick={() => set("smbVersion", v)}>
@@ -256,7 +252,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
               </div>
             )}
             <p className="text-xs font-semibold text-vdm-textMuted uppercase tracking-wider">SMB Credentials</p>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="vdm-label">Username</label>
                 <input className="vdm-input" autoComplete="off" value={form.smbUsername} onChange={(e) => set("smbUsername", e.target.value)} />
@@ -265,7 +261,7 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
                 <label className="vdm-label">Password</label>
                 <input className="vdm-input" type="password" autoComplete="new-password" value={form.smbPassword} onChange={(e) => set("smbPassword", e.target.value)} />
               </div>
-              <div className="col-span-2">
+              <div className="sm:col-span-2">
                 <label className="vdm-label">Domain (optional)</label>
                 <input className="vdm-input" placeholder="WORKGROUP" value={form.smbDomain} onChange={(e) => set("smbDomain", e.target.value)} />
               </div>
@@ -279,14 +275,14 @@ function AddStorageModal({ open, onClose, onSave, isPending }: {
           <input className="vdm-input" placeholder="e.g. Main NAS for datacenter backups" value={form.notes} onChange={(e) => set("notes", e.target.value)} />
         </div>
 
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end pt-1">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
           <button className="vdm-btn-primary" disabled={!form.name || !form.localMountPath || isPending || (!isS3 && !form.source) || (isS3 && (!form.s3Bucket || !form.s3AccessKey || !form.s3SecretKey))} onClick={handleSave}>
             {isPending ? "Adding..." : "Add Storage"}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -298,6 +294,7 @@ function ClusterStatusPanel({ storage, onMountAll, onMountOne, mountingAll, moun
   mountingAll: boolean;
   mountingNode: string | null;
 }) {
+  const { isAdmin } = useVdmAuth();
   const statusQuery = useQuery<VdmStorageNodeStatus[]>({
     queryKey: ["vdm-storage-cluster-status", storage.name],
     queryFn: () => api.get(`/api/vdm/storage/${encodeURIComponent(storage.name)}/cluster-status`),
@@ -321,13 +318,13 @@ function ClusterStatusPanel({ storage, onMountAll, onMountOne, mountingAll, moun
             </span>
           )}
         </div>
-        <button className="vdm-btn-ghost text-xs" onClick={onMountAll} disabled={mountingAll || total === 0}>
+        {isAdmin && <button className="vdm-btn-ghost text-xs" onClick={onMountAll} disabled={mountingAll || total === 0}>
           {mountingAll ? (
             <><div className="w-3 h-3 border border-current border-t-transparent rounded-full animate-spin" />Mounting...</>
           ) : (
             <><Icon path={ICONS.link} className="w-3 h-3" />Mount all nodes</>
           )}
-        </button>
+        </button>}
       </div>
 
       {/* Node list */}
@@ -351,8 +348,8 @@ function ClusterStatusPanel({ storage, onMountAll, onMountOne, mountingAll, moun
               <span>{s.nodeDisplayName}</span>
               {s.mounted ? (
                 <Icon path={ICONS.check} className="w-3 h-3" />
-              ) : s.error !== "Node offline" ? (
-                <button className="ml-1 underline text-[10px] hover:opacity-80"
+              ) : isAdmin && s.error !== "Node offline" ? (
+                <button className="vdm-inline-action ml-1 underline text-[10px] hover:opacity-80"
                   disabled={mountingNode === s.node}
                   onClick={() => onMountOne(s.node)}>
                   {mountingNode === s.node ? "..." : "mount"}
@@ -393,7 +390,7 @@ function StorageContentPanel({ storage }: { storage: VdmSharedStorage }) {
       {contentQuery.isLoading ? (
         <div className="px-3 py-4 flex justify-center"><div className="w-5 h-5 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>
       ) : items.length === 0 ? (
-        <div className="px-3 py-4 text-xs text-vdm-textMuted text-center">No files in this storage.</div>
+        <div className="px-3 py-4 text-xs text-vdm-textMuted text-center">{contentQuery.error?.message ?? "No files in this storage."}</div>
       ) : (
         <div className="overflow-x-auto">
           <table className="vdm-table">
@@ -474,7 +471,7 @@ function NodePoolsRow({ node, isAdmin, expanded, onToggle, onDeleteDone, confirm
         <span className="ml-auto text-xs text-vdm-textMuted">{pools.length} pool{pools.length !== 1 ? "s" : ""}</span>
       </div>
       {pools.length === 0 ? (
-        <p className="px-4 py-3 text-xs text-vdm-textMuted italic">No local storage pools.</p>
+        <p className="px-4 py-3 text-xs text-vdm-textMuted italic">{poolsQuery.error?.message ?? "No local storage pools."}</p>
       ) : pools.map((pool) => (
         <div key={pool.name}>
           <div className="px-4 py-3 flex items-center gap-3 hover:bg-vdm-bg/30 transition-colors">
@@ -532,7 +529,7 @@ function PoolContentPanel({ nodeName, poolName, isAdmin, onDeleteDone, confirm }
       {contentQuery.isLoading ? (
         <div className="py-4 flex justify-center"><div className="w-5 h-5 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>
       ) : items.length === 0 ? (
-        <p className="py-3 text-xs text-vdm-textMuted text-center">No files in this pool.</p>
+        <p className="py-3 text-xs text-vdm-textMuted text-center">{contentQuery.error?.message ?? "No files in this pool."}</p>
       ) : (
         <div className="overflow-x-auto">
           <table className="vdm-table">
@@ -547,8 +544,8 @@ function PoolContentPanel({ nodeName, poolName, isAdmin, onDeleteDone, confirm }
                   {isAdmin && (
                     <td className="text-right">
                       {it.deletable !== false && (
-                        <button className="vdm-btn-danger text-xs" onClick={async () => {
-                          if (await confirm({ title: `Delete ${it.name}?`, message: "This file will be permanently removed from the pool.", confirmLabel: "Delete" })) deleteMut.mutate(it.path);
+                        <button className="vdm-btn-danger text-xs" disabled={deleteMut.isPending} onClick={async () => {
+                          if (await confirm({ title: `Delete ${it.name}?`, message: `This file is permanently removed from pool ${poolName} of node ${nodeName}.`, confirmLabel: "Delete" })) deleteMut.mutate(it.path);
                         }}>Delete</button>
                       )}
                     </td>
@@ -607,14 +604,14 @@ function StorageRow({ stor, isAdmin, onDelete, initiallyExpanded }: {
   return (
     <div className="px-4 py-4 hover:bg-vdm-bg/30 transition-colors">
       {/* Main row */}
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap sm:flex-nowrap items-start gap-3">
         {/* Type icon */}
         <div className="mt-0.5 w-8 h-8 rounded-lg bg-vdm-accent/10 flex items-center justify-center flex-shrink-0">
           <Icon path={typeIconPath(stor.type)} className="w-4 h-4 text-vdm-accent" />
         </div>
 
         {/* Info */}
-        <div className="flex-1 min-w-0">
+        <div className="flex-1 min-w-[12rem]">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="font-medium text-vdm-text">{stor.displayName}</span>
             <span className="font-mono text-xs text-vdm-textMuted">{stor.name}</span>
@@ -643,7 +640,7 @@ function StorageRow({ stor, isAdmin, onDelete, initiallyExpanded }: {
             {expanded ? "Hide" : "Cluster"}
           </button>
           {isAdmin && (
-            <button className="vdm-btn-danger text-xs" onClick={onDelete}>
+            <button className="vdm-btn-danger text-xs" aria-label={`Remove storage ${stor.displayName}`} onClick={onDelete}>
               <Icon path={ICONS.trash} className="w-3.5 h-3.5" />
             </button>
           )}
@@ -720,7 +717,7 @@ export default function StoragePage() {
   return (
     <div className="space-y-4 max-w-5xl">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold text-vdm-text">Shared Storage</h1>
           <p className="text-sm text-vdm-textMuted">
@@ -771,10 +768,10 @@ export default function StoragePage() {
         <div className="vdm-card divide-y divide-vdm-border/50">
           {storages.map((stor) => (
             <StorageRow
-              key={stor.id}
+              key={`${stor.id}:${stor.name === selectedName}`}
               stor={stor}
               isAdmin={isAdmin}
-              initiallyExpanded={selectedName ? stor.name === decodeURIComponent(selectedName) : undefined}
+              initiallyExpanded={selectedName ? stor.name === selectedName : undefined}
               onDelete={async () => {
                 if (await confirm({ title: `Remove storage "${stor.displayName}"?`, message: "This will not unmount it from nodes.", confirmLabel: "Remove" })) {
                   deleteMut.mutate(stor.name);
@@ -788,12 +785,7 @@ export default function StoragePage() {
       {/* Node local storage */}
       <NodeStorageSection />
 
-      <AddStorageModal
-        open={showAdd}
-        onClose={() => setShowAdd(false)}
-        onSave={(data) => addMut.mutate(data)}
-        isPending={addMut.isPending}
-      />
+      {showAdd && <AddStorageModal onClose={() => setShowAdd(false)} onSave={(data) => addMut.mutateAsync(data)} />}
       {confirmDialog}
     </div>
   );

@@ -17,17 +17,49 @@ const ICONS = {
 };
 
 // ── Modal (base) ────────────────────────────────────────────────────────────
-export function Modal({ open, onClose, children, maxWidth = "max-w-md" }: {
+/** Open dialogs, the last one on top: only that one reacts to Escape and Tab. */
+const openModals: symbol[] = [];
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export function Modal({ open, onClose, children, maxWidth = "max-w-md", closeOnBackdrop = true, className = "p-4 sm:p-5 space-y-4", label }: {
   open: boolean; onClose: () => void; children: React.ReactNode; maxWidth?: string;
+  /** Off for long forms: a tap beside the dialog would throw away what was typed. */
+  closeOnBackdrop?: boolean;
+  /** Padding and spacing of the panel. */
+  className?: string;
+  label?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const id = Symbol("modal");
+    openModals.push(id);
+    const before = document.activeElement as HTMLElement | null;
+    // autoFocus fields have already taken the focus.
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (openModals[openModals.length - 1] !== id) return;
+      if (e.key === "Escape") { closeRef.current(); return; }
+      const panel = ref.current;
+      // Focus outside the panel: a list opened from one of its fields.
+      if (e.key !== "Tab" || !panel?.contains(document.activeElement)) return;
+      const items = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      if (items.length === 0) { e.preventDefault(); return; }
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panel)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      openModals.splice(openModals.indexOf(id), 1);
+      if (before?.isConnected) before.focus({ preventScroll: true });
+    };
+  }, [open]);
 
   if (!open) return null;
   // Portalled on <body> with an explicit z-index above the context-menu layer:
@@ -35,12 +67,14 @@ export function Modal({ open, onClose, children, maxWidth = "max-w-md" }: {
   // matter which clipped/stacking ancestor the trigger lived in.
   return createPortal(
     <div
-      className="fixed inset-0 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 flex items-center justify-center bg-black/60 p-2 sm:p-4"
       style={{ zIndex: Z_MODAL }}
-      onContextMenu={(e) => e.preventDefault()}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      // The right-click must not reach the row this dialog was opened from (React
+      // events cross portals); the app-wide Copy/Paste menu still opens.
+      onContextMenu={(e) => e.stopPropagation()}
+      onMouseDown={(e) => { if (closeOnBackdrop && e.target === e.currentTarget) onClose(); }}
     >
-      <div ref={ref} role="dialog" aria-modal="true" className={`vdm-card w-full ${maxWidth} p-5 space-y-4`}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`vdm-card vdm-modal w-full ${maxWidth} ${className}`}>
         {children}
       </div>
     </div>,
@@ -62,8 +96,8 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "Confirm", 
           <Icon path={tone === "primary" ? ICONS.info : ICONS.warning} className="w-4 h-4" />
         </div>
         <div className="flex-1 min-w-0">
-          <h3 className="text-base font-semibold text-vdm-text">{title}</h3>
-          <div className="text-sm text-vdm-textMuted mt-1">{message}</div>
+          <h3 className="text-base font-semibold text-vdm-text break-words">{title}</h3>
+          <div className="text-sm text-vdm-textMuted mt-1 break-words">{message}</div>
         </div>
       </div>
       <div className="flex gap-2 justify-end">

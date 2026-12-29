@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { useSubmit } from "@/hooks/useSubmit";
+import { Modal } from "@/components/ui/Dialogs";
 import { useConfirm } from "@/hooks/useDialog";
 import { DesktopClientsCard } from "@/components/DesktopClientsCard";
 import type { VdmUser as AuthUser } from "@/types/vdm";
@@ -21,15 +23,14 @@ function SectionCard({ title, children }: { title: string; children: React.React
   );
 }
 
-function AddUserModal({ open, onClose, onSave }: { open: boolean; onClose: () => void; onSave: (u: { username: string; password: string; role: string }) => void }) {
+function AddUserModal({ onClose, onSave }: { onClose: () => void; onSave: (u: { username: string; password: string; role: string }) => Promise<unknown> }) {
+  const { submit, pending, error } = useSubmit(onClose);
   const [form, setForm] = useState({ username: "", password: "", role: "viewer" });
-  if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="vdm-card w-full max-w-sm p-5 space-y-4">
+    <Modal open onClose={onClose} maxWidth="max-w-sm" closeOnBackdrop={false}>
         <h3 className="text-base font-semibold text-vdm-text">Add User</h3>
         <div><label className="vdm-label">Username</label><input className="vdm-input" value={form.username} onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))} /></div>
-        <div><label className="vdm-label">Password</label><input className="vdm-input" type="password" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} /></div>
+        <div><label className="vdm-label">Password</label><input className="vdm-input" type="password" autoComplete="new-password" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} /></div>
         <div>
           <label className="vdm-label">Role</label>
           <select className="vdm-input" value={form.role} onChange={(e) => setForm((f) => ({ ...f, role: e.target.value }))}>
@@ -39,12 +40,12 @@ function AddUserModal({ open, onClose, onSave }: { open: boolean; onClose: () =>
           </select>
           <p className="text-xs text-vdm-textMuted mt-1">Viewer: read-only, no consoles or container shells (those give full control of the guest).</p>
         </div>
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
         <div className="flex gap-2 justify-end">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" onClick={() => { if (form.username && form.password) { onSave(form); onClose(); } }}>Create</button>
+          <button className="vdm-btn-primary" disabled={pending || !form.username || !form.password} onClick={() => void submit(() => onSave(form))}>{pending ? "Creating…" : "Create"}</button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -98,14 +99,21 @@ export default function SettingsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["vdm-ha"] }),
   });
 
+  const [changingPassword, setChangingPassword] = useState(false);
   async function changePassword() {
+    if (changingPassword) return;
     if (pwForm.next !== pwForm.confirm) { setPwMsg({ ok: false, text: "Passwords do not match" }); return; }
+    setChangingPassword(true);
     try {
       await api.post("/api/vdm/auth/change-password", { currentPassword: pwForm.current, newPassword: pwForm.next });
       qc.setQueryData<AuthUser | null>(["vdm-me"], (current) => current ? { ...current, mustChangePassword: false } : current);
       setPwMsg({ ok: true, text: "Password changed successfully" });
       setPwForm({ current: "", next: "", confirm: "" });
-    } catch { setPwMsg({ ok: false, text: "Failed to change password. Check current password." }); }
+    } catch (e) {
+      setPwMsg({ ok: false, text: e instanceof Error ? e.message : "Failed to change password. Check current password." });
+    } finally {
+      setChangingPassword(false);
+    }
   }
 
   const settings = settingsQuery.data ?? {};
@@ -119,11 +127,12 @@ export default function SettingsPage() {
       {/* Change password (always visible) */}
       <SectionCard title="Change Password">
         <div className="space-y-3">
-          <div><label className="vdm-label">Current Password</label><input className="vdm-input" type="password" value={pwForm.current} onChange={(e) => setPwForm((f) => ({ ...f, current: e.target.value }))} /></div>
-          <div><label className="vdm-label">New Password</label><input className="vdm-input" type="password" value={pwForm.next} onChange={(e) => setPwForm((f) => ({ ...f, next: e.target.value }))} /></div>
-          <div><label className="vdm-label">Confirm New Password</label><input className="vdm-input" type="password" value={pwForm.confirm} onChange={(e) => setPwForm((f) => ({ ...f, confirm: e.target.value }))} /></div>
+          <div><label className="vdm-label">Current Password</label><input className="vdm-input" type="password" autoComplete="current-password" value={pwForm.current} onChange={(e) => setPwForm((f) => ({ ...f, current: e.target.value }))} /></div>
+          <div><label className="vdm-label">New Password</label><input className="vdm-input" type="password" autoComplete="new-password" value={pwForm.next} onChange={(e) => setPwForm((f) => ({ ...f, next: e.target.value }))} /></div>
+          <div><label className="vdm-label">Confirm New Password</label><input className="vdm-input" type="password" autoComplete="new-password" value={pwForm.confirm} onChange={(e) => setPwForm((f) => ({ ...f, confirm: e.target.value }))} /></div>
           {pwMsg && <p className={`text-sm ${pwMsg.ok ? "text-vdm-success" : "text-vdm-danger"}`}>{pwMsg.text}</p>}
-          <button className="vdm-btn-primary" onClick={changePassword}>Update Password</button>
+          <button className="vdm-btn-primary" disabled={changingPassword || !pwForm.current || !pwForm.next} onClick={() => void changePassword()}>{changingPassword ? "Updating…" : "Update Password"}</button>
+          <p className="text-xs text-vdm-textMuted">Your other sessions and paired Desktop clients are signed out.</p>
         </div>
       </SectionCard>
 
@@ -139,11 +148,13 @@ export default function SettingsPage() {
             <div className="space-y-3">
               <div>
                 <label className="vdm-label">VDM Display Name</label>
-                <input className="vdm-input" defaultValue={settings.vdmName ?? "AuxiNux VDM"}
-                  onBlur={(e) => saveSettingsMut.mutate({ ...settings, vdmName: e.target.value })} />
+                {/* Keyed on the stored name: the field used to keep the default shown while
+                    the settings were loading, and leaving it overwrote the real name. */}
+                <input key={settings.vdmName ?? ""} className="vdm-input" defaultValue={settings.vdmName ?? "AuxiNux VDM"} disabled={!settingsQuery.data}
+                  onBlur={(e) => { const name = e.target.value.trim(); if (name && name !== (settings.vdmName ?? "AuxiNux VDM")) saveSettingsMut.mutate({ ...settings, vdmName: name }); }} />
               </div>
               <label className="flex items-center gap-2 text-sm text-vdm-text cursor-pointer">
-                <input type="checkbox" className="rounded" checked={settings.allowSelfSigned ?? true}
+                <input type="checkbox" className="rounded" checked={settings.allowSelfSigned ?? true} disabled={!settingsQuery.data || saveSettingsMut.isPending}
                   onChange={(e) => saveSettingsMut.mutate({ ...settings, allowSelfSigned: e.target.checked })} />
                 Allow self-signed TLS certificates when connecting to nodes
               </label>
@@ -169,7 +180,7 @@ export default function SettingsPage() {
                     onChange={(e) => saveLogsConfigMut.mutate({ enabled: e.target.checked })} />
                   Activer la collecte des LOGS
                 </label>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="vdm-label">Niveau minimum capturé</label>
                     <select className="vdm-input" value={logsConfigQuery.data?.minLevel ?? "warn"}
@@ -182,7 +193,7 @@ export default function SettingsPage() {
                   <div>
                     <label className="vdm-label">Rétention (jours, 1–365)</label>
                     <input className="vdm-input" type="number" min={1} max={365} defaultValue={logsConfigQuery.data?.retentionDays ?? 30}
-                      onBlur={(e) => { const v = Number.parseInt(e.target.value, 10); if (v >= 1 && v <= 365) saveLogsConfigMut.mutate({ retentionDays: v }); }} />
+                      onBlur={(e) => { const v = Number.parseInt(e.target.value, 10); if (v >= 1 && v <= 365 && v !== logsConfigQuery.data?.retentionDays) saveLogsConfigMut.mutate({ retentionDays: v }); }} />
                   </div>
                 </div>
                 <div>
@@ -192,7 +203,7 @@ export default function SettingsPage() {
                       const active = logsConfigQuery.data?.categories?.includes(c) ?? true;
                       return (
                         <button key={c} type="button"
-                          className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${active
+                          className={`vdm-chip rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${active
                             ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent"
                             : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/40"}`}
                           onClick={() => {
@@ -251,19 +262,19 @@ export default function SettingsPage() {
                 <p className="px-4 py-4 text-sm text-vdm-textMuted">No users</p>
               ) : users.map((u) => (
                 <div key={u.id} className="flex items-center gap-3 px-3 py-2">
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0 break-all">
                     <span className="font-medium text-vdm-text text-sm">{u.username}</span>
                     {u.username === user?.username && <span className="ml-2 text-xs text-vdm-accent">(you)</span>}
                   </div>
                   <span className="pill-gray capitalize text-xs">{u.role}</span>
                   <span className="text-xs text-vdm-textMuted hidden sm:block">{new Date(u.createdAt).toLocaleDateString()}</span>
                   {u.username !== user?.username && (
-                    <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete user ${u.username}?`, message: "This user account will be permanently removed.", confirmLabel: "Delete" })) deleteUserMut.mutate(u.id); }}>Delete</button>
+                    <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete user ${u.username}?`, message: `${u.username} can no longer sign in; open sessions end at once.`, confirmLabel: "Delete" })) deleteUserMut.mutate(u.id); }}>Delete</button>
                   )}
                 </div>
               ))}
             </div>
-            <AddUserModal open={showAddUser} onClose={() => setShowAddUser(false)} onSave={(data) => addUserMut.mutate(data)} />
+            {showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onSave={(data) => addUserMut.mutateAsync(data)} />}
           </SectionCard>
         </>
       )}

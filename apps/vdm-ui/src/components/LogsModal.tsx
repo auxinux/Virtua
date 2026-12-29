@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
+import { Modal } from "@/components/ui/Dialogs";
 
 type ResType = "vms" | "lxc" | "docker";
 
@@ -28,12 +29,11 @@ export function LogsModal({ open, onClose, type, node, name, title }: {
   const text = typeof raw === "string" ? raw : ((raw as { logs?: string })?.logs ?? "");
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div className="vdm-card w-full max-w-3xl p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-semibold text-vdm-text">Logs · {title}</h3>
+    <Modal open onClose={onClose} maxWidth="max-w-3xl" className="p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="min-w-0 break-all text-base font-semibold text-vdm-text">Logs · {title}</h3>
           <div className="flex items-center gap-2">
-            <select className="vdm-input w-28 text-xs" value={tail} onChange={(e) => setTail(parseInt(e.target.value, 10))}>
+            <select aria-label="Number of lines" className="vdm-input w-36 text-xs" value={tail} onChange={(e) => setTail(parseInt(e.target.value, 10))}>
               <option value={50}>50 lines</option>
               <option value={200}>200 lines</option>
               <option value={500}>500 lines</option>
@@ -43,10 +43,9 @@ export function LogsModal({ open, onClose, type, node, name, title }: {
           </div>
         </div>
         <pre className="bg-black/50 border border-vdm-border rounded-lg p-3 text-xs font-mono text-vdm-textMuted overflow-auto max-h-[60vh] whitespace-pre-wrap break-all">
-          {logsQuery.isLoading ? "Loading…" : (text.trim() ? text : "No logs yet.")}
+          {logsQuery.isLoading ? "Loading…" : logsQuery.isError && !text ? logsQuery.error.message : (text.trim() ? text : "No logs yet.")}
         </pre>
         <p className="text-xs text-vdm-textMuted/60">Auto-refresh every 4 s · {node}</p>
-      </div>
-    </div>
+    </Modal>
   );
 }

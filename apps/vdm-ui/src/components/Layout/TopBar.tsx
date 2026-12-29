@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
+import { useTaskActivity } from "@/hooks/useTaskActivity";
 import { CreateResourceModal } from "@/components/CreateResourceModal";
 import type { VdmTask } from "@/types/vdm";
 
@@ -14,23 +15,34 @@ function Icon({ path, className = "w-4 h-4" }: { path: string; className?: strin
   );
 }
 
-export function TopBar() {
-  const { user, logout } = useVdmAuth();
+const MENU_ITEM = "vdm-menu-item w-full text-left px-3 py-2 text-sm transition-colors";
+
+export function TopBar({ onOpenNav }: { onOpenNav?: () => void }) {
+  const { user, isAdmin, logout } = useVdmAuth();
   const navigate = useNavigate();
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [createType, setCreateType] = useState<"vm" | "lxc" | "docker" | null>(null);
 
+  // Here because the bar is always mounted: this poll also refreshes the resource
+  // lists when a task completes (creation is asynchronous, so they cannot be
+  // refreshed at submit time).
+  const { count } = useTaskActivity();
   const tasksQuery = useQuery<VdmTask[]>({
     queryKey: ["vdm-tasks-running"],
     queryFn: () => api.get("/api/vdm/tasks?status=running&limit=10"),
+    // The details are only worth a second poll while something runs.
+    enabled: count > 0,
     refetchInterval: 4000,
   });
 
-  const runningTasks = tasksQuery.data ?? [];
+  const runningTasks = count > 0 ? tasksQuery.data ?? [] : [];
 
   return (
-    <header className="flex items-center h-12 px-4 border-b border-vdm-border bg-vdm-surface/50 gap-3 flex-shrink-0">
+    <header className="flex items-center h-12 px-2 sm:px-4 border-b border-vdm-border bg-vdm-surface/50 gap-1 sm:gap-3 flex-shrink-0">
+      <button type="button" aria-label="Open navigation" className="vdm-btn-ghost px-2 lg:hidden" onClick={onOpenNav}>
+        <Icon path="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" className="w-5 h-5" />
+      </button>
       {/* Active tasks indicator */}
       <button
         onClick={() => navigate("/tasks")}
@@ -44,14 +56,14 @@ export function TopBar() {
         {runningTasks.length > 0 && (
           <span className="flex items-center gap-1">
             <span className="w-1.5 h-1.5 rounded-full bg-vdm-accent animate-pulse" />
-            <span className="text-xs text-vdm-accentHover font-medium">{runningTasks.length} running</span>
+            <span className="text-xs text-vdm-accentHover font-medium">{runningTasks.length}<span className="hidden sm:inline"> running</span></span>
           </span>
         )}
       </button>
 
       {/* Running task progress strip */}
       {runningTasks.length > 0 && (
-        <div className="flex items-center gap-2 flex-1 min-w-0">
+        <div className="hidden lg:flex items-center gap-2 flex-1 min-w-0">
           {runningTasks.slice(0, 2).map((task) => (
             <div key={task.id} className="flex items-center gap-2 px-2 py-1 bg-vdm-surface rounded border border-vdm-border text-xs min-w-0">
               <div className="w-1.5 h-1.5 rounded-full bg-vdm-accent animate-pulse flex-shrink-0" />
@@ -60,16 +72,17 @@ export function TopBar() {
             </div>
           ))}
           {runningTasks.length > 2 && (
-            <span className="text-xs text-vdm-textMuted">+{runningTasks.length - 2} more</span>
+            <span className="text-xs text-vdm-textMuted whitespace-nowrap">+{runningTasks.length - 2} more</span>
           )}
         </div>
       )}
 
-      <div className="flex-1" />
+      <div className={`flex-1 ${runningTasks.length > 0 ? "lg:hidden" : ""}`} />
 
       {/* Add resource */}
-      <div className="relative">
+      {isAdmin && <div className="relative">
         <button
+          aria-expanded={showAddMenu}
           onClick={() => setShowAddMenu((v) => !v)}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-vdm-accent text-white text-sm font-medium hover:bg-vdm-accentHover transition-colors"
         >
@@ -78,62 +91,64 @@ export function TopBar() {
         </button>
         {showAddMenu && (
           <>
-            <div className="fixed inset-0 z-10" onClick={() => setShowAddMenu(false)} />
-            <div className="absolute right-0 top-full mt-1 w-52 bg-vdm-surface border border-vdm-border rounded-lg shadow-xl z-20 overflow-hidden">
+            <div className="fixed inset-0 z-20" onClick={() => setShowAddMenu(false)} />
+            <div className="absolute right-0 top-full mt-1 w-52 bg-vdm-surface border border-vdm-border rounded-lg shadow-xl z-30 overflow-hidden">
               <button
                 onClick={() => { setShowAddMenu(false); setCreateType("vm"); }}
-                className="w-full text-left px-3 py-2 text-sm text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                className={`${MENU_ITEM} text-vdm-text hover:bg-vdm-surfaceHover`}
               >
                 Virtual Machine
               </button>
               <button
                 onClick={() => { setShowAddMenu(false); setCreateType("lxc"); }}
-                className="w-full text-left px-3 py-2 text-sm text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                className={`${MENU_ITEM} text-vdm-text hover:bg-vdm-surfaceHover`}
               >
                 LXC Container
               </button>
               <button
                 onClick={() => { setShowAddMenu(false); setCreateType("docker"); }}
-                className="w-full text-left px-3 py-2 text-sm text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                className={`${MENU_ITEM} text-vdm-text hover:bg-vdm-surfaceHover`}
               >
                 Docker Container
               </button>
             </div>
           </>
         )}
-      </div>
+      </div>}
 
       {/* User menu */}
       <div className="relative">
         <button
+          aria-label="Account menu"
+          aria-expanded={showUserMenu}
           onClick={() => setShowUserMenu((v) => !v)}
           className="flex items-center gap-2 px-2.5 py-1.5 rounded hover:bg-vdm-surfaceHover transition-colors"
         >
           <div className="w-6 h-6 rounded-full bg-vdm-accent/20 flex items-center justify-center flex-shrink-0">
-            <span className="text-xs font-semibold text-vdm-accent">{(user?.displayName ?? user?.username ?? "?")[0].toUpperCase()}</span>
+            <span className="text-xs font-semibold text-vdm-accent">{(user?.displayName || user?.username || "?")[0].toUpperCase()}</span>
           </div>
-          <span className="text-sm text-vdm-text">{user?.displayName ?? user?.username}</span>
-          <span className="text-xs text-vdm-textMuted capitalize">{user?.role}</span>
+          <span className="hidden sm:block text-sm text-vdm-text truncate max-w-40">{user?.displayName || user?.username}</span>
+          <span className="hidden md:block text-xs text-vdm-textMuted capitalize">{user?.role}</span>
           <Icon path="m19.5 8.25-7.5 7.5-7.5-7.5" className="w-3 h-3 text-vdm-textMuted" />
         </button>
 
         {showUserMenu && (
           <>
-            <div className="fixed inset-0 z-10" onClick={() => setShowUserMenu(false)} />
-            <div className="absolute right-0 top-full mt-1 w-48 bg-vdm-surface border border-vdm-border rounded-lg shadow-xl z-20 overflow-hidden">
+            <div className="fixed inset-0 z-20" onClick={() => setShowUserMenu(false)} />
+            <div className="absolute right-0 top-full mt-1 w-48 bg-vdm-surface border border-vdm-border rounded-lg shadow-xl z-30 overflow-hidden">
               <div className="px-3 py-2 border-b border-vdm-border">
-                <p className="text-sm font-medium text-vdm-text">{user?.displayName ?? user?.username}</p>
+                <p className="text-sm font-medium text-vdm-text">{user?.displayName || user?.username}</p>
                 <p className="text-xs text-vdm-textMuted capitalize">{user?.role}</p>
               </div>
               <button
                 onClick={() => { navigate("/settings"); setShowUserMenu(false); }}
-                className="w-full text-left px-3 py-2 text-sm text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                className={`${MENU_ITEM} text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover`}
               >
                 Account Settings
               </button>
               <button
-                onClick={() => logout()}
-                className="w-full text-left px-3 py-2 text-sm text-vdm-danger hover:bg-vdm-danger/10 transition-colors"
+                onClick={() => { setShowUserMenu(false); logout().catch(() => { /* reported in the banner */ }); }}
+                className={`${MENU_ITEM} text-vdm-danger hover:bg-vdm-danger/10`}
               >
                 Sign Out
               </button>

@@ -5,15 +5,14 @@ import { api } from "@/api/client";
 import type { VdmDocker, VdmNode } from "@/types/vdm";
 import { CreateResourceModal } from "@/components/CreateResourceModal";
 import { useConfirm } from "@/hooks/useDialog";
+import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { StateChip } from "@/components/ui/StateChip";
+import { PowerButtons } from "@/components/PowerButtons";
 import { resourceLabel } from "@/lib/resourceLabel";
-
-function StateChip({ state }: { state: string }) {
-  const map: Record<string, string> = { running: "pill-green", stopped: "pill-gray", exited: "pill-gray", paused: "pill-yellow" };
-  return <span className={map[state.toLowerCase()] ?? "pill-gray"}>{state}</span>;
-}
 
 export default function DockerPage() {
   const qc = useQueryClient();
+  const { isAdmin } = useVdmAuth();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [filterNode, setFilterNode] = useState("all");
   const [search, setSearch] = useState("");
@@ -26,11 +25,6 @@ export default function DockerPage() {
     refetchInterval: 15_000,
   });
 
-  const actionMut = useMutation({
-    mutationFn: ({ node, id, action }: { node: string; id: string; action: string }) =>
-      api.post(`/api/vdm/docker/${encodeURIComponent(node)}/${encodeURIComponent(id)}/action`, { action }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["vdm-docker-all"] }),
-  });
   const deleteMut = useMutation({
     mutationFn: ({ node, id }: { node: string; id: string }) =>
       api.delete(`/api/vdm/docker/${encodeURIComponent(node)}/${encodeURIComponent(id)}`),
@@ -51,20 +45,20 @@ export default function DockerPage() {
           <h1 className="text-lg font-semibold text-vdm-text">Docker Containers</h1>
           <p className="text-sm text-vdm-textMuted">{containers.length} container{containers.length !== 1 ? "s" : ""}</p>
         </div>
-        <button className="vdm-btn-primary" onClick={() => setShowCreate(true)}>+ Create Container</button>
+        {isAdmin && <button className="vdm-btn-primary" onClick={() => setShowCreate(true)}>+ Create Container</button>}
       </div>
-      <CreateResourceModal open={showCreate} onClose={() => setShowCreate(false)} type="docker" />
+      {showCreate && <CreateResourceModal open onClose={() => setShowCreate(false)} type="docker" />}
 
       <div className="flex gap-2 flex-wrap">
-        <input className="vdm-input w-48" placeholder="Search by name…" value={search} onChange={(e) => setSearch(e.target.value)} />
-        <select className="vdm-input w-48" value={filterNode} onChange={(e) => setFilterNode(e.target.value)}>
+        <input className="vdm-input w-full sm:w-48" type="search" aria-label="Search by name" placeholder="Search by name…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select className="vdm-input w-full sm:w-48" aria-label="Node" value={filterNode} onChange={(e) => setFilterNode(e.target.value)}>
           <option value="all">All nodes</option>
           {(nodesQuery.data ?? []).map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
         </select>
       </div>
 
       <div className="vdm-card overflow-x-auto">
-        <table className="vdm-table">
+        <table className="vdm-table vdm-table-stack">
           <thead>
             <tr><th>Name</th><th>Node</th><th>Image</th><th>State</th><th>Status</th><th>Actions</th></tr>
           </thead>
@@ -72,25 +66,21 @@ export default function DockerPage() {
             {dockerQuery.isLoading ? (
               <tr><td colSpan={6} className="text-center py-8"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin mx-auto" /></td></tr>
             ) : containers.length === 0 ? (
-              <tr><td colSpan={6} className="text-center py-8 text-vdm-textMuted">No containers found</td></tr>
+              <tr><td colSpan={6} className="text-center py-8 text-vdm-textMuted">{dockerQuery.isError ? <span className="text-vdm-danger">{dockerQuery.error.message}</span> : "No containers found"}</td></tr>
             ) : containers.map((ct) => (
               <tr key={`${ct.nodeName}:${ct.id}`} className="hover:bg-vdm-bg/40 transition-colors">
-                <td>
+                <td data-cell="title">
                   <Link to={`/inventory/docker/${encodeURIComponent(ct.nodeName)}/${encodeURIComponent(ct.id)}`} className="text-vdm-accent hover:underline font-medium">{resourceLabel(ct)}</Link>
                 </td>
-                <td className="text-vdm-textMuted text-sm">{ct.nodeName}</td>
-                <td className="text-xs text-vdm-textMuted font-mono truncate max-w-40">{ct.image}</td>
-                <td><StateChip state={ct.state} /></td>
-                <td className="text-xs text-vdm-textMuted">{ct.status}</td>
-                <td>
-                  <div className="flex gap-1">
-                    {ct.state !== "running" && <button className="vdm-btn-success text-xs" onClick={() => actionMut.mutate({ node: ct.nodeName, id: ct.id, action: "start" })}>Start</button>}
-                    {ct.state === "running" && <>
-                      <button className="vdm-btn-warning text-xs" onClick={() => actionMut.mutate({ node: ct.nodeName, id: ct.id, action: "stop" })}>Stop</button>
-                      <button className="vdm-btn-ghost text-xs" onClick={() => actionMut.mutate({ node: ct.nodeName, id: ct.id, action: "restart" })}>Restart</button>
-                    </>}
-                    <button className="vdm-btn-danger text-xs" onClick={async () => { if (await confirm({ title: `Delete ${ct.name}?`, message: "This container will be permanently removed.", confirmLabel: "Delete" })) deleteMut.mutate({ node: ct.nodeName, id: ct.id }); }}>Delete</button>
-                  </div>
+                <td data-label="Node" className="text-vdm-textMuted text-sm">{ct.nodeName}</td>
+                <td data-label="Image" className="text-xs text-vdm-textMuted font-mono sm:truncate sm:max-w-40 max-sm:break-all" title={ct.image}>{ct.image}</td>
+                <td data-label="State"><StateChip state={ct.state} stale={ct.stale} staleSince={ct.staleSince} /></td>
+                <td data-label="Status" className="text-xs text-vdm-textMuted">{ct.status}</td>
+                <td data-cell="actions">
+                  {isAdmin && !ct.stale && <div className="flex gap-1">
+                    <PowerButtons kind="docker" node={ct.nodeName} id={ct.id} name={ct.name} state={ct.state} only={2} className="text-xs" />
+                    <button className="vdm-btn-danger text-xs" disabled={deleteMut.isPending} onClick={async () => { if (await confirm({ title: `Delete ${ct.name}?`, message: `The container ${ct.name} is permanently removed from node ${ct.nodeName}, with everything it wrote outside its volumes.`, confirmLabel: "Delete" })) deleteMut.mutate({ node: ct.nodeName, id: ct.id }); }}>Delete</button>
+                  </div>}
                 </td>
               </tr>
             ))}

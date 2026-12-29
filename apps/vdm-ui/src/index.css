@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -53,6 +51,23 @@
     @apply w-full bg-vdm-bg border border-vdm-border rounded px-3 py-2 text-sm text-vdm-text placeholder-vdm-textMuted focus:outline-none focus:border-vdm-accent transition-colors;
   }
 
+  /* Dropdowns: one look everywhere, the platform's own list behind it. */
+  select.vdm-input, .vdm-select-trigger {
+    @apply appearance-none pr-9 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 hover:border-vdm-borderHover;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.6rem center;
+    background-size: 1.1rem;
+    text-overflow: ellipsis;
+  }
+  select.vdm-input:focus, .vdm-select-trigger:focus, .vdm-select-trigger[aria-expanded="true"] {
+    @apply border-vdm-accent ring-2 ring-vdm-accent/30;
+  }
+  /* The open list is drawn by the browser: without colours it is white on Windows. */
+  select.vdm-input option { @apply bg-vdm-surface text-vdm-text; }
+
+  .vdm-option { @apply px-3 py-2 text-sm cursor-pointer break-words; }
+
   .vdm-label {
     @apply block text-xs font-medium text-vdm-textMuted mb-1;
   }
@@ -76,6 +91,46 @@
   .vdm-table tr:last-child td {
     @apply border-b-0;
   }
+
+  .vdm-table button { @apply whitespace-nowrap; }
+  :where(button) > svg { flex-shrink: 0; }
+
+  /* A table wider than the screen scrolls under its buttons: they stay in reach. */
+  @media (min-width: 640px) {
+    .vdm-table-stack td[data-cell="actions"] { @apply sticky right-0 bg-vdm-surface; }
+    .vdm-table-stack:has(td[data-cell="actions"]) th:last-child { @apply sticky right-0 bg-vdm-bg; }
+    .vdm-table-stack tr:hover td[data-cell="actions"] { @apply bg-vdm-surfaceHover; }
+  }
+
+  /* Tables whose cells carry data-label become one card per row on a phone. */
+  @media (max-width: 639.98px) {
+    .vdm-table-stack thead { @apply sr-only; }
+    .vdm-table-stack, .vdm-table-stack tbody { display: block; }
+    .vdm-table-stack tr { @apply block px-4 py-3 border-b border-vdm-border/50; }
+    .vdm-table-stack tr:last-child { @apply border-b-0; }
+    .vdm-table-stack td { @apply flex items-center justify-between gap-4 p-0 py-1 border-0 text-right min-w-0; max-width: none; }
+    .vdm-table-stack tr:hover td { @apply bg-transparent; }
+    .vdm-table-stack td[data-label]::before { content: attr(data-label); @apply text-xs text-vdm-textMuted font-sans text-left flex-shrink-0; }
+    .vdm-table-stack td[data-cell="title"] { @apply justify-start text-left text-sm; }
+    .vdm-table-stack td[data-cell="actions"] { @apply justify-start pt-2; }
+    .vdm-table-stack td[data-cell="actions"] > div { @apply flex-wrap; }
+    .vdm-table-stack td[colspan] { @apply justify-center text-center py-6; }
+  }
+
+  /* The dialog scrolls inside the screen instead of overflowing it. */
+  .vdm-modal {
+    @apply overflow-y-auto overscroll-contain outline-none;
+    max-height: calc(100vh - 1rem);
+    max-height: calc(100dvh - 1rem);
+  }
+
+  /* Full-height shell; dvh leaves out the address bar of phone browsers. */
+  .vdm-screen { height: 100vh; height: 100dvh; }
+
+  /* Tab strips scroll sideways rather than wrap or widen the page. */
+  .vdm-tabs { @apply flex gap-1 border-b border-vdm-border overflow-x-auto; scrollbar-width: none; }
+  .vdm-tabs::-webkit-scrollbar { display: none; }
+  .vdm-tabs > button { @apply flex-shrink-0 whitespace-nowrap; }
 
   .status-dot {
     @apply inline-block w-2 h-2 rounded-full flex-shrink-0;
@@ -104,4 +159,26 @@
   .progress-fill-green { @apply h-full bg-vdm-success rounded-full transition-all; }
   .progress-fill-warning { @apply h-full bg-vdm-warning rounded-full transition-all; }
   .progress-fill-danger { @apply h-full bg-vdm-danger rounded-full transition-all; }
+}
+
+/* Fingers: comfortable targets, and 16px fields so that iOS does not zoom in. */
+@media (pointer: coarse) {
+  .vdm-btn-primary, .vdm-btn-ghost, .vdm-btn-danger, .vdm-btn-success, .vdm-btn-warning { min-height: 40px; justify-content: center; }
+  .vdm-input { min-height: 44px; font-size: 16px; }
+  .vdm-menu-item, .vdm-option, .vdm-nav-item { min-height: 44px; }
+  .vdm-option { display: flex; align-items: center; }
+  .vdm-tabs > button, .vdm-day { min-height: 44px; min-width: 44px; }
+  header button { min-height: 40px; }
+  .vdm-chip, .vdm-inline-action { min-height: 40px; }
+  .vdm-inline-action { padding: 8px; font-size: 13px; }
+  input[type="checkbox"] { width: 20px; height: 20px; flex-shrink: 0; }
+}
+
+:where(button, a, [role="button"]):focus-visible { outline: 2px solid #388bfd; outline-offset: 2px; }
+
+@keyframes vdm-drawer-in { from { transform: translateX(-100%); } }
+.vdm-drawer { animation: vdm-drawer-in 0.18s ease-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  .vdm-drawer { animation: none; }
 }

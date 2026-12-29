@@ -4,8 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "@/components/ui/ContextMenu";
 import { useConfirm, usePrompt } from "@/hooks/useDialog";
+import { useVdmAuth } from "@/hooks/useVdmAuth";
 import { MigrateModal, CloneModal, BackupModal, DockerTransferModal } from "@/components/TransferModals";
 import { PbsBackupModal } from "@/components/PbsBackupModal";
+import { powerActions } from "@/lib/guestActions";
 import type { VdmNode, VdmSharedStorage, VdmTask } from "@/types/vdm";
 
 // ── Icons ───────────────────────────────────────────────────────────────────
@@ -20,6 +22,10 @@ const ICONS = {
   trash: "m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0",
   open: "M13.5 6H5.25A2.25 2.25 0 0 0 3 8.25v10.5A2.25 2.25 0 0 0 5.25 21h10.5A2.25 2.25 0 0 0 18 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25",
   console: "M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z",
+};
+
+const POWER_ICONS: Record<string, string> = {
+  start: ICONS.power, resume: ICONS.power, unpause: ICONS.power, reboot: ICONS.reboot, restart: ICONS.reboot,
 };
 
 export type ResourceKind = "vm" | "lxc" | "docker";
@@ -39,7 +45,11 @@ export interface ResourceMenuTarget {
   node: string;
   name: string; // for docker this is the container id
   displayName: string;
+  /** docker: container name (`name` is its id); a display name is only a label. */
+  realName?: string;
   state: string;
+  /** The node does not answer: only the details of the last known state can be shown. */
+  stale?: boolean;
 }
 
 /**
@@ -53,6 +63,7 @@ export function ResourceContextMenu({ menu, onClose }: {
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const { isAdmin } = useVdmAuth();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const { prompt, dialog: promptDialog } = usePrompt();
   const [showMigrate, setShowMigrate] = useState(false);
@@ -76,16 +87,22 @@ export function ResourceContextMenu({ menu, onClose }: {
     setShowTransfer(null);
   }
 
-  const nodesQuery = useQuery<VdmNode[]>({ queryKey: ["vdm-nodes"], queryFn: () => api.get("/api/vdm/nodes") });
-  const storagesQuery = useQuery<VdmSharedStorage[]>({ queryKey: ["vdm-storage"], queryFn: () => api.get("/api/vdm/storage") });
+  // One of these menus sits in every node of the sidebar: they only ask once used.
+  const nodesQuery = useQuery<VdmNode[]>({ queryKey: ["vdm-nodes"], queryFn: () => api.get("/api/vdm/nodes"), enabled: !!target });
+  const storagesQuery = useQuery<VdmSharedStorage[]>({ queryKey: ["vdm-storage"], queryFn: () => api.get("/api/vdm/storage"), enabled: !!target });
 
-  const r = target;
+  // The menu knows the current state; the remembered target may date from before a start or stop.
+  const r = menu?.resource ?? target;
 
   const base = r ? `/api/vdm/${r.kind === "vm" ? "vms" : r.kind === "lxc" ? "lxc" : "docker"}/${encodeURIComponent(r.node)}/${encodeURIComponent(r.name)}` : "";
 
+  // The sidebar and the per-type pages have their own lists.
+  const refreshLists = () => {
+    for (const key of ["vdm-vms-all", "vdm-lxc-all", "vdm-docker-all", "vdm-vms", "vdm-lxc", "vdm-docker"]) void qc.invalidateQueries({ queryKey: [key] });
+  };
   const actionMut = useMutation({
     mutationFn: (action: string) => api.post(`${base}/action`, { action }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-vms-all"] }); qc.invalidateQueries({ queryKey: ["vdm-lxc-all"] }); qc.invalidateQueries({ queryKey: ["vdm-docker-all"] }); },
+    onSuccess: refreshLists,
   });
   const snapshotMut = useMutation({
     mutationFn: (snapName: string) => api.post(`${base}/snapshot`, { snapName }),
@@ -93,10 +110,10 @@ export function ResourceContextMenu({ menu, onClose }: {
   });
   const deleteMut = useMutation({
     mutationFn: () => api.delete(r?.kind === "docker" ? `/api/vdm/docker/${encodeURIComponent(r!.node)}/${encodeURIComponent(r!.name)}` : `${base}`),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-vms-all"] }); qc.invalidateQueries({ queryKey: ["vdm-lxc-all"] }); qc.invalidateQueries({ queryKey: ["vdm-docker-all"] }); },
+    onSuccess: refreshLists,
   });
   const migrateMut = useMutation({
-    mutationFn: (p: { targetNode: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean }) =>
+    mutationFn: (p: { targetNode: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean; shutdownSource: boolean }) =>
       api.post<VdmTask>(`${base}/migrate`, p),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); navigate("/tasks"); },
   });
@@ -110,7 +127,7 @@ export function ResourceContextMenu({ menu, onClose }: {
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); navigate("/tasks"); },
   });
   const dockerTransferMut = useMutation({
-    mutationFn: (payload: { targetNode: string; targetName: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean }) =>
+    mutationFn: (payload: { targetNode: string; targetName: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean; shutdownSource: boolean }) =>
       api.post<VdmTask>(`/api/vdm/docker/${encodeURIComponent(r!.node)}/${encodeURIComponent(r!.name)}/transfer`, payload),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }); navigate("/tasks"); },
   });
@@ -118,6 +135,8 @@ export function ResourceContextMenu({ menu, onClose }: {
   if (!r) return null;
 
   const isRunning = r.state === "running";
+  const realName = r.realName ?? r.name;
+  const where = `on node ${r.node}`;
   const href = r.kind === "docker"
     ? `/inventory/docker/${encodeURIComponent(r.node)}/${encodeURIComponent(r.name)}`
     : `/inventory/${r.kind}/${encodeURIComponent(r.node)}/${encodeURIComponent(r.name)}`;
@@ -128,14 +147,14 @@ export function ResourceContextMenu({ menu, onClose }: {
     { divider: true, label: "", onClick: () => {} },
   ];
 
-  if (!isRunning) {
-    entries.push({ label: "Start", icon: ICONS.power, onClick: () => actionMut.mutate("start") });
-  } else {
-    entries.push({ label: r.kind === "vm" ? "Shutdown" : "Stop", icon: ICONS.stop, onClick: () => actionMut.mutate(r.kind === "vm" ? "shutdown" : "stop") });
-    entries.push({ label: r.kind === "vm" ? "Reboot" : "Restart", icon: ICONS.reboot, onClick: () => actionMut.mutate(r.kind === "vm" ? "reboot" : "restart") });
-    entries.push({ label: "Force Off", icon: ICONS.stop, danger: true, onClick: async () => {
-      if (await confirm({ title: `Force off ${r.displayName}?`, message: "This immediately cuts power. Unsaved data may be lost.", confirmLabel: "Force Off" })) actionMut.mutate("forceStop");
-    } });
+  for (const item of powerActions(r.kind, r.state, r.displayName, r.node)) {
+    entries.push({
+      label: item.label, icon: POWER_ICONS[item.action] ?? ICONS.stop, danger: item.tone === "danger",
+      onClick: async () => {
+        if (item.confirm && !(await confirm({ ...item.confirm, confirmLabel: item.label, tone: item.tone === "danger" ? "danger" : "warning" }))) return;
+        actionMut.mutate(item.action);
+      },
+    });
   }
 
   if (r.kind !== "docker") {
@@ -159,36 +178,38 @@ export function ResourceContextMenu({ menu, onClose }: {
 
   entries.push({ divider: true, label: "", onClick: () => {} });
   entries.push({ label: "Delete", icon: ICONS.trash, danger: true, onClick: async () => {
-    if (await confirm({ title: `Delete ${r.displayName}?`, message: "This resource will be permanently removed.", confirmLabel: "Delete" })) deleteMut.mutate();
+    if (await confirm({ title: `Delete ${r.displayName}?`, message: `${r.kind === "vm" ? `The VM ${realName} and its disks are` : `The container ${realName} and its data are`} permanently removed ${where}. This cannot be undone.`, confirmLabel: "Delete" })) deleteMut.mutate();
   } });
+  // The rest is refused to a read-only account, and cannot reach a silent node.
+  const allowed = isAdmin && !r.stale ? entries : entries.slice(0, 1);
 
   return (
     <>
-      {menu && <ContextMenu state={{ x: menu.x, y: menu.y, entries }} onClose={onClose} />}
+      {menu && <ContextMenu state={{ x: menu.x, y: menu.y, entries: allowed }} onClose={onClose} />}
       {confirmDialog}
       {promptDialog}
       {showMigrate && r.kind !== "docker" && (
-        <MigrateModal open onClose={() => setShowMigrate(false)} resourceType={r.kind.toUpperCase()} resourceName={r.displayName} sourceNode={r.node}
+        <MigrateModal open onClose={() => setShowMigrate(false)} resourceType={r.kind.toUpperCase()} resourceName={realName} sourceNode={r.node}
           nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
-          onSubmit={(t, s, p, d) => migrateMut.mutate({ targetNode: t, sharedStorageName: s, targetStoragePool: p, deleteSource: d })} />
+          onSubmit={(t, s, p, d) => migrateMut.mutateAsync({ targetNode: t, sharedStorageName: s, targetStoragePool: p, deleteSource: d, shutdownSource: d })} />
       )}
       {showClone && r.kind === "vm" && (
-        <CloneModal open onClose={() => setShowClone(false)} resourceType="VM" resourceName={r.displayName} sourceNode={r.node}
+        <CloneModal open onClose={() => setShowClone(false)} resourceType="VM" resourceName={realName} sourceNode={r.node}
           nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
-          onSubmit={(n, t, p, s) => cloneMut.mutate({ newName: n, targetNode: t, targetStoragePool: p, sharedStorageName: s })} />
+          onSubmit={(n, t, p, s) => cloneMut.mutateAsync({ newName: n, targetNode: t, targetStoragePool: p, sharedStorageName: s })} />
       )}
       {showBackup && r.kind !== "docker" && (
         <BackupModal open onClose={() => setShowBackup(false)} resourceName={r.displayName} storages={storagesQuery.data ?? []}
-          onSubmit={(s) => backupMut.mutate(s)} />
+          onSubmit={(s) => backupMut.mutateAsync(s)} />
       )}
       {showPbsBackup && r.kind !== "docker" && (
         <PbsBackupModal open onClose={() => setShowPbsBackup(false)} kind={r.kind} node={r.node} name={r.name}
           onStarted={() => navigate("/tasks")} />
       )}
       {showTransfer && r.kind === "docker" && (
-        <DockerTransferModal open onClose={() => setShowTransfer(null)} mode={showTransfer} currentName={r.displayName} sourceNode={r.node}
+        <DockerTransferModal open onClose={() => setShowTransfer(null)} mode={showTransfer} currentName={realName} sourceNode={r.node}
           nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
-          onSubmit={(payload) => dockerTransferMut.mutate(payload)} />
+          onSubmit={(payload) => dockerTransferMut.mutateAsync(payload)} />
       )}
     </>
   );

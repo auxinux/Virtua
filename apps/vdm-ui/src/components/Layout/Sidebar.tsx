@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { ResourceContextMenu, type ResourceMenuTarget } from "@/components/ResourceContextMenu";
 import { type ContextMenuState } from "@/components/ui/ContextMenu";
 import { useTaskActivity } from "@/hooks/useTaskActivity";
+import { NARROW_LAYOUT, useMediaQuery } from "@/hooks/useMediaQuery";
 import type { VdmNode, VdmVm, VdmLxc, VdmDocker, VdmSharedStorage } from "@/types/vdm";
 import { resourceLabel } from "@/lib/resourceLabel";
 
@@ -49,7 +50,7 @@ function NavItem({ to, icon, label, count }: { to: string; icon: string; label: 
     <NavLink
       to={to}
       className={({ isActive }) =>
-        `flex items-center gap-2.5 px-3 py-2 rounded text-sm transition-colors ${isActive ? "bg-vdm-accent/15 text-vdm-accentHover font-medium" : "text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover"}`
+        `vdm-nav-item flex items-center gap-2.5 px-3 py-2 rounded text-sm transition-colors ${isActive ? "bg-vdm-accent/15 text-vdm-accentHover font-medium" : "text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover"}`
       }
     >
       <Icon path={icon} />
@@ -90,7 +91,7 @@ function TreeGroup({ label, storageKey, count, children }: {
     <div>
       <button
         onClick={toggle}
-        className="flex items-center gap-1.5 w-full px-2 py-1 rounded text-[10px] uppercase tracking-wider font-bold text-vdm-textMuted/70 hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+        className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1 rounded text-[10px] uppercase tracking-wider font-bold text-vdm-textMuted/70 hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
       >
         <Icon path={open ? ICONS.chevronDown : ICONS.chevronRight} className="w-3 h-3 flex-shrink-0" />
         <span className="flex-1 text-left truncate">{label}</span>
@@ -139,7 +140,7 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
     <div className="select-none">
       <button
         onClick={toggle}
-        className="flex items-center gap-1.5 w-full px-2 py-1.5 rounded text-sm hover:bg-vdm-surfaceHover text-vdm-text transition-colors"
+        className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1.5 rounded text-sm hover:bg-vdm-surfaceHover text-vdm-text transition-colors"
       >
         <Icon path={open ? ICONS.chevronDown : ICONS.chevronRight} className="w-3 h-3 text-vdm-textMuted flex-shrink-0" />
         <Icon path={ICONS.server} className="w-3.5 h-3.5 text-vdm-textMuted flex-shrink-0" />
@@ -155,7 +156,7 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
                 key={vm.name}
                 onClick={() => navigate(`/inventory/vm/${node.name}/${encodeURIComponent(vm.name)}`)}
                 onContextMenu={(e) => openCtx(e, { kind: "vm", node: node.name, name: vm.name, displayName: resourceLabel(vm), state: vm.state })}
-                className="flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
+                className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
               >
                 <Icon path={ICONS.vm} className="w-3 h-3 flex-shrink-0 text-blue-400" />
                 <span className="flex-1 text-left truncate">{resourceLabel(vm)}</span>
@@ -169,7 +170,7 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
                 key={ct.name}
                 onClick={() => navigate(`/inventory/lxc/${node.name}/${encodeURIComponent(ct.name)}`)}
                 onContextMenu={(e) => openCtx(e, { kind: "lxc", node: node.name, name: ct.name, displayName: resourceLabel(ct), state: ct.state })}
-                className="flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
+                className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
               >
                 <Icon path={ICONS.container} className="w-3 h-3 flex-shrink-0 text-green-400" />
                 <span className="flex-1 text-left truncate">{resourceLabel(ct)}</span>
@@ -183,7 +184,7 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
                 key={ct.id}
                 onClick={() => navigate(`/inventory/docker/${node.name}/${encodeURIComponent(ct.id)}`)}
                 onContextMenu={(e) => openCtx(e, { kind: "docker", node: node.name, name: ct.id, displayName: resourceLabel(ct), state: ct.state })}
-                className="flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
+                className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1 rounded text-xs hover:bg-vdm-surfaceHover text-vdm-textMuted hover:text-vdm-text transition-colors"
               >
                 <Icon path={ICONS.docker} className="w-3 h-3 flex-shrink-0 text-cyan-400" />
                 <span className="flex-1 text-left truncate">{resourceLabel(ct)}</span>
@@ -192,7 +193,9 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
             ))}
           </TreeGroup>
           {node.status === "online" && vms.length === 0 && lxc.length === 0 && docker.length === 0 && (
-            <p className="px-2 py-1 text-xs text-vdm-textMuted/60 italic">No resources</p>
+            <p className="px-2 py-1 text-xs text-vdm-textMuted/60 italic">
+              {[vmsQuery, lxcQuery, dockerQuery].some((q) => q.isLoading) ? "Loading…" : [vmsQuery, lxcQuery, dockerQuery].some((q) => q.isError) ? "Not available" : "No resources"}
+            </p>
           )}
           {node.status === "offline" && (
             <p className="px-2 py-1 text-xs text-vdm-danger/70 italic">Node offline</p>
@@ -204,7 +207,29 @@ function NodeTreeItem({ node }: { node: VdmNode }) {
   );
 }
 
-export function Sidebar() {
+/**
+ * Navigation: a fixed column on wide screens, a drawer below 1024px. The closed
+ * drawer is not mounted, so it neither catches the keyboard nor polls nodes.
+ */
+export function Sidebar({ open = false, onClose }: { open?: boolean; onClose?: () => void }) {
+  const narrow = useMediaQuery(NARROW_LAYOUT);
+  useEffect(() => {
+    if (!narrow || !open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose?.(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [narrow, open, onClose]);
+
+  if (!narrow) return <SidebarPanel />;
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-40 flex bg-black/60" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <SidebarPanel onClose={onClose} />
+    </div>
+  );
+}
+
+function SidebarPanel({ onClose }: { onClose?: () => void }) {
   const [inventoryOpen, setInventoryOpen] = useState(true);
   const [storageOpen, setStorageOpen] = useState(false);
   const [dockerOpen, setDockerOpen] = useState(false);
@@ -219,17 +244,20 @@ export function Sidebar() {
     queryFn: () => api.get<VdmSharedStorage[]>("/api/vdm/storage"),
     staleTime: 60_000,
   });
-  // Also refreshes the resource lists below when a task completes — creation is
-  // asynchronous, so the tree cannot be refreshed at submit time.
   const { count: activeTasksCount } = useTaskActivity();
 
   const nodes = nodesQuery.data ?? [];
   const storages = storageQuery.data ?? [];
 
   return (
-    <aside className="flex flex-col w-60 min-w-[240px] bg-[#0d1117] border-r border-vdm-border overflow-hidden">
+    <aside
+      aria-label="Navigation"
+      role={onClose ? "dialog" : undefined}
+      aria-modal={onClose ? true : undefined}
+      className={`flex flex-col bg-[#0d1117] border-r border-vdm-border overflow-hidden ${onClose ? "vdm-drawer w-72 max-w-[85vw]" : "w-60 min-w-[240px]"}`}
+    >
       {/* Logo */}
-      <div className="flex items-center gap-2.5 px-4 py-4 border-b border-vdm-border">
+      <div className="vdm-nav-item flex items-center gap-2.5 px-4 py-4 border-b border-vdm-border">
         <div className="w-7 h-7 rounded bg-vdm-accent/20 flex items-center justify-center flex-shrink-0">
           <Icon path={ICONS.datacenter} className="w-4 h-4 text-vdm-accent" />
         </div>
@@ -237,17 +265,26 @@ export function Sidebar() {
           <p className="text-sm font-semibold text-vdm-text leading-none">Virtua VDM</p>
           <p className="text-[10px] text-vdm-textMuted mt-0.5">Datacenter Manager</p>
         </div>
+        {onClose && (
+          <button type="button" autoFocus aria-label="Close navigation" className="vdm-btn-ghost ml-auto px-2" onClick={onClose}>
+            <Icon path="M6 18 18 6M6 6l12 12" />
+          </button>
+        )}
       </div>
 
       {/* Nav + Inventory */}
-      <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-0.5">
+      <nav
+        className="flex-1 overflow-y-auto overscroll-contain py-2 px-2 space-y-0.5"
+        // Also when the link leads to the page already shown.
+        onClick={(e) => { if ((e.target as Element).closest("a")) onClose?.(); }}
+      >
         <NavItem to="/dashboard" icon={ICONS.dashboard} label="Dashboard" />
 
         {/* Inventory section */}
         <div className="pt-2">
           <button
             onClick={() => setInventoryOpen((v) => !v)}
-            className="flex items-center gap-1.5 w-full px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-vdm-textMuted hover:text-vdm-text transition-colors"
+            className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-vdm-textMuted hover:text-vdm-text transition-colors"
           >
             <Icon path={inventoryOpen ? ICONS.chevronDown : ICONS.chevronRight} className="w-3 h-3" />
             Inventory
@@ -275,7 +312,7 @@ export function Sidebar() {
           <div>
             <button
               onClick={() => setDockerOpen((v) => !v)}
-              className="flex items-center gap-2.5 w-full px-3 py-2 rounded text-sm text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+              className="vdm-nav-item flex items-center gap-2.5 w-full px-3 py-2 rounded text-sm text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
             >
               <Icon path={ICONS.docker} />
               <span className="flex-1 text-left">Docker</span>
@@ -296,7 +333,7 @@ export function Sidebar() {
         <div className="pt-2">
           <button
             onClick={() => setStorageOpen((v) => !v)}
-            className="flex items-center gap-1.5 w-full px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-vdm-textMuted hover:text-vdm-text transition-colors"
+            className="vdm-nav-item flex items-center gap-1.5 w-full px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-vdm-textMuted hover:text-vdm-text transition-colors"
           >
             <Icon path={storageOpen ? ICONS.chevronDown : ICONS.chevronRight} className="w-3 h-3" />
             Shared Storage
@@ -307,7 +344,7 @@ export function Sidebar() {
                 <NavLink
                   key={s.name}
                   to={`/storage/${encodeURIComponent(s.name)}`}
-                  className="flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                  className="vdm-nav-item flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
                 >
                   <Icon path={ICONS.storage} className="w-3 h-3" />
                   <span className="truncate">{s.displayName}</span>
@@ -316,7 +353,7 @@ export function Sidebar() {
               ))}
               <NavLink
                 to="/storage"
-                className="flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
+                className="vdm-nav-item flex items-center gap-1.5 px-2 py-1.5 rounded text-xs text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover transition-colors"
               >
                 <Icon path={ICONS.storage} className="w-3 h-3" />
                 Manage Storage

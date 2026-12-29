@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { Modal } from "@/components/ui/Dialogs";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { useConfirm } from "@/hooks/useDialog";
 import { BetaBadge } from "@/components/PbsBackupModal";
 import { PBS_DAYS, defaultPbsBridgeMap, describePbsDays, describePbsTargets, latestPbsSnapshots, optionalCount } from "@/lib/pbs";
@@ -58,6 +59,10 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
     mutationFn: (node: string) => api.post(`/api/vdm/pbs/nodes/${encodeURIComponent(node)}/install-client`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["vdm-tasks-recent"] }),
   });
+  const recheck = useMutation({
+    mutationFn: () => api.get<VdmPbsClientStatus[]>("/api/vdm/pbs/nodes?refresh=1"),
+    onSuccess: (data) => qc.setQueryData(["vdm-pbs-nodes"], data),
+  });
   const deleteRemote = useMutation({
     mutationFn: (id: number) => api.delete(`/api/vdm/pbs/remotes/${id}`),
     onSuccess: () => { setRemoteId(null); qc.invalidateQueries({ queryKey: ["vdm-pbs-remotes"] }); qc.invalidateQueries({ queryKey: ["vdm-pbs-jobs"] }); },
@@ -70,15 +75,15 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
           <h2 className="text-base font-semibold text-vdm-text">Proxmox Backup Server<BetaBadge /></h2>
           <p className="text-sm text-vdm-textMuted">Back up guests of every node to a PBS datastore and restore Virtua or Proxmox VE backups onto any node.</p>
         </div>
-        <button className="vdm-btn-primary" onClick={() => setEditing("new")}>Add PBS</button>
+        <button className="vdm-btn-primary flex-shrink-0" onClick={() => setEditing("new")}>Add PBS</button>
       </div>
 
       {/* proxmox-backup-client per node */}
       <div className="vdm-card divide-y divide-vdm-border/50">
         <div className="flex items-center justify-between px-4 py-2.5">
           <span className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">proxmox-backup-client on nodes</span>
-          <button className="vdm-btn-ghost text-xs" disabled={clients.isFetching} onClick={() => api.get<VdmPbsClientStatus[]>("/api/vdm/pbs/nodes?refresh=1").then((d) => qc.setQueryData(["vdm-pbs-nodes"], d))}>
-            {clients.isFetching ? "Checking…" : "Recheck"}
+          <button className="vdm-btn-ghost text-xs" disabled={clients.isFetching || recheck.isPending} onClick={() => recheck.mutate()}>
+            {clients.isFetching || recheck.isPending ? "Checking…" : "Recheck"}
           </button>
         </div>
         {(clients.data ?? []).map((c) => (
@@ -94,6 +99,7 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
         ))}
         {clients.data && clients.data.length === 0 && <div className="px-4 py-3 text-sm text-vdm-textMuted">No enabled node.</div>}
         {install.isSuccess && <div className="px-4 py-2 text-xs text-vdm-success">Installation started — follow it in Tasks, then Recheck.</div>}
+        {(recheck.error || clients.error) && <div className="px-4 py-2 text-xs text-vdm-danger">{(recheck.error ?? clients.error)?.message}</div>}
         {install.error && <div className="px-4 py-2 text-xs text-vdm-danger">{(install.error as Error).message}</div>}
       </div>
 
@@ -104,7 +110,7 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <select className="vdm-input w-56" value={activeRemote?.id ?? ""} onChange={(e) => setRemoteId(Number(e.target.value))}>
+            <select aria-label="Proxmox Backup Server" className="vdm-input w-full sm:w-56" value={activeRemote?.id ?? ""} onChange={(e) => setRemoteId(Number(e.target.value))}>
               {remoteList.map((r) => <option key={r.id} value={r.id}>{r.name} — {r.datastore}</option>)}
             </select>
             {activeRemote && (
@@ -116,13 +122,13 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
                 <button className="vdm-btn-ghost text-xs" disabled={snapshots.isFetching} onClick={() => snapshots.refetch()}>{snapshots.isFetching ? "Loading…" : "Refresh"}</button>
               </>
             )}
-            <select className="vdm-input w-44" value={readNode} onChange={(e) => setReadNode(e.target.value)} title="Node used to read the datastore">
+            <select aria-label="Read via" className="vdm-input w-full sm:w-44" value={readNode} onChange={(e) => setReadNode(e.target.value)} title="Node used to read the datastore">
               <option value="">Read via: auto</option>
               {clientNodes.map((c) => <option key={c.node} value={c.node}>Read via {c.displayName}</option>)}
             </select>
-            <div className="flex-1" />
-            <input className="vdm-input w-44" placeholder="Search ID / comment" value={search} onChange={(e) => setSearch(e.target.value)} />
-            <select className="vdm-input w-32" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | "vm" | "ct")}>
+            <div className="hidden sm:block flex-1" />
+            <input type="search" aria-label="Search" className="vdm-input w-full sm:w-44" placeholder="Search ID / comment" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <select aria-label="Type" className="vdm-input w-32" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | "vm" | "ct")}>
               <option value="all">All types</option><option value="vm">VM only</option><option value="ct">CT only</option>
             </select>
             <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer">
@@ -217,8 +223,8 @@ function RemoteModal({ remote, onClose, onSaved }: { remote: VdmPbsRemote | "new
     setTest(null);
   }, [remote]);
 
-  const set = (key: keyof RemoteForm) => (e: React.ChangeEvent<HTMLInputElement>) =>
-    setForm((f) => ({ ...f, [key]: key === "port" ? Number(e.target.value) || 8007 : e.target.value }));
+  const set = (key: Exclude<keyof RemoteForm, "port">) => (e: React.ChangeEvent<HTMLInputElement>) =>
+    setForm((f) => ({ ...f, [key]: e.target.value }));
 
   const testConn = useMutation({
     mutationFn: () => api.post<TestResult>("/api/vdm/pbs/test", { ...form, id: isNew || !remote ? undefined : remote.id }),
@@ -234,11 +240,11 @@ function RemoteModal({ remote, onClose, onSaved }: { remote: VdmPbsRemote | "new
   return (
     <Modal open onClose={onClose} maxWidth="max-w-xl">
       <h3 className="text-base font-semibold text-vdm-text">{isNew ? "Add Proxmox Backup Server" : `Edit ${remote.name}`}<BetaBadge /></h3>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div><label className="vdm-label">Name in VDM</label><input className="vdm-input" value={form.name} onChange={set("name")} disabled={!isNew} placeholder="pbs-main" /></div>
         <div><label className="vdm-label">Datastore</label><input className="vdm-input" value={form.datastore} onChange={set("datastore")} placeholder="store1" /></div>
         <div><label className="vdm-label">Server</label><input className="vdm-input" value={form.server} onChange={set("server")} placeholder="192.168.1.20 or pbs.example.com" /></div>
-        <div><label className="vdm-label">Port</label><input className="vdm-input" type="number" value={form.port} onChange={set("port")} /></div>
+        <div><label className="vdm-label">Port</label><NumberInput aria-label="Port" min={1} max={65535} value={form.port} onChange={(port) => setForm((f) => ({ ...f, port }))} /></div>
         <div><label className="vdm-label">User or API token ID</label><input className="vdm-input" value={form.authId} onChange={set("authId")} placeholder="root@pam!virtua" /></div>
         <div><label className="vdm-label">{isNew ? "Password / token secret" : "Secret (blank = unchanged)"}</label><input className="vdm-input" type="password" autoComplete="new-password" value={form.secret} onChange={set("secret")} /></div>
         <div><label className="vdm-label">Namespace (optional)</label><input className="vdm-input" value={form.namespace} onChange={set("namespace")} /></div>
@@ -365,7 +371,7 @@ function RestoreModal({ remote, snapshot, nodes, readNode, onClose }: {
           {data.spec.warnings.length > 0 && (
             <ul className="text-xs text-vdm-warning list-disc pl-5 space-y-1">{data.spec.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
           )}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="vdm-label">Target node</label>
               <select className="vdm-input" value={node} onChange={(e) => setTargetNode(e.target.value)}>
@@ -373,7 +379,7 @@ function RestoreModal({ remote, snapshot, nodes, readNode, onClose }: {
               </select>
             </div>
             <div><label className="vdm-label">Name</label><input className="vdm-input font-mono" value={name} onChange={(e) => setName(e.target.value)} /></div>
-            <div className="col-span-2">
+            <div className="sm:col-span-2">
               <label className="vdm-label">Storage pool on {node || "node"}</label>
               <select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
                 {isVm ? <option value="">Select pool…</option> : <option value="">Default (/var/lib/lxc)</option>}
@@ -523,7 +529,7 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
   return (
     <Modal open onClose={onClose} maxWidth="max-w-2xl">
       <h3 className="text-base font-semibold text-vdm-text">{isNew ? "New PBS backup job" : `Edit ${job.name}`}<BetaBadge /></h3>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div><label className="vdm-label">Job name</label><input className="vdm-input" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} /></div>
         <div>
           <label className="vdm-label">PBS</label>
@@ -534,7 +540,7 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
       </div>
       <div className="space-y-2">
         <label className="vdm-label">Guests</label>
-        <div className="flex gap-4 text-sm text-vdm-textMuted">
+        <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm text-vdm-textMuted">
           <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allVms} onChange={(e) => setForm((f) => ({ ...f, allVms: e.target.checked }))} /> All VMs on all nodes (incl. future ones)</label>
           <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allCts} onChange={(e) => setForm((f) => ({ ...f, allCts: e.target.checked }))} /> All containers on all nodes</label>
         </div>
@@ -552,16 +558,16 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
       <div className="flex flex-wrap items-end gap-3">
         <div>
           <label className="vdm-label">Days</label>
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             {PBS_DAYS.map(([d, l]) => (
-              <button key={d} type="button" onClick={() => toggleDay(d)} className={`px-2 py-1 rounded text-xs border ${form.days.includes(d) ? "border-vdm-accent text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>{l}</button>
+              <button key={d} type="button" onClick={() => toggleDay(d)} className={`vdm-day px-2 py-1 rounded text-xs border ${form.days.includes(d) ? "border-vdm-accent text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>{l}</button>
             ))}
           </div>
         </div>
         <div><label className="vdm-label">Time</label><input className="vdm-input w-28" type="time" value={form.time} onChange={(e) => setForm((f) => ({ ...f, time: e.target.value }))} /></div>
         <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer pb-2"><input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} /> Enabled</label>
       </div>
-      <div className="grid grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         {keepField("keepLast", "Keep last")}
         {keepField("keepDaily", "Keep daily")}
         {keepField("keepWeekly", "Keep weekly")}

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { Modal } from "@/components/ui/Dialogs";
+import { useSubmit } from "@/hooks/useSubmit";
 import type { VdmNode, VdmSharedStorage } from "@/types/vdm";
 
 // ── Icon ────────────────────────────────────────────────────────────────────
@@ -41,6 +42,10 @@ function PoolSelect({ node, value, onChange }: { node: string; value: string; on
   const poolsQuery = useNodePools(node, true);
   const pools = poolsQuery.data ?? [];
   const options = pools.length > 0 ? pools : [{ name: "local" as const }];
+  // A pool the chosen node does not have was still sent although the list showed
+  // another one: the copy then failed (or landed elsewhere).
+  const valid = options.some((p) => p.name === value);
+  useEffect(() => { if (!poolsQuery.isLoading && !valid) onChange(options[0].name); }, [valid, poolsQuery.isLoading, node]);
 
   return (
     <div>
@@ -53,7 +58,33 @@ function PoolSelect({ node, value, onChange }: { node: string; value: string; on
         ))}
       </select>
       {poolsQuery.isLoading && <p className="text-xs text-vdm-textMuted mt-1">Loading pools…</p>}
+      {poolsQuery.isError && <p className="text-xs text-vdm-danger mt-1">{(poolsQuery.error as Error).message}</p>}
     </div>
+  );
+}
+
+/** Error of the last attempt, and the two buttons of every transfer dialog. */
+function SubmitRow({ label, pending, error, disabled, onCancel, onSubmit }: {
+  label: string; pending: boolean; error: string | null; disabled: boolean; onCancel: () => void; onSubmit: () => void;
+}) {
+  return (
+    <>
+      {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
+      <div className="flex gap-2 justify-end">
+        <button className="vdm-btn-ghost" onClick={onCancel}>Cancel</button>
+        <button className="vdm-btn-primary" onClick={onSubmit} disabled={disabled || pending}>{pending ? "Starting…" : label}</button>
+      </div>
+    </>
+  );
+}
+
+/** What moving a running guest means: its last writes must be in the copy. */
+function ShutdownNotice({ what }: { what: string }) {
+  return (
+    <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
+      If the {what} is running, it is shut down for the move (forced off if it does not react within 30 s) and started again on the target.
+      The source is deleted only once the copy on the target was checked.
+    </p>
   );
 }
 
@@ -61,15 +92,16 @@ function PoolSelect({ node, value, onChange }: { node: string; value: string; on
 export function MigrateModal({ open, onClose, resourceType, resourceName, sourceNode, nodes, storages, onSubmit }: {
   open: boolean; onClose: () => void; resourceType: string; resourceName: string;
   sourceNode: string; nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (targetNode: string, sharedStorageName: string | undefined, targetStoragePool: string | undefined, deleteSource: boolean) => void;
+  onSubmit: (targetNode: string, sharedStorageName: string | undefined, targetStoragePool: string | undefined, deleteSource: boolean) => unknown;
 }) {
+  const { submit, pending, error, setError } = useSubmit(onClose);
   const [targetNode, setTargetNode] = useState("");
   const [mode, setMode] = useState<"shared" | "local">("shared");
   const [storName, setStorName] = useState("");
   const [poolName, setPoolName] = useState("local");
   const [deleteSource, setDeleteSource] = useState(true);
 
-  useEffect(() => { if (open) { setTargetNode(""); setStorName(""); setMode("shared"); setPoolName("local"); setDeleteSource(true); } }, [open]);
+  useEffect(() => { if (open) { setTargetNode(""); setStorName(""); setMode("shared"); setPoolName("local"); setDeleteSource(true); setError(null); } }, [open]);
 
   if (!open) return null;
   const canSubmit = targetNode && (mode === "local" ? !!poolName : !!storName);
@@ -122,12 +154,11 @@ export function MigrateModal({ open, onClose, resourceType, resourceName, source
           <input type="checkbox" checked={deleteSource} onChange={(e) => setDeleteSource(e.target.checked)} className="rounded" />
           Delete from source after migration
         </label>
-        <div className="flex gap-2 justify-end">
-          <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" onClick={() => { if (canSubmit) { onSubmit(targetNode, mode === "shared" ? storName : undefined, mode === "local" ? poolName : undefined, deleteSource); onClose(); } }} disabled={!canSubmit}>
-            Start Migration
-          </button>
-        </div>
+        {deleteSource
+          ? <ShutdownNotice what={resourceType === "VM" ? "VM" : "container"} />
+          : <p className="text-xs text-vdm-textMuted">Both copies are kept, with the same name and MAC address: do not run them at the same time on one network.</p>}
+        <SubmitRow label="Start Migration" pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
+          onSubmit={() => void submit(() => onSubmit(targetNode, mode === "shared" ? storName : undefined, mode === "local" ? poolName : undefined, deleteSource))} />
     </Modal>
   );
 }
@@ -136,15 +167,16 @@ export function MigrateModal({ open, onClose, resourceType, resourceName, source
 export function CloneModal({ open, onClose, resourceType, resourceName, sourceNode, nodes, storages, onSubmit }: {
   open: boolean; onClose: () => void; resourceType: string; resourceName: string; sourceNode: string;
   nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (newName: string, targetNode: string, targetStoragePool: string | undefined, sharedStorageName: string | undefined) => void;
+  onSubmit: (newName: string, targetNode: string, targetStoragePool: string | undefined, sharedStorageName: string | undefined) => unknown;
 }) {
+  const { submit, pending, error, setError } = useSubmit(onClose);
   const [newName, setNewName] = useState(`${resourceName}-clone`);
   const [targetNode, setTargetNode] = useState(sourceNode);
   const [mode, setMode] = useState<"local" | "shared">("local");
   const [storName, setStorName] = useState("");
   const [poolName, setPoolName] = useState("local");
 
-  useEffect(() => { if (open) { setNewName(`${resourceName}-clone`); setTargetNode(sourceNode); setMode("local"); setStorName(""); setPoolName("local"); } }, [open, resourceName, sourceNode]);
+  useEffect(() => { if (open) { setNewName(`${resourceName}-clone`); setTargetNode(sourceNode); setMode("local"); setStorName(""); setPoolName("local"); setError(null); } }, [open, resourceName, sourceNode]);
 
   if (!open) return null;
   const onlineNodes = nodes.filter((n) => n.status === "online");
@@ -193,10 +225,8 @@ export function CloneModal({ open, onClose, resourceType, resourceName, sourceNo
             Cross-node clone via local storage streams the disk node-to-node; a shared storage is only needed if you prefer that path.
           </p>
         )}
-        <div className="flex gap-2 justify-end">
-          <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" onClick={() => { if (canSubmit) { onSubmit(newName.trim(), targetNode, mode === "local" ? poolName : undefined, mode === "shared" ? storName : undefined); onClose(); } }} disabled={!canSubmit}>Clone</button>
-        </div>
+        <SubmitRow label="Clone" pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
+          onSubmit={() => void submit(() => onSubmit(newName.trim(), targetNode, mode === "local" ? poolName : undefined, mode === "shared" ? storName : undefined))} />
     </Modal>
   );
 }
@@ -204,10 +234,11 @@ export function CloneModal({ open, onClose, resourceType, resourceName, sourceNo
 // ── Backup Modal ───────────────────────────────────────────────────────────
 export function BackupModal({ open, onClose, resourceName, storages, onSubmit }: {
   open: boolean; onClose: () => void; resourceName: string; storages: VdmSharedStorage[];
-  onSubmit: (sharedStorageName: string) => void;
+  onSubmit: (sharedStorageName: string) => unknown;
 }) {
+  const { submit, pending, error, setError } = useSubmit(onClose);
   const [storName, setStorName] = useState("");
-  useEffect(() => { if (open) setStorName(""); }, [open]);
+  useEffect(() => { if (open) { setStorName(""); setError(null); } }, [open]);
   if (!open) return null;
   return (
     <Modal open onClose={onClose} maxWidth="max-w-sm">
@@ -220,12 +251,8 @@ export function BackupModal({ open, onClose, resourceName, storages, onSubmit }:
           </select>
           {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">⚠ No shared storage configured.</p>}
         </div>
-        <div className="flex gap-2 justify-end">
-          <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="vdm-btn-primary" onClick={() => { if (storName) { onSubmit(storName); onClose(); } }} disabled={!storName}>
-            Start Backup
-          </button>
-        </div>
+        <SubmitRow label="Start Backup" pending={pending} error={error} disabled={!storName} onCancel={onClose}
+          onSubmit={() => void submit(() => onSubmit(storName))} />
     </Modal>
   );
 }
@@ -234,15 +261,16 @@ export function BackupModal({ open, onClose, resourceName, storages, onSubmit }:
 export function DockerTransferModal({ open, onClose, mode, currentName, sourceNode, nodes, storages, onSubmit }: {
   open: boolean; onClose: () => void; mode: "migrate" | "duplicate"; currentName: string; sourceNode: string;
   nodes: VdmNode[]; storages: VdmSharedStorage[];
-  onSubmit: (payload: { targetNode: string; targetName: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean }) => void;
+  onSubmit: (payload: { targetNode: string; targetName: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource: boolean; shutdownSource: boolean }) => unknown;
 }) {
+  const { submit, pending, error, setError } = useSubmit(onClose);
   const [targetNode, setTargetNode] = useState("");
   const [targetName, setTargetName] = useState(mode === "migrate" ? currentName : `${currentName}-copy`);
   const [transferMode, setTransferMode] = useState<"shared" | "local">("local");
   const [storageName, setStorageName] = useState("");
   const [poolName, setPoolName] = useState("local");
 
-  useEffect(() => { if (open) { setTargetNode(""); setTargetName(mode === "migrate" ? currentName : `${currentName}-copy`); setTransferMode("local"); setStorageName(""); setPoolName("local"); } }, [open, mode, currentName]);
+  useEffect(() => { if (open) { setTargetNode(""); setTargetName(mode === "migrate" ? currentName : `${currentName}-copy`); setTransferMode("local"); setStorageName(""); setPoolName("local"); setError(null); } }, [open, mode, currentName]);
 
   if (!open) return null;
   const ready = !!targetNode && !!targetName && (transferMode === "local" ? !!poolName : !!storageName);
@@ -266,11 +294,14 @@ export function DockerTransferModal({ open, onClose, mode, currentName, sourceNo
         <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
           The writable container layer and configuration are preserved. Containers with volumes or bind mounts are refused to prevent silent data loss.
         </p>
-        <div className="flex justify-end gap-2"><button className="vdm-btn-ghost" onClick={onClose}>Cancel</button><button className="vdm-btn-primary" disabled={!ready} onClick={() => {
-          if (!ready) return;
-          onSubmit({ targetNode, targetName, sharedStorageName: transferMode === "shared" ? storageName : undefined, targetStoragePool: transferMode === "local" ? poolName : undefined, deleteSource: mode === "migrate" });
-          onClose();
-        }}>{mode === "migrate" ? "Start Migration" : "Start Duplication"}</button></div>
+        {mode === "migrate" && <ShutdownNotice what="container" />}
+        <SubmitRow label={mode === "migrate" ? "Start Migration" : "Start Duplication"} pending={pending} error={error} disabled={!ready} onCancel={onClose}
+          onSubmit={() => void submit(() => onSubmit({
+            targetNode, targetName,
+            sharedStorageName: transferMode === "shared" ? storageName : undefined,
+            targetStoragePool: transferMode === "local" ? poolName : undefined,
+            deleteSource: mode === "migrate", shutdownSource: mode === "migrate",
+          }))} />
     </Modal>
   );
 }

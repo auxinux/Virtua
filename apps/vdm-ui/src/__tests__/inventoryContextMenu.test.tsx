@@ -1,12 +1,15 @@
 import React from "react";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-vi.mock("@/api/client", () => ({
+const session = vi.hoisted(() => ({ role: "admin" }));
+vi.mock("@/api/client", async (original) => ({
+  ...(await original<typeof import("@/api/client")>()),
   api: {
     get: vi.fn(async (path: string) => {
+      if (path === "/api/vdm/auth/me") return { id: 1, username: "someone", role: session.role };
       if (path.startsWith("/api/vdm/vms")) return [{ name: "vm1", node: "n1", nodeDisplayName: "Node 1", state: "stopped", vcpus: 2, memoryMb: 2048 }];
       if (path.startsWith("/api/vdm/lxc")) return [{ name: "ct1", node: "n1", nodeDisplayName: "Node 1", state: "stopped" }];
       if (path.startsWith("/api/vdm/docker")) return [];
@@ -32,6 +35,18 @@ function renderPage() {
     </React.StrictMode>,
   );
 }
+
+describe("Inventory table for a read-only account", () => {
+  afterEach(() => { session.role = "admin"; });
+  it("offers nothing the server would refuse", async () => {
+    session.role = "viewer";
+    renderPage();
+    const row = (await screen.findByText("vm1")).closest("tr")!;
+    fireEvent.contextMenu(row, { clientX: 50, clientY: 50 });
+    await screen.findByText("Open details");
+    for (const label of ["Start", "Migrate…", "Clone…", "Delete"]) expect(screen.queryByText(label)).toBeNull();
+  });
+});
 
 describe("Inventory table context menu → modal", () => {
   it.each([
