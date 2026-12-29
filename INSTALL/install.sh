@@ -97,7 +97,15 @@ export DEBIAN_FRONTEND=noninteractive
 # DPkg::Lock::Timeout lets apt WAIT for the dpkg lock instead of failing — this
 # matters when install.sh is invoked right after an apt transaction (e.g. by the
 # auxinux-virtua .deb setup service), where the lock may still be briefly held.
-APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600)
+# Conffiles: always keep the administrator's version. Nobody can answer dpkg's
+# "keep or replace?" question here (stdin is /dev/null in the setup unit): dpkg
+# then fails with "end of file on stdin at conffile prompt", leaves the package
+# half-configured and blocks this run and every later apt command. It happens
+# on files Virtua itself edits (/etc/default/lxc-net, the libvirt AppArmor
+# abstractions) as soon as their package ships a new version.
+DPKG_CONFFILE_ARGS=(--force-confdef --force-confold)
+APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600
+         -o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
 APT_LOCK_OPT=(-o DPkg::Lock::Timeout=600)
 MODE=""
 
@@ -181,8 +189,16 @@ parse_args() {
 # was aborted mid-way.
 INSTALL_COMPLETION_MARKER="${AUXINUX_DATA_DIR}/.install-completed"
 
+# Private (0700, unpredictable) scratch directory. Fixed names in /tmp let any
+# local account pre-create /tmp/auxinux-install.out: with fs.protected_regular
+# root's redirection is then refused and every apt call "fails"; without it
+# root writes through a planted symlink.
+INSTALL_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/auxinux-install.XXXXXXXX")"
+APT_OUT="${INSTALL_TMP_DIR}/apt.out"
+APT_ERR="${INSTALL_TMP_DIR}/apt.err"
+
 cleanup_tmp() {
-    rm -f /tmp/auxinux-install.err /tmp/auxinux-install.out 2>/dev/null || true
+    [[ -n "${INSTALL_TMP_DIR:-}" ]] && rm -rf -- "$INSTALL_TMP_DIR" 2>/dev/null || true
 }
 trap cleanup_tmp EXIT
 
@@ -791,13 +807,14 @@ ensure_command() {
     local pkg="$2"
     command -v "$cmd" >/dev/null 2>&1 || {
         info "Missing command detected: $cmd -> installing $pkg"
-        "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err \
+        "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR" \
             || error "Unable to install $pkg"
     }
 }
 
 pkg_installed() {
-    dpkg -s "$1" >/dev/null 2>&1
+    # `dpkg -s` also succeeds for a package removed but not purged.
+    grep -qx installed <<<"$(dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null)"
 }
 
 pkg_available() {
@@ -808,17 +825,17 @@ repair_apt_state() {
     local reason="${1:-unknown}"
     warn "APT/DPKG state needs repair (${reason})"
 
-    if dpkg --configure -a >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if dpkg "${DPKG_CONFFILE_ARGS[@]}" --configure -a >"$APT_OUT" 2>"$APT_ERR"; then
         info "dpkg --configure -a completed"
     else
-        cat /tmp/auxinux-install.err >&2 || true
+        cat "$APT_ERR" >&2 || true
         error "Unable to repair interrupted dpkg state"
     fi
 
-    if "${APT_GET[@]}" install -f >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install -f >"$APT_OUT" 2>"$APT_ERR"; then
         info "apt-get install -f completed"
     else
-        cat /tmp/auxinux-install.err >&2 || true
+        cat "$APT_ERR" >&2 || true
         error "Unable to repair broken APT dependencies"
     fi
 }
@@ -837,7 +854,7 @@ ensure_apt_state_healthy() {
 }
 
 should_attempt_apt_repair() {
-    local err_file="/tmp/auxinux-install.err"
+    local err_file="$APT_ERR"
     [[ -f "$err_file" ]] || return 1
     grep -Eqi \
         "dpkg was interrupted|run 'dpkg --configure -a'|unmet dependencies|fix-broken install|package database is locked|could not get lock|is another process using it" \
@@ -858,26 +875,26 @@ install_packages() {
     fi
 
     info "Installing missing packages: ${missing[*]}"
-    if "${APT_GET[@]}" install "${missing[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install "${missing[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
         return
     fi
 
     if should_attempt_apt_repair; then
         repair_apt_state "bulk package installation failed"
-        if "${APT_GET[@]}" install "${missing[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "${missing[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
             return
         fi
     fi
 
     warn "Bulk installation failed, retrying package by package"
-    cat /tmp/auxinux-install.err >&2 || true
+    cat "$APT_ERR" >&2 || true
 
     local failed=()
     for pkg in "${missing[@]}"; do
         if pkg_installed "$pkg"; then
             continue
         fi
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Package installed: $pkg"
         else
             warn "Package unavailable or not installable: $pkg"
@@ -902,7 +919,7 @@ install_optional_packages() {
             warn "Optional package not found in APT: $pkg"
             continue
         fi
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Optional package installed: $pkg"
         else
             warn "Optional package unavailable or not installed: $pkg"
@@ -927,23 +944,23 @@ install_or_upgrade_packages() {
     fi
 
     info "Installing/updating packages: ${requested[*]}"
-    if "${APT_GET[@]}" install "${requested[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if "${APT_GET[@]}" install "${requested[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
         return
     fi
 
     if should_attempt_apt_repair; then
         repair_apt_state "bulk package synchronization failed"
-        if "${APT_GET[@]}" install "${requested[@]}" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "${requested[@]}" >"$APT_OUT" 2>"$APT_ERR"; then
             return
         fi
     fi
 
     warn "Bulk install/update failed, retrying package by package"
-    cat /tmp/auxinux-install.err >&2 || true
+    cat "$APT_ERR" >&2 || true
 
     local failed=()
     for pkg in "${requested[@]}"; do
-        if "${APT_GET[@]}" install "$pkg" >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+        if "${APT_GET[@]}" install "$pkg" >"$APT_OUT" 2>"$APT_ERR"; then
             info "Package synchronized: $pkg"
         else
             warn "Critical package could not be synchronized: $pkg"
@@ -1149,10 +1166,19 @@ apply_mode_preflight() {
     esac
 }
 
+# One broken third-party repository (expired key, removed suite) makes
+# `apt-get update` fail as a whole although every other index was refreshed.
+# That must not block a Virtua update: a package that is really missing still
+# stops the run in install_packages / install_or_upgrade_packages.
+refresh_apt_indexes() {
+    apt-get update -qq "${APT_LOCK_OPT[@]}" \
+        || warn "apt-get update reported errors (see above); continuing with the indexes available"
+}
+
 ensure_apt_prereqs() {
     step "Bootstrap APT and minimum tools"
     ensure_apt_state_healthy
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
     install_packages apt ca-certificates curl wget gnupg lsb-release
     install_optional_packages gpg apt-transport-https software-properties-common
     install_packages bash coreutils sed grep gawk findutils util-linux procps systemd systemd-sysv kmod
@@ -1372,13 +1398,13 @@ install_system_packages() {
 install_docker_stack() {
     step "Install recent Docker CE"
     configure_docker_repo
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
 
-    if ! "${APT_GET[@]}" install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+    if ! "${APT_GET[@]}" install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >"$APT_OUT" 2>"$APT_ERR"; then
         warn "Docker CE is unavailable on this mirror/release, using docker.io as a temporary fallback"
         install_or_upgrade_packages docker.io
         if ! pkg_installed docker-compose-plugin; then
-            if ! "${APT_GET[@]}" install docker-compose-plugin >/tmp/auxinux-install.out 2>/tmp/auxinux-install.err; then
+            if ! "${APT_GET[@]}" install docker-compose-plugin >"$APT_OUT" 2>"$APT_ERR"; then
                 install_optional_packages docker-compose
             fi
         fi
@@ -1595,7 +1621,7 @@ configure_virtualization_networking() {
     step "Configure libvirt and Docker networking"
 
     if command -v virsh >/dev/null 2>&1; then
-        local default_net_xml="/tmp/auxinux-libvirt-default-network.xml"
+        local default_net_xml="${INSTALL_TMP_DIR}/libvirt-default-network.xml"
         if ! virsh net-info default >/dev/null 2>&1; then
             cat > "$default_net_xml" <<'EOF'
 <network>
@@ -2191,7 +2217,7 @@ main() {
     apply_mode_preflight
 
     step "Update system packages"
-    apt-get update -qq "${APT_LOCK_OPT[@]}"
+    refresh_apt_indexes
     "${APT_GET[@]}" upgrade >/dev/null 2>&1 || warn "System upgrade was only partially completed"
 
     install_system_packages
