@@ -648,7 +648,10 @@ export function buildIptablesRestore(cfg: FirewallConfig, family: 4 | 6): string
     for (const r of forwards) {
       const src = r.sourceCidr ? `-s ${r.sourceCidr} ` : "";
       const c = iptComment(`virtua:${r.key}`);
-      out.push(`-A ${IPT_NAT_PREROUTING_CHAIN} ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
+      // Only what is addressed to this host: traffic that merely crosses it (a
+      // guest going to someone else's port 8080, or a bridged VM with its own
+      // address once Docker enables br_netfilter) must not be redirected.
+      out.push(`-A ${IPT_NAT_PREROUTING_CHAIN} -m addrtype --dst-type LOCAL ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
       out.push(`-A ${IPT_NAT_OUTPUT_CHAIN} -m addrtype --dst-type LOCAL ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
     }
   }
@@ -1202,6 +1205,9 @@ export function parseSsSshPorts(ssOutput: string): number[] {
   for (const line of ssOutput.split("\n")) {
     if (!/users:\(\("sshd"/.test(line)) continue;
     const local = line.trim().split(/\s+/)[3] ?? "";
+    // `ssh -R` / X11 forwards of a logged-in user also listen as "sshd", on
+    // loopback: they are not SSH ports, and must not be opened to the Internet.
+    if (/^(127\.|\[::1\]|\[::ffff:127\.)/.test(local)) continue;
     const port = Number(local.slice(local.lastIndexOf(":") + 1));
     if (Number.isInteger(port) && port > 0 && port < 65536) ports.push(port);
   }

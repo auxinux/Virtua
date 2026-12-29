@@ -94,6 +94,9 @@ describe("host firewall — nftables deny layer", () => {
       'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=903,fd=6))',
       'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=903,fd=7))',
       'LISTEN 0 511 0.0.0.0:8441 0.0.0.0:* users:(("node",pid=1,fd=24))',
+      // `ssh -R 5432:…` and X11 forwarding of a logged-in user
+      'LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("sshd",pid=950,fd=9))',
+      'LISTEN 0 128 [::1]:6010 [::]:* users:(("sshd",pid=950,fd=10))',
     ].join("\n");
     expect(parseSsSshPorts(ss)).toEqual([2222, 2222]);
     expect(mergePorts([22], parseSsSshPorts(ss))).toEqual([22, 2222]);
@@ -214,7 +217,7 @@ describe("host firewall — iptables accept mirror and forwards", () => {
     expect(v4).toContain("-A AUXINUX_FORWARD -d 192.168.122.10/32 -p tcp --dport 80 -m conntrack --ctstate NEW,ESTABLISHED,RELATED");
     expect(v4).toContain("-A AUXINUX_FORWARD -s 192.168.122.10/32 -p tcp --sport 80 -m conntrack --ctstate ESTABLISHED,RELATED");
     expect(v4).not.toMatch(/-A AUXINUX_FORWARD -m conntrack/);
-    expect(v4).toContain("-A AUXINUX_PREROUTING -p tcp --dport 8080 -m comment --comment \"virtua:rule:4\" -j DNAT --to-destination 192.168.122.10:80");
+    expect(v4).toContain("-A AUXINUX_PREROUTING -m addrtype --dst-type LOCAL -p tcp --dport 8080 -m comment --comment \"virtua:rule:4\" -j DNAT --to-destination 192.168.122.10:80");
   });
 
   it("keeps only the web UI in the mirror when the firewall is disabled", () => {
