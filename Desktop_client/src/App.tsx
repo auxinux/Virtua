@@ -181,12 +181,13 @@ export default function App() {
     show("unset");
   }, [show]);
   const addServer = useCallback(() => show(group ?? "cloud", null), [show, group]);
+  /** Where the header button leads from this computer: the last server, Virtua or Proxmox. */
+  const lastServer = saved.list.find((c) => c.signedIn) ?? null;
   const switchMode = useCallback(() => {
     if (usageMode !== "local") return show("local");
-    // Back to the last server, Virtua or Proxmox.
-    const last = connections.all().find((c) => c.signedIn);
-    show(last ? groupOf(last.kind) : "cloud");
-  }, [show, usageMode]);
+    if (lastServer) show(groupOf(lastServer.kind), lastServer);
+    else show("cloud");
+  }, [show, usageMode, lastServer]);
 
   const signOut = useCallback(async (connection: SavedConnection, forget: boolean) => {
     const told = connection.kind === "proxmox"
@@ -280,6 +281,7 @@ export default function App() {
         allowLocal={allowLocal}
         onRetry={refreshNow}
         onSignOut={() => setSigningOut(current)}
+        switchTo={!local ? "Local" : lastServer?.kind === "proxmox" ? "Proxmox" : "Cloud"}
         onSwitchMode={switchMode}
         onLocal={showLocal}
         onOpen={openConnection}

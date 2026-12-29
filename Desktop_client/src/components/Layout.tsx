@@ -159,6 +159,7 @@ export function Layout({
   allowLocal,
   onRetry,
   onSignOut,
+  switchTo,
   onSwitchMode,
   onLocal,
   onOpen,
@@ -178,6 +179,8 @@ export function Layout({
   allowLocal: boolean;
   onRetry: () => void;
   onSignOut: () => void;
+  /** Name of the mode the header button opens. */
+  switchTo: string;
   /** This computer <-> the last server; nothing is signed out. */
   onSwitchMode: () => void;
   onLocal: () => void;
@@ -329,7 +332,7 @@ export function Layout({
           {allowLocal ? (
             <button onClick={onSwitchMode} className="virtua-button !h-8 text-xs px-3 border-virtua-accentSoft text-virtua-accent" title={switchTitle}>
               <Repeat2 className="mr-1.5 h-3.5 w-3.5" />
-              {usageMode === "local" ? "Cloud" : "Local"}
+              {switchTo}
             </button>
           ) : null}
           <div className="hidden items-center gap-2 rounded border border-virtua-border bg-virtua-shade/15 px-3 py-1.5 text-xs lg:flex">

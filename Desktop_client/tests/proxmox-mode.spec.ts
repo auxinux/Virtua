@@ -43,6 +43,9 @@ async function proxmoxDesktop(page: Page, { loggedIn = false } = {}) {
             if (path === "/nodes/pve1/qemu/100/snapshot" && method === "GET") return [{ name: "current", description: "You are here!" }, { name: "avant-maj", snaptime: 1_700_000_000 }];
             return "UPID:pve1:00000001";
           }
+          case "local_qemu_diagnostics": return { os: "linux", hostArch: "amd64", accelerator: "kvm", ready: true, qemuImg: { available: true }, qemuSystemArm64: { available: true }, qemuSystemAmd64: { available: true }, homebrew: { available: false } };
+          case "local_list_vms": case "local_list_containers": return [];
+          case "local_host_metrics": return { totalCores: 8, totalMemoryGib: 16, virtualizationCores: 6, virtualizationMemoryGib: 8, cpuUsage: 10, memoryUsage: 20, storageUsage: 30, computerName: "Test Host" };
           case "plugin:event|listen": return 1;
           default: return null;
         }
@@ -116,6 +119,22 @@ test("the detail page edits resources, grows a disk and takes snapshots", async 
     ["PUT", "/nodes/pve1/qemu/100/resize", { disk: "scsi0", size: "+10G" }],
     ["POST", "/nodes/pve1/qemu/100/snapshot", expect.objectContaining({ snapname: "propre" })],
   ]));
+});
+
+test("proxmox -> local -> proxmox: the session is restored once and never closed", async ({ page }) => {
+  await proxmoxDesktop(page, { loggedIn: true });
+  await page.goto("/");
+  await expect(page.getByText("web-01").first()).toBeVisible();
+  for (let i = 0; i < 2; i += 1) {
+    await page.getByRole("button", { name: "Local", exact: true }).click();
+    await expect(page.getByText("web-01")).toHaveCount(0);
+    await page.getByRole("button", { name: "Proxmox", exact: true }).click();
+    await expect(page.getByText("web-01").first()).toBeVisible({ timeout: 1000 });
+  }
+  const count = (cmd: string) => page.evaluate((cmd) => (window as any).testCalls.filter((c: any) => c.cmd === cmd).length, cmd);
+  expect(await count("pve_restore")).toBe(1);
+  expect(await count("pve_login")).toBe(0);
+  expect(await count("pve_logout")).toBe(0);
 });
 
 test("the mode chooser offers Proxmox VE", async ({ page }) => {
