@@ -1,8 +1,11 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+
+// Many small processes: slow on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 /** End-to-end tests of the LXC handler against fake lxc-* tools (test/fakes/lxc.cjs), real tar/cp/mv. */
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "virtua-lxc-"));

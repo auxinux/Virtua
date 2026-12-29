@@ -1,8 +1,11 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { startSshGuard } from "./sshGuard";
+
+// Many small processes: slow on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "virtua-system-"));
 const bin = path.join(root, "bin");

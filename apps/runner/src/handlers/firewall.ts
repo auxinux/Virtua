@@ -43,6 +43,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import * as net from "net";
 import { startSshGuard } from "./sshGuard";
+import { writeFileAtomic as writeFileDurable } from "./atomicFile";
 
 const execFileAsync = promisify(execFile);
 
@@ -829,11 +830,10 @@ async function commandExists(bin: string): Promise<boolean> {
   return (await tryRun("sh", ["-c", `command -v ${bin}`])) !== null;
 }
 
+/** Flushed to disk: an empty ruleset after a power cut would boot without a firewall. */
 async function writeFileAtomic(file: string, content: string, mode = 0o600) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, content, { mode });
-  await fs.rename(tmp, file);
+  await writeFileDurable(file, content, { mode });
 }
 
 async function nftLoad(script: string, checkOnly = false) {
@@ -990,7 +990,7 @@ async function ensureBootUnit(): Promise<void> {
   const want = buildBootUnit();
   const have = await fs.readFile(BOOT_UNIT_PATH, "utf8").catch(() => "");
   if (have !== want) {
-    await fs.writeFile(BOOT_UNIT_PATH, want, { mode: 0o644 });
+    await writeFileDurable(BOOT_UNIT_PATH, want, { mode: 0o644 });
     await tryRun("systemctl", ["daemon-reload"]);
   }
   if ((await tryRun("systemctl", ["is-enabled", BOOT_UNIT_NAME]))?.trim() !== "enabled") {

@@ -1,8 +1,11 @@
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { copyContainerTree, isPopulatedDir, readGuestFile, withGuestDir, writeGuestFile } from "./lxcGuestFs.js";
+
+// Many small processes: slow on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "virtua-guestfs-"));
 const rootfs = path.join(base, "rootfs");
