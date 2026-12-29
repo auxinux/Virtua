@@ -29,6 +29,13 @@ step()    { echo -e "\n${BOLD}${BLUE}== $*${NC}"; }
 VDM_PORT="${VDM_PORT:-8440}"
 VDM_DATA_DIR="/var/lib/auxinux-vdm"
 NODE_MAJOR=22
+# Same key and fingerprint as INSTALL/install.sh.
+NODESOURCE_GPG_URL="https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
+NODESOURCE_GPG_FINGERPRINT="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
+# In the container: the release is built in <dir>.new while the running one is
+# untouched, then renamed into place; <dir>.previous allows going back.
+VDM_APP_DIR="/opt/auxinux-vdm"
+VDM_SWITCHED=0
 SERVICE_USER="auxinux-vdm"
 PROJECT_VERSION="unknown"
 
@@ -93,7 +100,9 @@ REQUIRED_RELEASE_FILES=(
 )
 
 export DEBIAN_FRONTEND=noninteractive
-APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0)
+# Keep the administrator's conffiles: without a terminal dpkg fails on the
+# "keep or replace?" question and leaves the package half-configured.
+APT_GET=(apt-get -y -qq -o Dpkg::Use-Pty=0 -o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
 
 show_help() {
     cat <<'EOF'
@@ -221,6 +230,9 @@ parse_args() {
         esac
     done
 
+    if [[ ! "$VDM_PORT" =~ ^[0-9]{1,5}$ ]]; then
+        error "Invalid VDM_PORT '$VDM_PORT'"
+    fi
     if [[ -z "$LXC_NAME" ]]; then
         error "LXC name cannot be empty"
     fi
@@ -232,9 +244,27 @@ parse_args() {
 
 cleanup_tmp() {
     rm -f /tmp/vdm-install.err /tmp/vdm-install.out 2>/dev/null || true
+    [[ "$VDM_SWITCHED" == "1" ]] && rollback_vdm_release || true
     release_cluster_install_lock || true
 }
 trap cleanup_tmp EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+# The port VDM really listens on. /etc/auxinux-vdm.env overrides the unit, so a
+# port set there (443, say) is what the firewall must open and the health check
+# must probe: with 8440 an update closed the web UI, found VDM "unhealthy" and
+# stopped it. $1 = root filesystem ("" inside the container).
+adopt_configured_vdm_port() {
+    local root="$1" port
+    port="$(sed -n 's/^AUXINUX_VDM_PORT=["'"'"']\{0,1\}\([0-9]\{1,5\}\).*/\1/p' "${root}/etc/auxinux-vdm.env" 2>/dev/null | tail -1 || true)"
+    if [[ -z "$port" ]] && [[ "$MODE" != "install" && "$MODE" != "reset" ]]; then
+        port="$(sed -n 's/^Environment=AUXINUX_VDM_PORT=\([0-9]\{1,5\}\).*/\1/p' "${root}/etc/systemd/system/auxinux-vdm.service" 2>/dev/null | tail -1 || true)"
+    fi
+    [[ -n "$port" ]] && VDM_PORT="$port"
+    return 0
+}
 
 detect_project_version() {
     local version_file="$INSTALL_DIR/.auxinux-release-version"
@@ -463,6 +493,9 @@ host_iface_looks_dynamic() {
 }
 
 enforce_host_fixed_ip_policy() {
+    # The question (default "no") aborted every update of a VDM already in
+    # service on a DHCP host.
+    [[ "$MODE" == "install" || "$MODE" == "reset" ]] || return 0
     step "Validate host fixed IP policy"
 
     local iface host_ip gateway
@@ -737,6 +770,16 @@ create_or_reset_lxc() {
     if [[ "$MODE" == "reset" ]] && lxc_exists; then
         info "Reset mode: removing existing LXC '$LXC_NAME'"
         lxc-stop -P "$LXC_PATH_BASE" -n "$LXC_NAME" >/dev/null 2>&1 || true
+        # The only copy of the datacenter's users, nodes and history, and the key
+        # of its stored secrets: keep them on the host before destroying it.
+        local saved="/var/backups/auxinux-vdm/$(date +%Y%m%d-%H%M%S)"
+        if [[ -d "$LXC_ROOT_DIR/rootfs${VDM_DATA_DIR}" ]]; then
+            (umask 077; mkdir -p "$saved") \
+                && cp -a "$LXC_ROOT_DIR/rootfs${VDM_DATA_DIR}/." "$saved/" \
+                || error "Could not save the VDM data to ${saved}; nothing was removed"
+            cp -a "$LXC_ROOT_DIR/rootfs/etc/auxinux-vdm.env" "$saved/" 2>/dev/null || true
+            info "Previous VDM data saved in ${saved}"
+        fi
         lxc-destroy -P "$LXC_PATH_BASE" -n "$LXC_NAME" || true
     fi
 
@@ -836,9 +879,30 @@ write_lxc_resolver_config() {
     chmod 0644 "$resolv_file"
 }
 
+# Update/repair of a container in service: --lxc-ipv4 is not given again, so the
+# defaults ("dhcp") must never be written over its real configuration.
+keep_existing_lxc_network() {
+    local network_file="$1" address gateway
+    [[ "$MODE" == "update" || "$MODE" == "repair" ]] || return 1
+    address="$(sed -n 's/^lxc\.net\.0\.ipv4\.address[[:space:]]*=[[:space:]]*//p' "$LXC_ROOT_DIR/config" 2>/dev/null | tail -1 || true)"
+    gateway="$(sed -n 's/^lxc\.net\.0\.ipv4\.gateway[[:space:]]*=[[:space:]]*//p' "$LXC_ROOT_DIR/config" 2>/dev/null | tail -1 || true)"
+    if [[ -n "$address" && -n "$gateway" ]]; then
+        LXC_IPV4="$address"
+        LXC_GATEWAY="$gateway"
+        # A static container whose file says DHCP: left so by an earlier update.
+        if [[ ! -f "$network_file" ]] || grep -q '^DHCP=ipv4' "$network_file"; then
+            warn "Restoring the static address ${address} of the VDM container"
+            return 1
+        fi
+    fi
+    [[ -f "$network_file" ]] || return 1
+    info "Existing guest network configuration kept"
+}
+
 configure_lxc_guest_network() {
     step "Configure LXC guest network"
     local network_file="$LXC_ROOT_DIR/rootfs/etc/systemd/network/10-auxinux-vdm.network"
+    if keep_existing_lxc_network "$network_file"; then return 0; fi
     mkdir -p "$(dirname "$network_file")"
 
     if [[ "$LXC_IPV4" == "dhcp" ]]; then
@@ -899,6 +963,12 @@ wait_for_lxc_network() {
     step "Wait for LXC network and DNS"
     local tries=0
 
+    if [[ "$MODE" == "update" || "$MODE" == "repair" ]] && lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- bash -lc \
+        'ip -4 route show default | grep -q . && getent hosts deb.debian.org >/dev/null 2>&1'; then
+        success "LXC network works; not restarted"
+        return 0
+    fi
+
     # Ensure networkd is enabled even when resuming a container created by an
     # earlier failed installer run, then force the new configuration to load.
     lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- bash -lc '
@@ -937,7 +1007,7 @@ bootstrap_lxc_os() {
       apt_retry() {
         local attempt
         for attempt in 1 2 3; do
-          if apt-get -y -qq -o Dpkg::Use-Pty=0 "$@"; then return 0; fi
+          if apt-get -y -qq -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; then return 0; fi
           echo "APT operation failed (attempt ${attempt}/3); retrying in 5 seconds" >&2
           sleep 5
         done
@@ -979,12 +1049,17 @@ copy_release_to_lxc() {
       -C "$INSTALL_DIR" -cf - . \
       | lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- bash -lc '
           set -euo pipefail
-          rm -rf /opt/auxinux-vdm
-          mkdir -p /opt/auxinux-vdm
-          tar -C /opt/auxinux-vdm -xf -
+          # Cut between the two renames of an earlier update.
+          if [ ! -e /opt/auxinux-vdm ] && [ -d /opt/auxinux-vdm.previous ]; then
+            mv /opt/auxinux-vdm.previous /opt/auxinux-vdm
+            systemctl restart auxinux-vdm || true
+          fi
+          rm -rf /opt/auxinux-vdm.new
+          mkdir -p /opt/auxinux-vdm.new
+          tar -C /opt/auxinux-vdm.new -xf -
         '
 
-    success "Release copied to /opt/auxinux-vdm in LXC"
+    success "Release copied into the LXC (the running version is untouched)"
 }
 
 run_in_container_installer() {
@@ -1016,7 +1091,8 @@ run_in_container_installer() {
 
     lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- bash <<LXCEOF
       set -euo pipefail
-      cd /opt/auxinux-vdm
+      cd /opt/auxinux-vdm.new
+            export VDM_PORT="${VDM_PORT}"
             export AUXINUX_VDM_SESSION_SECRET="\$(printf '%s' '${env_session_b64}' | base64 -d)"
             export VDM_FIREWALL_ENABLED="\$(printf '%s' '${env_firewall_b64}' | base64 -d)"
             export BOOTSTRAP_APPLY="\$(printf '%s' '${env_bootstrap_apply_b64}' | base64 -d)"
@@ -1049,6 +1125,8 @@ show_host_completion_info() {
 
     local lxc_ip
     lxc_ip="$(lxc-info -P "$LXC_PATH_BASE" -n "$LXC_NAME" -iH 2>/dev/null | awk 'NF {print $1; exit}' || true)"
+
+    adopt_configured_vdm_port "$LXC_ROOT_DIR/rootfs"
 
     [[ -n "$lxc_ip" ]] || error "VDM LXC is running but has no detectable IP address"
     if ! lxc-attach -P "$LXC_PATH_BASE" -n "$LXC_NAME" -- systemctl is-active --quiet auxinux-vdm; then
@@ -1092,6 +1170,7 @@ show_vdm_status() {
     echo "Cluster mode : $(cluster_mode)"
     if lxc_exists; then
         local state lxc_ip health
+        adopt_configured_vdm_port "$LXC_ROOT_DIR/rootfs"
         state="$(lxc-info -P "$LXC_PATH_BASE" -n "$LXC_NAME" -sH 2>/dev/null || echo STOPPED)"
         lxc_ip="$(lxc-info -P "$LXC_PATH_BASE" -n "$LXC_NAME" -iH 2>/dev/null | awk 'NF {print $1; exit}' || true)"
         echo "Placement    : local node $(hostname -s)"
@@ -1416,6 +1495,27 @@ show_ha_status() {
 # In-container mode (VDM deployment)
 # ----------------------------------
 
+# Trust the NodeSource key only if it is the expected one, and alone in its file
+# (install_verified_apt_key in install.sh): its packages run as root.
+install_verified_nodesource_key() {
+    local keyring="$1" tmp_key fingerprints
+    tmp_key="$(mktemp)"
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "$NODESOURCE_GPG_URL" -o "$tmp_key"; then
+        rm -f "$tmp_key"
+        error "Unable to download the APT signing key from ${NODESOURCE_GPG_URL}"
+    fi
+    fingerprints="$(gpg --batch --with-colons --show-keys "$tmp_key" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')"
+    if [[ "$fingerprints" != "$NODESOURCE_GPG_FINGERPRINT" ]]; then
+        rm -f "$tmp_key"
+        error "APT signing key from ${NODESOURCE_GPG_URL} has fingerprint(s) [${fingerprints//$'\n'/ }], expected ${NODESOURCE_GPG_FINGERPRINT} only. Refusing to trust it."
+    fi
+    install -m 0755 -d "$(dirname "$keyring")"
+    gpg --batch --yes --dearmor -o "${keyring}.tmp" "$tmp_key"
+    chmod 0644 "${keyring}.tmp"
+    mv -f "${keyring}.tmp" "$keyring"
+    rm -f "$tmp_key"
+}
+
 setup_container_dependencies() {
     step "Install VDM dependencies inside container"
 
@@ -1424,8 +1524,7 @@ setup_container_dependencies() {
 
     if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
         info "Setting up Node.js ${NODE_MAJOR}.x repository"
-        mkdir -p /etc/apt/keyrings
-        curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+        install_verified_nodesource_key /etc/apt/keyrings/nodesource.gpg
         echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
         "${APT_GET[@]}" update
 
@@ -1508,6 +1607,60 @@ install_vdm_in_container() {
     find "$INSTALL_DIR" -type f -exec chmod g+r {} +
 
     success "VDM build complete"
+}
+
+# Online copy (SQLite backup API: main file and WAL together), before the new
+# version migrates the database. Five are kept.
+backup_vdm_database() {
+    local db="${VDM_DATA_DIR}/vdm.sqlite" dir="${VDM_DATA_DIR}/backups" target entry
+    local -a kept=()
+    [[ -f "$db" ]] || return 0
+    target="${dir}/vdm-$(date +%Y%m%d-%H%M%S).sqlite"
+    if ! (umask 077; mkdir -p "$dir" && sqlite3 "$db" ".timeout 15000" ".backup '${target}'") || [[ ! -s "$target" ]]; then
+        rm -f -- "$target"
+        error "The VDM database could not be backed up (disk full?); the running version was not touched"
+    fi
+    info "Database backed up: ${target}"
+    for entry in "$dir"/vdm-*.sqlite; do kept+=("$entry"); done
+    while (( ${#kept[@]} > 5 )); do
+        rm -f -- "${kept[0]}"
+        kept=("${kept[@]:1}")
+    done
+}
+
+# Put the freshly built release in place of the running one.
+activate_vdm_release() {
+    [[ "$INSTALL_DIR" == "${VDM_APP_DIR}.new" ]] || return 0
+    step "Switch to VDM ${PROJECT_VERSION}"
+    [[ -s "$INSTALL_DIR/apps/vdm/dist/server.js" ]] || error "The build did not produce the VDM server; the running version was not touched"
+    backup_vdm_database
+    cd /
+    rm -rf -- "${VDM_APP_DIR}.previous"
+    systemctl stop auxinux-vdm >/dev/null 2>&1 || true
+    VDM_SWITCHED=1
+    if [[ -e "$VDM_APP_DIR" ]]; then
+        mv -- "$VDM_APP_DIR" "${VDM_APP_DIR}.previous"
+    fi
+    mv -- "$INSTALL_DIR" "$VDM_APP_DIR"
+    INSTALL_DIR="$VDM_APP_DIR"
+    # The bootstrap script resolves its npm modules from the current directory.
+    cd "$INSTALL_DIR"
+}
+
+# The new release did not start (or the run was interrupted): back to the
+# previous one. VDM migrations only add tables and columns.
+rollback_vdm_release() {
+    VDM_SWITCHED=0
+    if [[ ! -d "${VDM_APP_DIR}.previous" ]]; then
+        systemctl start auxinux-vdm >/dev/null 2>&1 || true
+        return 0
+    fi
+    warn "Going back to the previous VDM version"
+    systemctl stop auxinux-vdm >/dev/null 2>&1 || true
+    rm -rf -- "$VDM_APP_DIR"
+    mv -- "${VDM_APP_DIR}.previous" "$VDM_APP_DIR"
+    systemctl reset-failed auxinux-vdm >/dev/null 2>&1 || true
+    systemctl start auxinux-vdm || warn "The previous version did not start either: journalctl -u auxinux-vdm"
 }
 
 apply_bootstrap_configuration_in_container() {
@@ -1686,7 +1839,7 @@ Environment=AUXINUX_VDM_PORT=${VDM_PORT}
 Environment=AUXINUX_VDM_DATA_DIR=${VDM_DATA_DIR}
 EnvironmentFile=-/etc/auxinux-vdm.env
 ExecStart=/usr/bin/node ${INSTALL_DIR}/apps/vdm/dist/server.js
-Restart=on-failure
+Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
@@ -1795,7 +1948,20 @@ configure_container_firewall() {
 
     step "Configure container firewall (nftables)"
 
-    cat > /etc/nftables.conf <<EOF
+    local conf="${NFTABLES_CONF:-/etc/nftables.conf}" ssh_ports
+    # Already admits the VDM port: a previous run, possibly completed by the
+    # administrator (other SSH port, reverse proxy...). Rewriting it at every
+    # update closed whatever they had opened.
+    if grep -Eq "^[^#]*dport[^#]*[^0-9]${VDM_PORT}[^0-9].*accept" "$conf" 2>/dev/null; then
+        info "Existing ${conf} kept (it already admits port ${VDM_PORT})"
+        systemctl enable --now nftables >/dev/null 2>&1 || warn "nftables could not be started"
+        return 0
+    fi
+    [[ -f "$conf" ]] && cp -a "$conf" "${conf}.bak"
+    ssh_ports="$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null | awk '$1 == "port" { print $2 }' | sort -un | paste -sd, - || true)"
+    ssh_ports="${ssh_ports:-22}"
+
+    cat > "$conf" <<EOF
 #!/usr/sbin/nft -f
 flush ruleset
 
@@ -1812,7 +1978,7 @@ table inet filter {
     ip6 nexthdr ipv6-icmp accept
 
     # SSH management
-    tcp dport 22 accept
+    tcp dport { ${ssh_ports} } accept
 
     # VDM web/API
     tcp dport ${VDM_PORT} accept
@@ -1833,7 +1999,7 @@ EOF
     systemctl enable nftables
     systemctl restart nftables
 
-    success "Firewall configured (allowed: 22, ${VDM_PORT})"
+    success "Firewall configured (allowed: SSH ${ssh_ports}, VDM ${VDM_PORT})"
 }
 
 start_container_vdm_service() {
@@ -1881,6 +2047,8 @@ start_container_vdm_service() {
         if systemctl is-active --quiet auxinux-vdm \
             && curl -sS --connect-timeout 1 --max-time 2 -o /dev/null "http://127.0.0.1:${VDM_PORT}/api/vdm/health"; then
             success "VDM service is running and answering on port ${VDM_PORT}"
+            VDM_SWITCHED=0
+            rm -rf -- "${VDM_APP_DIR}.previous"
             return 0
         fi
         tries=$((tries + 1))
@@ -1924,20 +2092,18 @@ show_container_completion_info() {
 
 run_inside_lxc_mode() {
     require_root
+    adopt_configured_vdm_port ""
     detect_project_version
     validate_release_sources
     setup_container_dependencies
     setup_container_user_and_dirs
     install_vdm_in_container
+    activate_vdm_release
     apply_bootstrap_configuration_in_container
     create_container_systemd_service
     configure_container_firewall
-
-    if [[ "$MODE" != "repair" ]]; then
-        start_container_vdm_service
-    else
-        warn "Repair mode: service restart skipped"
-    fi
+    # Also after -repair, which is precisely run when the service is down.
+    start_container_vdm_service
 
     show_container_completion_info
 }
