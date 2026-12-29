@@ -29,7 +29,7 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen bg-vdm-bg flex items-center justify-center">
+    <div className="min-h-screen bg-vdm-bg flex items-center justify-center p-4">
       <div className="w-full max-w-sm">
         {/* Logo */}
         <div className="text-center mb-8">
@@ -64,6 +64,10 @@ export default function Login() {
             <label className="vdm-label">Username</label>
             <input
               type="text"
+              aria-label="Username"
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
               className="vdm-input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -77,6 +81,8 @@ export default function Login() {
             <label className="vdm-label">Password</label>
             <input
               type="password"
+              aria-label="Password"
+              autoComplete="current-password"
               className="vdm-input"
               value={password}
               onChange={(e) => setPassword(e.target.value)}

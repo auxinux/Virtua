@@ -22,7 +22,8 @@ const RESOURCE_KEYS = [
   ["vdm-lxc"], ["vdm-docker"],
   ["vdm-vms-all"], ["vdm-lxc-all"], ["vdm-docker-all"],
   ["vdm-storage"], ["vdm-isos"], ["vdm-backups"],
-  ["vdm-nodes"],
+  ["vdm-nodes"], ["vdm-summary"],
+  ["vdm-tasks"], ["vdm-tasks-recent"],
 ];
 
 /**

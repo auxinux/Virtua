@@ -1,6 +1,6 @@
-import { Suspense, lazy, useEffect, useState } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
-import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { useSessionExpiry, useVdmAuth } from "@/hooks/useVdmAuth";
 import { Sidebar } from "@/components/Layout/Sidebar";
 import { TopBar } from "@/components/Layout/TopBar";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -31,23 +31,35 @@ function Spinner() {
 }
 
 function AppShell({ children }: { children: React.ReactNode }) {
+  const { pathname } = useLocation();
+  const [navOpen, setNavOpen] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const hideTimer = useRef<number>();
   useEffect(() => {
     const listener = (event: Event) => {
       setApiError((event as CustomEvent<string>).detail || "The operation failed");
-      window.setTimeout(() => setApiError(null), 8000);
+      // One timer: the one of an earlier message must not hide this one early.
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = window.setTimeout(() => setApiError(null), 12_000);
     };
     window.addEventListener("vdm-api-error", listener);
-    return () => window.removeEventListener("vdm-api-error", listener);
+    return () => { window.removeEventListener("vdm-api-error", listener); window.clearTimeout(hideTimer.current); };
   }, []);
+  // Following a link in the drawer leads to the page, not to the drawer again.
+  useEffect(() => setNavOpen(false), [pathname]);
   return (
-    <div className="flex h-screen overflow-hidden bg-vdm-bg">
-      <Sidebar />
+    <div className="vdm-screen flex overflow-hidden bg-vdm-bg">
+      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} />
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
-        <TopBar />
-        {apiError && <div className="mx-4 mt-3 rounded-lg border border-vdm-danger/40 bg-vdm-danger/10 px-3 py-2 text-sm text-vdm-danger">{apiError}</div>}
-        <main className="flex-1 overflow-auto p-4">
-          {children}
+        <TopBar onOpenNav={() => setNavOpen(true)} />
+        {apiError && (
+          <div role="alert" className="mx-3 sm:mx-4 mt-3 flex items-start gap-3 rounded-lg border border-vdm-danger/40 bg-vdm-danger/10 px-3 py-2 text-sm text-vdm-danger">
+            <span className="flex-1 min-w-0 break-words max-h-32 overflow-y-auto">{apiError}</span>
+            <button type="button" className="flex-shrink-0 underline" onClick={() => setApiError(null)}>Dismiss</button>
+          </div>
+        )}
+        <main className="flex-1 overflow-auto p-3 sm:p-4">
+          <ErrorBoundary resetKey={pathname}>{children}</ErrorBoundary>
         </main>
       </div>
     </div>
@@ -55,12 +67,25 @@ function AppShell({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  const { isAuthenticated, isLoading, user } = useVdmAuth();
+  const { isAuthenticated, isLoading, unreachable, retry, user } = useVdmAuth();
+  useSessionExpiry();
 
   if (isLoading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-vdm-bg">
+      <div className="flex items-center justify-center vdm-screen bg-vdm-bg">
         <div className="w-8 h-8 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (unreachable) {
+    return (
+      <div className="vdm-screen flex items-center justify-center bg-vdm-bg p-4">
+        <div className="vdm-card max-w-md p-6 space-y-3 text-center">
+          <h1 className="text-base font-semibold text-vdm-text">The VDM does not answer</h1>
+          <p className="text-sm text-vdm-textMuted break-words">{unreachable}</p>
+          <button className="vdm-btn-primary" onClick={retry}>Try again</button>
+        </div>
       </div>
     );
   }
@@ -74,12 +99,11 @@ export default function App() {
   }
 
   if (window.location.pathname === "/console" && !user?.mustChangePassword) {
-    return <Suspense fallback={<Spinner />}><ConsoleWindowPage /></Suspense>;
+    return <ErrorBoundary><Suspense fallback={<Spinner />}><ConsoleWindowPage /></Suspense></ErrorBoundary>;
   }
 
   return (
     <AppShell>
-      <ErrorBoundary>
       <Suspense fallback={<Spinner />}>
         {user?.mustChangePassword ? <Routes>
           <Route path="/settings" element={<SettingsPage />} />
@@ -105,7 +129,6 @@ export default function App() {
           <Route path="*" element={<Navigate to={user?.mustChangePassword ? "/settings" : "/dashboard"} replace />} />
         </Routes>}
       </Suspense>
-      </ErrorBoundary>
     </AppShell>
   );
 }
