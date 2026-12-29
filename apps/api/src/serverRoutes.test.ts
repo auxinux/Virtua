@@ -237,6 +237,34 @@ describe("library uploads", () => {
   });
 });
 
+describe("Docker volumes of a user", () => {
+  const run = (client: Client, name: string, hostPath: string, storagePool = "local") =>
+    client.request("POST", "/api/docker/containers", { name, image: "nginx", storagePool, volumes: [{ hostPath, containerPath: "/data", mode: "rw" }] });
+
+  it("stay in directories nobody else owns", async () => {
+    let next = 0;
+    handlers.set("docker_run", () => ({ ok: true, id: `${"0123456789ab".repeat(5)}${String(next += 1).padStart(4, "0")}` }));
+    limits(alice.id, { allow_docker_create: 1, allow_docker_delete: 1 });
+    limits(bob.id, { allow_docker_create: 1 });
+
+    const created = await run(alice, "web", "data");
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    expect(sent("docker_run")[0].params).toMatchObject({ volumes: [{ hostPath: path.join(pool, "docker/web/data") }] });
+
+    expect((await run(bob, "spy", "docker/web/data")).status).toBe(403);
+    expect((await run(bob, "spy", path.join(pool, "docker/web"))).status).toBe(403);
+    expect((await run(bob, "spy", path.join(pool, "docker"))).status).toBe(403);
+    expect((await run(bob, "web-", "data")).status).toBe(403);
+    expect(sent("docker_run")).toHaveLength(1);
+
+    // The data outlives the container: the freed name does not give it away.
+    const { container_id } = db.prepare("SELECT container_id FROM docker_containers WHERE container_name = 'web'").get() as { container_id: string };
+    expect((await alice.request("DELETE", `/api/docker/containers/${container_id}`)).status).toBe(200);
+    expect((await run(bob, "web", "data")).status).toBe(403);
+    expect((await run(alice, "web", "data")).status).toBe(200);
+  });
+});
+
 describe("storage quota on disks", () => {
   it("counts attached and enlarged disks", async () => {
     limits(alice.id, { allow_vm_modify: 1, max_storage_gb: 20 });

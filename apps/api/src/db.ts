@@ -503,6 +503,24 @@ function migrate(db: Database.Database) {
   if (!lxcColumnNames.has("display_name")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN display_name TEXT");
   }
+  // Data of a deleted or renamed container stays in <pool>/docker/<name>: keep
+  // who it belonged to, so another user cannot take the free name and read it.
+  // Triggers, because containers leave this table from several places.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS docker_volume_owners (
+      segment TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TRIGGER IF NOT EXISTS docker_volume_owner_deleted AFTER DELETE ON docker_containers
+    WHEN OLD.user_id IS NOT NULL BEGIN
+      INSERT OR REPLACE INTO docker_volume_owners (segment, user_id) VALUES (rtrim(OLD.container_name, '-'), OLD.user_id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS docker_volume_owner_renamed AFTER UPDATE OF container_name ON docker_containers
+    WHEN OLD.user_id IS NOT NULL AND OLD.container_name <> NEW.container_name BEGIN
+      INSERT OR REPLACE INTO docker_volume_owners (segment, user_id) VALUES (rtrim(OLD.container_name, '-'), OLD.user_id);
+    END;
+  `);
   if (!lxcColumnNames.has("disk_gb")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN disk_gb INTEGER");
   }

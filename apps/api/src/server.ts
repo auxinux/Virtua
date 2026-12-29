@@ -31,6 +31,7 @@ import {
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { mapLimit } from "./concurrency.js";
+import { dockerVolumeViolation } from "./dockerVolumes.js";
 import { callRunner, callRunnerFresh, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
 import { desktopVmCreateInput, registerDesktopApi, revokeDesktopDevicesOfUser, type DesktopResourceRow } from "./desktop.js";
@@ -49,6 +50,7 @@ import {
   curlResolveArg,
   dockerIdSqlMatch,
   dockerIdSqlParams,
+  dockerIdsMatch,
   dockerSpecViolation,
   isSafeSnapshotRef,
   lockTargetFromRoute,
@@ -901,6 +903,58 @@ async function assertDockerSpecAllowed(role: string | undefined, spec: { privile
     .filter((volume) => path.isAbsolute(volume.hostPath.trim()))
     .map(async (volume) => ({ hostPath: await realpathOfExistingPrefix(volume.hostPath.trim()) })));
   const violation = dockerSpecViolation({ ...spec, volumes }, roots);
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
+}
+
+/**
+ * 403 when a non-admin's new bind mounts reach another container's data (see
+ * dockerVolumes.ts). `current` is the container being recreated: what it
+ * already mounts stays allowed.
+ */
+async function assertDockerVolumesOwned(
+  actor: { userId: number; role: string },
+  volumes: Array<{ hostPath: string }>,
+  options: { local: boolean; current?: { id: string; name: string; sources: string[] } },
+) {
+  if (actor.role === "ADMIN") return;
+  const already = new Set(await Promise.all((options.current?.sources ?? []).map(realpathOfExistingPrefix)));
+  const hostPaths = (await Promise.all(volumes
+    .filter((volume) => path.isAbsolute(volume.hostPath.trim()))
+    .map((volume) => realpathOfExistingPrefix(volume.hostPath.trim()))))
+    .filter((hostPath) => !already.has(hostPath));
+  if (hostPaths.length === 0) return;
+
+  const others = (db.prepare("SELECT container_id FROM docker_containers WHERE user_id = ? AND (node_name IS NULL OR node_name = ?)")
+    .all(actor.userId, getLocalNodeName()) as Array<{ container_id: string }>)
+    .filter((row) => !options.current || !dockerIdsMatch(row.container_id, options.current.id));
+  const mounted = (await mapLimit(options.local ? others : [], 6, async (row) => {
+    const details = await callRunner<{ mounts?: Array<{ type?: string; source?: string }> }>("docker_inspect", { id: row.container_id }).catch(() => null);
+    return Promise.all((details?.mounts ?? []).filter((mount) => mount.type === "bind" && mount.source).map((mount) => realpathOfExistingPrefix(mount.source!)));
+  })).flat();
+
+  const ownSegment = options.current ? sanitizeDockerStoragePathSegment(options.current.name) : undefined;
+  const violation = dockerVolumeViolation({
+    userId: actor.userId,
+    hostPaths,
+    roots: await dockerBindRootsForUsers(),
+    ownerOf: (segment) => {
+      if (segment === ownSegment) return actor.userId;
+      // rtrim: sanitizeDockerStoragePathSegment() maps "web-" and "web" to the same directory.
+      const live = db.prepare("SELECT user_id FROM docker_containers WHERE rtrim(container_name, '-') = ?").all(segment) as Array<{ user_id: number | null }>;
+      if (live.length > 0) return live.every((row) => row.user_id === actor.userId) ? actor.userId : null;
+      return (db.prepare("SELECT user_id FROM docker_volume_owners WHERE segment = ?").get(segment) as { user_id: number } | undefined)?.user_id;
+    },
+    // On another node only the recorded owner is known.
+    hasData: (volumeRoot, segment) => {
+      if (!options.local) return false;
+      try {
+        return fs.readdirSync(path.join(volumeRoot, segment)).length > 0;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ENOENT";
+      }
+    },
+    mounted: [...mounted, ...already],
+  });
   if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
 }
 
@@ -9478,6 +9532,16 @@ app.post("/api/docker/containers", async (req, reply) => {
   // Non-admins: relative volumes confined to <pool>/docker/, then the final
   // (resolved) spec is checked before anything runs.
   const requested = req.session.role === "ADMIN" ? parsed.data : confineDockerVolumesForUser(parsed.data);
+  if (req.session.role !== "ADMIN") {
+    // Before prepareDockerRunPayload() creates the directories.
+    const poolPath = requested.storagePool?.trim() ? resolveManagedStoragePool(requested.storagePool.trim())?.path : undefined;
+    const planned = (requested.volumes ?? []).map((volume) => {
+      const hostPath = volume.hostPath.trim();
+      return { hostPath: poolPath && hostPath && !path.isAbsolute(hostPath) ? path.join(poolPath, hostPath) : hostPath };
+    });
+    await assertDockerSpecAllowed(req.session.role, { ...requested, volumes: planned });
+    await assertDockerVolumesOwned({ userId: req.session.userId!, role: req.session.role! }, planned, { local: !!targetNode.isLocal });
+  }
   const localPayload = targetNode.isLocal ? await prepareDockerRunPayload(requested) : undefined;
   await assertDockerSpecAllowed(req.session.role, localPayload ?? requested);
 
@@ -9570,11 +9634,17 @@ app.put("/api/docker/containers/:id/recreate", async (req, reply) => {
     // container (or one with host mounts) with a new image or command.
     const current = (node && !node.isLocal
       ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/details`)
-      : await callRunner("docker_inspect", { id })) as { privileged?: boolean; networks?: string[]; mounts?: Array<{ type?: string; source?: string }> };
+      : await callRunner("docker_inspect", { id })) as { name?: string; privileged?: boolean; networks?: string[]; mounts?: Array<{ type?: string; source?: string }> };
+    const sources = (current.mounts ?? []).filter((m) => m.type === "bind" && m.source).map((m) => m.source!);
     await assertDockerSpecAllowed(req.session.role, {
       privileged: parsed.data.privileged ?? current.privileged,
       network: parsed.data.network !== undefined ? parsed.data.network : current.networks?.[0],
-      volumes: parsed.data.volumes ?? (current.mounts ?? []).filter((m) => m.type === "bind" && m.source).map((m) => ({ hostPath: m.source! })),
+      volumes: parsed.data.volumes ?? sources.map((hostPath) => ({ hostPath })),
+    });
+    const recorded = db.prepare(`SELECT container_name FROM docker_containers WHERE ${dockerIdSqlMatch("container_id")} ORDER BY length(container_id) DESC LIMIT 1`).get(dockerIdSqlParams(id)) as { container_name: string } | undefined;
+    await assertDockerVolumesOwned({ userId: req.session.userId!, role: req.session.role! }, parsed.data.volumes ?? [], {
+      local: !node || !!node.isLocal,
+      current: { id, name: recorded?.container_name ?? id, sources },
     });
   }
   const ip = getClientIp(req);
