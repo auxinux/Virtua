@@ -1,21 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 
+/** Settings of this installation, plus the single session slot of 0.7. */
 const ENDPOINT_KEY = "auxinux:virtua:endpoint";
 const DEVICE_NAME_KEY = "auxinux:virtua:device-name";
 const INSTALLATION_ID_KEY = "auxinux:virtua:installation-id";
 const WEB_REFRESH_KEY = "auxinux:virtua:refresh-token:fallback";
 
-const isTauri = () => "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
+export const isTauri = () => "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
 
 type DesktopSettingKey = "endpoint" | "deviceName" | "installationId";
 
 async function loadNativeSetting(key: DesktopSettingKey) {
   if (!isTauri()) return null;
-  try {
-    return await invoke<string | null>("load_desktop_setting", { key });
-  } catch {
-    return null;
-  }
+  return invoke<string | null>("load_desktop_setting", { key }).catch(() => null);
 }
 
 async function saveNativeSetting(key: DesktopSettingKey, value: string) {
@@ -23,40 +20,7 @@ async function saveNativeSetting(key: DesktopSettingKey, value: string) {
   await invoke("save_desktop_setting", { key, value }).catch(() => undefined);
 }
 
-async function clearNativeSetting(key: DesktopSettingKey) {
-  if (!isTauri()) return;
-  await invoke("clear_desktop_setting", { key }).catch(() => undefined);
-}
-
 export const secureStore = {
-  getEndpoint() {
-    return window.localStorage.getItem(ENDPOINT_KEY) ?? "";
-  },
-
-  async getEndpointAsync() {
-    const nativeValue = await loadNativeSetting("endpoint");
-    if (nativeValue) {
-      window.localStorage.setItem(ENDPOINT_KEY, nativeValue);
-      return nativeValue;
-    }
-    return this.getEndpoint();
-  },
-
-  setEndpoint(endpoint: string) {
-    window.localStorage.setItem(ENDPOINT_KEY, endpoint);
-    void saveNativeSetting("endpoint", endpoint);
-  },
-
-  async setEndpointAsync(endpoint: string) {
-    window.localStorage.setItem(ENDPOINT_KEY, endpoint);
-    await saveNativeSetting("endpoint", endpoint);
-  },
-
-  clearEndpoint() {
-    window.localStorage.removeItem(ENDPOINT_KEY);
-    void clearNativeSetting("endpoint");
-  },
-
   getDeviceName() {
     return window.localStorage.getItem(DEVICE_NAME_KEY) ?? `AuxiNux Desktop ${navigator.platform || "Client"}`;
   },
@@ -75,65 +39,29 @@ export const secureStore = {
     void saveNativeSetting("deviceName", deviceName);
   },
 
-  async setDeviceNameAsync(deviceName: string) {
-    window.localStorage.setItem(DEVICE_NAME_KEY, deviceName);
-    await saveNativeSetting("deviceName", deviceName);
-  },
-
-  getInstallationId() {
-    const existing = window.localStorage.getItem(INSTALLATION_ID_KEY);
-    if (existing) return existing;
-    const nextId = globalThis.crypto?.randomUUID?.() ?? `desktop-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    window.localStorage.setItem(INSTALLATION_ID_KEY, nextId);
-    void saveNativeSetting("installationId", nextId);
-    return nextId;
-  },
-
   async getInstallationIdAsync() {
     const nativeValue = await loadNativeSetting("installationId");
-    if (nativeValue) {
-      window.localStorage.setItem(INSTALLATION_ID_KEY, nativeValue);
-      return nativeValue;
-    }
-    return this.getInstallationId();
+    const known = nativeValue || window.localStorage.getItem(INSTALLATION_ID_KEY);
+    const id = known || (globalThis.crypto?.randomUUID?.() ?? `desktop-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    window.localStorage.setItem(INSTALLATION_ID_KEY, id);
+    if (id !== nativeValue) await saveNativeSetting("installationId", id);
+    return id;
   },
 
-  async setInstallationIdAsync(installationId: string) {
-    window.localStorage.setItem(INSTALLATION_ID_KEY, installationId);
-    await saveNativeSetting("installationId", installationId);
+  /** The server and refresh token saved by 0.7 and earlier, if any. */
+  async legacySession(): Promise<{ endpoint: string; token: string } | null> {
+    const endpoint = (await loadNativeSetting("endpoint")) || window.localStorage.getItem(ENDPOINT_KEY);
+    if (!endpoint) return null;
+    const token = (isTauri() ? await invoke<string | null>("load_refresh_token").catch(() => null) : null)
+      || window.localStorage.getItem(WEB_REFRESH_KEY);
+    return token ? { endpoint, token } : null;
   },
 
-  async getRefreshToken() {
-    if (isTauri()) {
-      try {
-        return await invoke<string | null>("load_refresh_token") ?? window.localStorage.getItem(WEB_REFRESH_KEY);
-      } catch {
-        return window.localStorage.getItem(WEB_REFRESH_KEY);
-      }
-    }
-    return window.localStorage.getItem(WEB_REFRESH_KEY);
-  },
-
-  async setRefreshToken(token: string) {
-    if (isTauri()) {
-      try {
-        await invoke("save_refresh_token", { token });
-        window.localStorage.removeItem(WEB_REFRESH_KEY);
-      } catch (error) {
-        // Development/debug builds may not always have Keychain access yet.
-        window.localStorage.setItem(WEB_REFRESH_KEY, token);
-      }
-    } else {
-      window.localStorage.setItem(WEB_REFRESH_KEY, token);
-    }
-  },
-
-  async clearRefreshToken() {
-    if (isTauri()) {
-      await invoke("clear_refresh_token").catch(() => undefined);
-      window.localStorage.removeItem(WEB_REFRESH_KEY);
-      return;
-    }
+  async clearLegacySession() {
     window.localStorage.removeItem(WEB_REFRESH_KEY);
+    window.localStorage.removeItem(ENDPOINT_KEY);
+    if (!isTauri()) return;
+    await invoke("clear_refresh_token").catch(() => undefined);
+    await invoke("clear_desktop_setting", { key: "endpoint" }).catch(() => undefined);
   },
 };

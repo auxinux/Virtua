@@ -4,6 +4,10 @@ import { AboutPanel } from "@/components/AboutPanel";
 import { AppearancePanel } from "@/components/AppearancePanel";
 import { StatusBadge } from "@/components/StatusBadge";
 import { virtuaClient } from "@/api/virtuaClient";
+import { SavedConnections } from "@/components/SavedConnections";
+import type { SavedConnection } from "@/api/connections";
+import { useLanguage } from "@/i18n";
+import { useLastSync } from "@/inventory";
 import type { VirtuaConnection } from "@/types";
 
 const serverKinds = {
@@ -23,7 +27,14 @@ function formatMoment(value?: string) {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }
 
-export function SettingsPage({ connection }: { connection: VirtuaConnection | null }) {
+export function SettingsPage({ connection, currentId, onOpen, onForget }: {
+  connection: VirtuaConnection | null;
+  currentId: string | null;
+  onOpen: (connection: SavedConnection) => void;
+  onForget: (connection: SavedConnection) => void;
+}) {
+  const { t } = useLanguage();
+  const lastSync = useLastSync();
   const [deviceName, setDeviceName] = useState(connection?.deviceName ?? "");
   const [saved, setSaved] = useState(false);
 
@@ -42,7 +53,7 @@ export function SettingsPage({ connection }: { connection: VirtuaConnection | nu
     ["Utilisateur", connection?.username || "—"],
     ["Rôle", connection?.role === "ADMIN" ? "Administrateur" : connection?.role === "USER" ? "Utilisateur" : "—"],
     ["Appareil enregistré", connection?.name || "—"],
-    ["Dernière synchronisation", formatMoment(connection?.lastSync)],
+    ["Dernière synchronisation", formatMoment(lastSync)],
   ];
 
   const saveDeviceName = () => {
@@ -116,6 +127,10 @@ export function SettingsPage({ connection }: { connection: VirtuaConnection | nu
 
         <aside className="space-y-3">
           <div className="rounded border border-virtua-border bg-virtua-panel p-4">
+            <SavedConnections currentId={currentId} onOpen={onOpen} onForget={onForget} />
+            <p className="mt-3 text-xs leading-5 text-virtua-muted">{t("conn.manage")}</p>
+          </div>
+          <div className="rounded border border-virtua-border bg-virtua-panel p-4">
             <div className="mb-3 flex items-center gap-2">
               <ServerCog className="h-4 w-4 text-virtua-accent" />
               <p className="text-sm font-medium">Etat</p>
@@ -123,8 +138,8 @@ export function SettingsPage({ connection }: { connection: VirtuaConnection | nu
             <StatusBadge status={connection?.status ?? "offline"} />
             <p className="mt-3 flex items-center gap-2 text-xs leading-5 text-virtua-muted">
               <RefreshCw className="h-3.5 w-3.5 shrink-0" />
-              L'inventaire est rafraîchi automatiquement toutes les 3 secondes tant que la fenêtre
-              est visible.
+              L'inventaire est rafraîchi toutes les 2 secondes pendant une opération, toutes les 6 à
+              12 secondes sinon, et plus du tout quand la fenêtre est cachée.
             </p>
           </div>
           <div className="rounded border border-virtua-border bg-virtua-panel p-4">

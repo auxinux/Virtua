@@ -4,6 +4,8 @@
  * which pins the server's self-signed certificate and keeps the credentials.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { connections } from "@/api/connections";
+import { AuthRequiredError, UnreachableError, errorText } from "@/api/errors";
 import type {
   ConsoleMode,
   DesktopConsoleTicketResponse,
@@ -29,6 +31,8 @@ export interface PveSessionInfo {
   auth: "ticket" | "token";
   version: string;
   release: string;
+  /** The keyring holds what reopens this session after a restart. */
+  kept?: boolean;
 }
 
 export interface PveLoginInput {
@@ -41,18 +45,24 @@ export interface PveLoginInput {
   remember?: boolean;
 }
 
-/** Non-secret connection details kept between runs (the token secret lives in the keyring). */
-interface SavedProfile {
-  base: string;
-  fingerprint: string;
-  username: string;
-  tokenId?: string;
-}
-
-const profileKey = "auxinux-virtua-desktop-proxmox";
-
 /** Raised by Rust when the certificate is not the pinned one. */
 export const CERT_CHANGED = "PVE_CERT_CHANGED:";
+
+/** Raised by Rust when the stored credentials no longer open a session. */
+const AUTH_REQUIRED = "PVE_AUTH_REQUIRED:";
+
+/** The reason of a refused call, without the prefix meant for the app. */
+export function proxmoxErrorText(error: unknown) {
+  return errorText(error).replace(AUTH_REQUIRED, "").trim();
+}
+
+/** Rust rejects with plain strings: give each its meaning for the session. */
+function classify(error: unknown): Error {
+  const text = errorText(error);
+  if (text.includes(AUTH_REQUIRED) || text.includes(CERT_CHANGED)) return new AuthRequiredError(text.replace(AUTH_REQUIRED, "").trim());
+  if (/ne répond pas|Connexion impossible|Trousseau du système|error (sending|decoding)|Proxmox \((429|5\d\d)\)/i.test(text)) return new UnreachableError(text);
+  return new Error(text);
+}
 
 export function changedFingerprint(error: unknown): string | null {
   const text = error instanceof Error ? error.message : String(error ?? "");
@@ -179,16 +189,29 @@ const powerPath: Record<PowerAction, string> = {
   restart: "reboot",
 };
 
-let cachedRows: PveClusterRow[] = [];
-let sessionInfo: PveSessionInfo | null = null;
+/** Sessions opened in Rust, and the last inventory of each server. */
+interface OpenServer {
+  info: PveSessionInfo;
+  rows: PveClusterRow[];
+  tasks: VirtuaTask[];
+}
 
-function api<T = unknown>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, params?: Record<string, unknown>) {
-  return invoke<T>("pve_api", { method, path, params: params ?? null });
+const servers = new Map<string, OpenServer>();
+let currentId: string | null = null;
+
+function rows() {
+  return (currentId && servers.get(currentId)?.rows) || [];
+}
+
+function api<T = unknown>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, params?: Record<string, unknown>, connection = currentId) {
+  return invoke<T>("pve_api", { connection, method, path, params: params ?? null }).catch((error) => {
+    throw classify(error);
+  });
 }
 
 function guestRow(id: string): PveClusterRow {
   const vmid = vmidOf(id);
-  const row = cachedRows.find((r) => r.vmid === vmid && (r.type === "qemu" || r.type === "lxc"));
+  const row = rows().find((r) => r.vmid === vmid && (r.type === "qemu" || r.type === "lxc"));
   if (!row?.node) throw new Error(`Machine ${vmid} introuvable sur le serveur Proxmox (actualisez).`);
   return row;
 }
@@ -198,95 +221,103 @@ function guestPath(id: string) {
   return { node: row.node!, type: row.type as PveKind, vmid: row.vmid!, base: `/nodes/${row.node}/${row.type}/${row.vmid}` };
 }
 
-export const proxmoxProfile = {
-  get(): SavedProfile | null {
-    try {
-      const raw = localStorage.getItem(profileKey);
-      return raw ? (JSON.parse(raw) as SavedProfile) : null;
-    } catch {
-      return null;
-    }
-  },
-  set(profile: SavedProfile) {
-    localStorage.setItem(profileKey, JSON.stringify(profile));
-  },
-  clear() {
-    localStorage.removeItem(profileKey);
-  },
-};
-
 export const proxmoxClient = {
+  use(connectionId: string | null) {
+    currentId = connectionId;
+  },
+
   probe(url: string) {
     return invoke<PveProbe>("pve_probe", { url });
   },
 
+  /** Returns the saved connection's id. Secrets stay in Rust. */
   async login(input: PveLoginInput) {
-    const info = await invoke<PveSessionInfo>("pve_login", { input });
-    sessionInfo = info;
-    proxmoxProfile.set({
-      base: info.base,
+    const username = input.username.trim();
+    const known = connections.find("proxmox", input.url, username);
+    const id = known?.id ?? crypto.randomUUID();
+    const info = await invoke<PveSessionInfo>("pve_login", { input: { ...input, connection: id } });
+    const tokenId = input.tokenId?.trim() || undefined;
+    const saved = connections.upsert({
+      id,
+      kind: "proxmox",
+      endpoint: info.base,
+      username,
       fingerprint: info.fingerprint,
-      username: input.username.trim(),
-      tokenId: input.tokenId?.trim() && input.remember ? input.tokenId.trim() : undefined,
+      tokenId,
+      signedIn: true,
     });
-    return info;
+    servers.set(saved.id, { info, rows: [], tasks: [] });
+    return { id: saved.id, kept: info.kept !== false };
   },
 
-  /** Reconnect at start-up — only an API token kept in the keyring allows it. */
-  async restore(): Promise<PveSessionInfo | null> {
-    const profile = proxmoxProfile.get();
-    if (!profile?.tokenId) return null;
+  /** Reopen a saved server without asking anything; instant once open. */
+  async open(connectionId: string) {
+    const known = servers.get(connectionId);
+    if (known) return known;
+    const saved = connections.get(connectionId);
+    if (!saved) throw new AuthRequiredError("Cette connexion n'existe plus.");
     const info = await invoke<PveSessionInfo | null>("pve_restore", {
-      input: { url: profile.base, fingerprint: profile.fingerprint, username: profile.username, tokenId: profile.tokenId },
+      input: {
+        connection: saved.id,
+        url: saved.endpoint,
+        fingerprint: saved.fingerprint ?? "",
+        username: saved.username,
+        tokenId: saved.tokenId ?? null,
+        legacy: Boolean(saved.legacyToken),
+      },
+    }).catch((error) => {
+      throw classify(error);
     });
-    sessionInfo = info;
-    return info;
+    if (!info) throw new AuthRequiredError("Entrez vos identifiants Proxmox pour rouvrir la session.");
+    const opened: OpenServer = { info, rows: [], tasks: [] };
+    servers.set(connectionId, opened);
+    connections.patch(connectionId, { signedIn: true, legacyToken: undefined });
+    return opened;
   },
 
-  /** Sign out and drop the keyring token; the address and trusted certificate stay. */
-  async logout() {
-    sessionInfo = null;
-    cachedRows = [];
-    await invoke("pve_logout", { forget: true });
-    const profile = proxmoxProfile.get();
-    if (profile) proxmoxProfile.set({ base: profile.base, fingerprint: profile.fingerprint, username: profile.username });
+  /** The credentials no longer work: the card asks for them again. */
+  async close(connectionId: string) {
+    servers.delete(connectionId);
+    connections.patch(connectionId, { signedIn: false });
+    await invoke("pve_logout", { connection: connectionId, forget: false }).catch(() => undefined);
   },
 
-  session() {
-    return sessionInfo;
+  /** Sign out and drop the keyring secret; address and certificate stay. */
+  async signOut(connectionId: string) {
+    servers.delete(connectionId);
+    connections.patch(connectionId, { signedIn: false });
+    await invoke("pve_logout", { connection: connectionId, forget: true });
   },
 
-  getUser(): VirtuaUser {
-    const username = sessionInfo?.username ?? proxmoxProfile.get()?.username ?? "proxmox";
-    return { username, displayName: username, role: "ADMIN", canCreate: { vm: true, lxc: true, docker: false } };
-  },
-
-  getConnection(): VirtuaConnection {
-    const info = sessionInfo;
-    return {
-      id: "proxmox",
-      name: info ? `Proxmox VE ${info.version}` : "Proxmox VE",
-      endpoint: info?.base ?? proxmoxProfile.get()?.base ?? "",
-      status: info ? "connected" : "offline",
-      username: info?.username ?? "",
-      lastSync: new Date().toISOString(),
-    };
-  },
-
-  async inventory(): Promise<{ resources: VirtuaResource[]; nodes: VirtuaNode[] }> {
-    const rows = await api<PveClusterRow[]>("GET", "/cluster/resources");
-    cachedRows = rows;
-    const resources = rows
+  /** Inventory, tasks and session of the server on screen. */
+  async load({ withTasks = true }: { withTasks?: boolean } = {}) {
+    const id = currentId;
+    if (!id) throw new AuthRequiredError("Aucun serveur Proxmox sélectionné.");
+    const server = await this.open(id);
+    const [nextRows, tasks] = await Promise.all([
+      api<PveClusterRow[]>("GET", "/cluster/resources", undefined, id),
+      withTasks ? api<Array<Parameters<typeof mapTask>[0]>>("GET", "/cluster/tasks", undefined, id).then((found) => found.slice(0, 50).map(mapTask), () => null) : null,
+    ]);
+    server.rows = nextRows;
+    if (tasks) server.tasks = tasks;
+    const resources = nextRows
       .filter((r) => (r.type === "qemu" || r.type === "lxc") && typeof r.vmid === "number")
       .map(mapGuest)
       .sort((a, b) => (a.proxmox!.vmid - b.proxmox!.vmid));
-    const nodes = rows.filter((r) => r.type === "node").map((r) => mapNode(r, resources));
-    return { resources, nodes };
+    const { info } = server;
+    const user: VirtuaUser = { username: info.username, displayName: info.username, role: "ADMIN", canCreate: { vm: true, lxc: true, docker: false } };
+    const connection: VirtuaConnection = {
+      id: "proxmox",
+      name: `Proxmox VE ${info.version}`,
+      endpoint: info.base,
+      status: "connected",
+      username: info.username,
+    };
+    return { user, connection, resources, nodes: nextRows.filter((r) => r.type === "node").map((r) => mapNode(r, resources)), tasks: server.tasks };
   },
 
-  async listTasks(): Promise<VirtuaTask[]> {
-    const rows = await api<Array<Parameters<typeof mapTask>[0]>>("GET", "/cluster/tasks");
-    return rows.slice(0, 50).map(mapTask);
+  knownTasks() {
+    return (currentId && servers.get(currentId)?.tasks) || [];
   },
 
   runAction(id: string, action: PowerAction) {
@@ -298,10 +329,13 @@ export const proxmoxClient = {
     if (mode === "spice") throw new Error("SPICE passe par le proxy de Proxmox : console VNC utilisée.");
     const guest = guestPath(resource.id);
     const console = await invoke<{ url: string; password?: string | null }>("pve_console", {
+      connection: currentId,
       node: guest.node,
       kind: guest.type,
       vmid: guest.vmid,
       mode: mode === "text" ? "text" : "vnc",
+    }).catch((error) => {
+      throw classify(error);
     });
     return { ticket: "", url: console.url, expiresInMs: 45_000, kind: mode, password: console.password ?? undefined };
   },
@@ -359,7 +393,7 @@ export const proxmoxClient = {
   // ── Creation ──────────────────────────────────────────────────────────────
 
   nodes() {
-    return cachedRows.filter((r) => r.type === "node" && r.status === "online").map((r) => r.node!).filter(Boolean);
+    return rows().filter((r) => r.type === "node" && r.status === "online").map((r) => r.node!).filter(Boolean);
   },
 
   nextId() {

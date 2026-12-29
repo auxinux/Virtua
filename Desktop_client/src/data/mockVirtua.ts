@@ -12,7 +12,6 @@ export const connection: VirtuaConnection = {
   endpoint: "https://virtua.local:3002",
   status: "connected",
   username: "admin",
-  lastSync: "2026-06-03T15:58:00-04:00",
 };
 
 export const nodes: VirtuaNode[] = [

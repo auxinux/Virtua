@@ -1,31 +1,69 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
-import { changedFingerprint, proxmoxClient, proxmoxProfile, type PveProbe } from "@/api/proxmoxClient";
+import { connections, hostOf, sameEndpoint, type SavedConnection } from "@/api/connections";
+import { errorText } from "@/api/errors";
+import { changedFingerprint, proxmoxClient, proxmoxErrorText, type PveProbe } from "@/api/proxmoxClient";
+import { SavedConnections } from "@/components/SavedConnections";
 import { useLanguage } from "@/i18n";
 
 /**
  * Connection to a Proxmox VE server: the address, its certificate (pinned by
  * fingerprint — Proxmox ships a self-signed one), then the account: password
  * (ticket) or API token, which can be kept in the keyring to reconnect alone.
+ * Saved servers come first: one click while their session is remembered.
  */
-export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { initialError?: string | null; onBack: () => void; onAuthenticated: () => void }) {
-  const { language } = useLanguage();
+export function ProxmoxAuthPage({ initialError, target, onBack, onOpen, onForget, onAuthenticated }: {
+  initialError?: string | null;
+  /** The saved server to sign in to again. */
+  target: SavedConnection | null;
+  onBack: () => void;
+  onOpen: (connection: SavedConnection) => void;
+  onForget: (connection: SavedConnection) => void;
+  onAuthenticated: (connectionId: string) => void;
+}) {
+  const { language, t } = useLanguage();
   const tr = (fr: string, en: string) => (language === "fr" ? fr : en);
-  const saved = proxmoxProfile.get();
-  const [url, setUrl] = useState(saved?.base ?? "");
+  const [url, setUrl] = useState(target?.endpoint ?? "");
   const [probe, setProbe] = useState<PveProbe | null>(null);
   /** The certificate shown differs from the one trusted last time. */
   const [certChanged, setCertChanged] = useState(false);
   const [trusted, setTrusted] = useState(false);
-  const [username, setUsername] = useState(saved?.username ?? "root@pam");
-  const [method, setMethod] = useState<"password" | "token">(saved?.tokenId ? "token" : "password");
+  const [username, setUsername] = useState(target?.username ?? "root@pam");
+  const [method, setMethod] = useState<"password" | "token">(target?.tokenId ? "token" : "password");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [tokenId, setTokenId] = useState(saved?.tokenId ?? "");
+  const [tokenId, setTokenId] = useState(target?.tokenId ?? "");
   const [tokenSecret, setTokenSecret] = useState("");
+  /** The token secret: revocable, kept unless told otherwise. */
   const [remember, setRemember] = useState(true);
+  /** The password opens everything: only kept when asked for. */
+  const [keepPassword, setKeepPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(initialError ?? null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Another card: its address and account; an unchanged certificate stays trusted.
+  useEffect(() => {
+    setUrl(target?.endpoint ?? "");
+    setUsername(target?.username ?? "root@pam");
+    setMethod(target?.tokenId ? "token" : "password");
+    setTokenId(target?.tokenId ?? "");
+    setPassword("");
+    setTokenSecret("");
+    setCertChanged(false);
+    const changed = initialError ? changedFingerprint(initialError) : null;
+    if (target && changed) {
+      setProbe({ base: target.endpoint, fingerprint: changed });
+      setCertChanged(true);
+      setTrusted(false);
+      setError(certificateChanged());
+      return;
+    }
+    setProbe(target?.fingerprint ? { base: target.endpoint, fingerprint: target.fingerprint } : null);
+    setTrusted(Boolean(target?.fingerprint));
+    setError(initialError ?? null);
+  }, [target?.id, initialError]);
+
+  const certificateChanged = () => tr("Le certificat du serveur vient de changer : vérifiez la nouvelle empreinte.", "The server certificate just changed: check the new fingerprint.");
 
   const check = async () => {
     setBusy(true);
@@ -35,13 +73,14 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
     try {
       const next = await proxmoxClient.probe(url);
       setProbe(next);
-      const known = saved && saved.base === next.base;
-      const same = known && saved.fingerprint.replace(/[^0-9a-f]/gi, "").toUpperCase() === next.fingerprint.replace(/[^0-9a-f]/gi, "").toUpperCase();
+      const hex = (value = "") => value.replace(/[^0-9a-f]/gi, "").toUpperCase();
+      const known = connections.all("proxmox").find((c) => sameEndpoint(c.endpoint, next.base));
+      const same = known && hex(known.fingerprint) === hex(next.fingerprint);
       setCertChanged(Boolean(known && !same));
       // Same server, same certificate as last time: already trusted.
       setTrusted(Boolean(same));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(proxmoxErrorText(e));
     } finally {
       setBusy(false);
     }
@@ -53,13 +92,19 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
     setBusy(true);
     setError(null);
     try {
-      await proxmoxClient.login({
+      const { id, kept } = await proxmoxClient.login({
         url: probe.base,
         fingerprint: probe.fingerprint,
         username,
-        ...(method === "token" ? { tokenId, tokenSecret, remember } : { password }),
+        ...(method === "token" ? { tokenId, tokenSecret, remember } : { password, remember: keepPassword }),
       });
-      onAuthenticated();
+      if (!kept && (method === "token" ? remember : keepPassword)) {
+        window.alert(tr(
+          "Connecté, mais ce système n'a pas de trousseau pour garder le secret : il sera redemandé au prochain lancement.",
+          "Connected, but this system has no keyring to keep the secret: it will be asked for again next time.",
+        ));
+      }
+      onAuthenticated(id);
     } catch (e) {
       const changed = changedFingerprint(e);
       if (changed) {
@@ -67,9 +112,9 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
         setProbe({ base: probe.base, fingerprint: changed });
         setCertChanged(true);
         setTrusted(false);
-        setError(tr("Le certificat du serveur vient de changer : vérifiez la nouvelle empreinte.", "The server certificate just changed: check the new fingerprint."));
+        setError(certificateChanged());
       } else {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(proxmoxErrorText(errorText(e)));
       }
     } finally {
       setBusy(false);
@@ -77,17 +122,23 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
   };
 
   return (
-    <div className="grid min-h-screen place-items-center bg-virtua-bg p-6 text-virtua-text">
-      <form onSubmit={login} className="w-full max-w-[30rem] rounded border border-virtua-border bg-virtua-panel p-5 shadow-panel">
+    <div className="grid h-screen overflow-y-auto bg-virtua-bg p-6 text-virtua-text">
+      <div className="m-auto grid w-full max-w-[30rem] gap-5">
+      <SavedConnections group="proxmox" currentId={target?.id} onOpen={onOpen} onForget={onForget} />
+      <form onSubmit={login} className="rounded border border-virtua-border bg-virtua-panel p-5 shadow-panel">
         <div className="mb-5 flex items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold">Proxmox VE</h1>
             <p className="text-xs text-virtua-muted">{tr("Connexion directe à un serveur Proxmox VE 9", "Direct connection to a Proxmox VE 9 server")}</p>
           </div>
-          <button type="button" onClick={onBack} className="virtua-icon-button shrink-0" title={tr("Retour au choix du mode", "Back to mode selection")}>
+          <button type="button" onClick={onBack} className="virtua-icon-button shrink-0" title={t("conn.back")}>
             <ArrowLeft className="h-4 w-4" />
           </button>
         </div>
+
+        {target ? (
+          <p className="mb-4 text-sm"><span className="text-virtua-muted">{t("conn.reconnect_to")}</span> <span className="font-medium">{target.label}</span> <span className="text-virtua-muted">({hostOf(target.endpoint)})</span></p>
+        ) : null}
 
         <div className="grid gap-4">
           <label className="grid gap-1.5">
@@ -151,6 +202,7 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
               </div>
 
               {method === "password" ? (
+                <>
                 <label className="grid gap-1.5">
                   <span className="text-xs font-medium text-virtua-muted">{tr("Mot de passe", "Password")}</span>
                   <div className="flex rounded border border-virtua-border bg-virtua-shade/20 focus-within:border-virtua-accent">
@@ -164,8 +216,20 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
                   </div>
-                  <span className="text-[11px] leading-4 text-virtua-muted">{tr("Rien n'est enregistré : il faudra se reconnecter au prochain lancement.", "Nothing is stored: you will sign in again next time.")}</span>
                 </label>
+                <label className="flex items-start gap-2 text-xs text-virtua-text">
+                  <input type="checkbox" className="mt-0.5" checked={keepPassword} onChange={(event) => setKeepPassword(event.target.checked)} />
+                  <span>
+                    {tr("Rester connecté à ce serveur", "Stay signed in to this server")}
+                    <span className="block text-[11px] leading-4 text-virtua-muted">
+                      {tr(
+                        "Le mot de passe est gardé dans le trousseau du système, jamais dans un fichier. Sans cette option, la session dure deux heures après la fermeture de l'application.",
+                        "The password is kept in the system keyring, never in a file. Without this option, the session lasts two hours after the app is closed.",
+                      )}
+                    </span>
+                  </span>
+                </label>
+                </>
               ) : (
                 <>
                   <label className="grid gap-1.5">
@@ -199,6 +263,7 @@ export function ProxmoxAuthPage({ initialError, onBack, onAuthenticated }: { ini
           {error ? <p className="rounded border border-virtua-red/50 bg-virtua-red/10 p-2 text-xs text-virtua-red" role="alert">{error}</p> : null}
         </div>
       </form>
+      </div>
     </div>
   );
 }

@@ -133,7 +133,7 @@ test("consoles ask Proxmox for a VM screen and a container shell", async ({ page
   await page.goto("/#/console/pve-200");
   const consoles = () => page.evaluate(() => (window as any).testCalls.filter((c: any) => c.cmd === "pve_console").map((c: any) => c.args));
   await expect.poll(consoles).toEqual(expect.arrayContaining([
-    { node: "pve1", kind: "qemu", vmid: 100, mode: "vnc" },
-    { node: "pve1", kind: "lxc", vmid: 200, mode: "text" },
+    expect.objectContaining({ node: "pve1", kind: "qemu", vmid: 100, mode: "vnc" }),
+    expect.objectContaining({ node: "pve1", kind: "lxc", vmid: 200, mode: "text" }),
   ]));
 });
