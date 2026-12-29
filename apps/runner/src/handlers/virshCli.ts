@@ -16,7 +16,7 @@ const UNBOUNDED = new Set([
 ]);
 const READ_ONLY = new Set([
   "list", "dominfo", "dumpxml", "domstate", "domstats", "domname", "domblkinfo", "vncdisplay", "domifaddr",
-  "snapshot-list", "snapshot-current", "snapshot-info", "snapshot-dumpxml", "net-info", "net-dumpxml",
+  "snapshot-list", "snapshot-current", "snapshot-info", "snapshot-dumpxml", "net-info", "net-dumpxml", "net-list",
 ]);
 const READ_TIMEOUT_MS = 45_000;
 const WRITE_TIMEOUT_MS = 5 * 60_000;

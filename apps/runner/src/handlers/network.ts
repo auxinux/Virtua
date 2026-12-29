@@ -4,10 +4,18 @@ import * as fs from "fs/promises";
 import { runnerTmpFile } from "./privateTmp.js";
 import { bridgeDeletionBlocker, defaultRouteDevsFromIpJson, globalAddressesFromIpJson } from "./bridgeGuard.js";
 import * as path from "path";
+import { createHash } from "crypto";
+import { writeFileAtomic } from "./atomicFile";
 import { handleFirewall } from "./firewall";
+import { withKeyedLock } from "./guestOps";
+import { disableUplinkStanzas, restoreUplinkStanzas } from "./ifupdownUplink";
+import { ReadCache } from "./readCache";
+import { listDomainNames, virsh, virshBatch } from "./virshCli";
 
 const execFileAsync = promisify(execFile);
-const INTERFACES_DIR = "/etc/network/interfaces.d";
+const ETC = process.env.VIRTUA_ETC_DIR ?? "/etc";
+const INTERFACES_FILE = `${ETC}/network/interfaces`;
+const INTERFACES_DIR = `${ETC}/network/interfaces.d`;
 const BRIDGE_CONFIG_PREFIX = "auxinuxvirtual-bridge-";
 
 function validateIfName(value: unknown, field: string): string {
@@ -50,71 +58,94 @@ function validateIpv4(value: string | undefined, field: string): string | undefi
   return value;
 }
 
+const reads = new ReadCache();
+const READ_TTL_MS = 1500;
+
 export async function handleNetwork(action: string, params: unknown): Promise<unknown> {
-  const p = params as Record<string, unknown>;
+  const p = (params ?? {}) as Record<string, unknown>;
+  // Every firewall action: a list here once left out the automatic bans of
+  // failed logins, which were all refused as unknown.
+  if (action.startsWith("network_firewall_")) return handleFirewall(action, p);
   switch (action) {
-    case "network_bridges_list": return listBridges();
-    case "network_bridge_create": return createBridge(p);
-    // `protectedAddresses` (optional): addresses the API is reached on (e.g.
-    // the request socket's local address) — a bridge carrying one is never deleted.
-    case "network_bridge_delete": return deleteBridge(p.name as string, p.protectedAddresses);
-    case "network_nat_list": return listVirtualNetworks();
-    case "network_nat_create": return createVirtualNetwork(p);
-    case "network_nat_delete": return deleteVirtualNetwork(p.name as string);
-    case "network_interfaces_list": return listInterfaces();
-    case "network_firewall_status":
-    case "network_firewall_apply":
-    case "network_firewall_confirm":
-    case "network_firewall_preview":
-    case "network_firewall_bans":
-    case "network_firewall_ban":
-    case "network_firewall_unban":
-    case "network_firewall_trust_login":
-    case "network_firewall_untrust_login":
-      return handleFirewall(action, p);
-    default: throw new Error(`Unknown network action: ${action}`);
+    case "network_bridges_list": return reads.get("bridges", READ_TTL_MS, () => listBridges().catch(() => []));
+    case "network_nat_list": return reads.get("nat", READ_TTL_MS, () => listVirtualNetworks().catch(() => []));
+    case "network_interfaces_list": return reads.get("interfaces", READ_TTL_MS, listInterfaces);
+  }
+  reads.invalidate();
+  try {
+    // One change at a time: two migrations of the same card would each restore
+    // what the other one half did.
+    return await withKeyedLock("network", async () => {
+      switch (action) {
+        case "network_bridge_create": return createBridge(p);
+        // `protectedAddresses` (optional): addresses the API is reached on (e.g.
+        // the request socket's local address) — a bridge carrying one is never deleted.
+        case "network_bridge_delete": return deleteBridge(p.name as string, p.protectedAddresses);
+        case "network_nat_create": return createVirtualNetwork(p);
+        case "network_nat_delete": return deleteVirtualNetwork(p.name);
+        default: throw new Error(`Unknown network action: ${action}`);
+      }
+    });
+  } finally {
+    reads.invalidate();
   }
 }
 
+interface IpAddrEntry {
+  ifname: string;
+  flags: string[];
+  address: string;
+  mtu: number;
+  master?: string;
+  addr_info?: Array<{ family: string; local: string; prefixlen: number }>;
+}
+
+async function ipJson<T>(...args: string[]): Promise<T> {
+  const { stdout } = await execFileAsync("ip", ["-j", ...args], { timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
+  return JSON.parse(stdout.trim() || "[]") as T;
+}
+
 async function listBridges() {
-  try {
-    const { stdout } = await execFileAsync("ip", ["-j", "link", "show", "type", "bridge"]);
-    const bridges = JSON.parse(stdout) as Array<{ ifname: string; flags: string[]; address: string; mtu?: number }>;
-    const { stdout: bridgeLinks } = await execFileAsync("bridge", ["link", "show"]).catch(() => ({ stdout: "" }));
+  const [links, routes] = await Promise.all([
+    ipJson<IpAddrEntry[]>("addr", "show"),
+    ipJson<Array<{ gateway?: string; dev?: string }>>("route", "show", "default").catch(() => []),
+  ]);
+  const isBridge = await Promise.all(links.map((link) => fs.access(`/sys/class/net/${link.ifname}/bridge`).then(() => true, () => false)));
+  return Promise.all(links.filter((_, i) => isBridge[i]).map(async (bridge) => {
+    const firstIpv4 = (bridge.addr_info ?? []).find((entry) => entry.family === "inet");
+    const members = links.filter((link) => link.master === bridge.ifname).map((link) => link.ifname);
+    const stpEnabled = await fs.readFile(`/sys/class/net/${bridge.ifname}/bridge/stp_state`, "utf8")
+      .then((value) => value.trim() === "1")
+      .catch(() => false);
+    const persisted = await readBridgeConfig(bridge.ifname);
+    const uplinkInterface = persisted?.uplinkInterface ?? members.find((member) => !isGuestPort(member));
 
-    return Promise.all(bridges.map(async (bridge) => {
-      const { stdout: addrOut } = await execFileAsync("ip", ["-j", "addr", "show", bridge.ifname]);
-      const addrData = JSON.parse(addrOut) as Array<{ addr_info?: Array<{ family: string; local: string; prefixlen: number }> }>;
-      const firstIpv4 = (addrData[0]?.addr_info ?? []).find((entry) => entry.family === "inet");
-      const members = bridgeLinks.split("\n").filter((line) => line.includes(`master ${bridge.ifname}`)).map((line) => {
-        const m = line.match(/^\d+:\s+(\S+):/);
-        return m ? m[1].replace(/@.+$/, "") : null;
-      }).filter(Boolean) as string[];
-      const stpEnabled = await fs.readFile(`/sys/class/net/${bridge.ifname}/bridge/stp_state`, "utf8")
-        .then((value) => value.trim() === "1")
-        .catch(() => false);
-      const routeOut = await execFileAsync("ip", ["route", "show", "default", "dev", bridge.ifname]).catch(() => ({ stdout: "" }));
-      const gateway = routeOut.stdout.match(/default via (\S+)/)?.[1];
-      const persisted = await readBridgeConfig(bridge.ifname);
-      const uplinkInterface = persisted?.uplinkInterface ?? members.find((member) => !member.startsWith("vnet") && !member.startsWith("tap") && !member.startsWith("veth"));
+    return {
+      name: bridge.ifname,
+      state: bridge.flags.includes("UP") ? "up" : "down",
+      ipAddress: firstIpv4 ? `${firstIpv4.local}/${firstIpv4.prefixlen}` : undefined,
+      gateway: routes.find((route) => route.dev === bridge.ifname)?.gateway,
+      macAddress: bridge.address,
+      interfaces: members,
+      uplinkInterface,
+      hostIpMode: persisted?.hostIpMode ?? inferHostIpMode(Boolean(firstIpv4), uplinkInterface),
+      stpEnabled,
+      mtu: bridge.mtu,
+      persistent: Boolean(persisted) || await isPersistedNatively(bridge.ifname),
+    };
+  }));
+}
 
-      return {
-        name: bridge.ifname,
-        state: bridge.flags.includes("UP") ? "up" : "down",
-        ipAddress: firstIpv4 ? `${firstIpv4.local}/${firstIpv4.prefixlen}` : undefined,
-        gateway,
-        macAddress: bridge.address,
-        interfaces: members,
-        uplinkInterface,
-        hostIpMode: persisted?.hostIpMode ?? inferHostIpMode(Boolean(firstIpv4), uplinkInterface),
-        stpEnabled,
-        mtu: bridge.mtu,
-        persistent: Boolean(persisted),
-      };
-    }));
-  } catch {
-    return [];
+/** Host side of the network card of a virtual machine or container. */
+function isGuestPort(name: string): boolean {
+  return /^(vnet|tap|veth|macvtap|fwpr)/.test(name);
+}
+
+async function isPersistedNatively(name: string): Promise<boolean> {
+  for (const file of [`${NETWORKD_DIR}/10-${name}.netdev`, `${NETPLAN_DIR}/90-auxinux-${name}.yaml`]) {
+    if (await fs.access(file).then(() => true, () => false)) return true;
   }
+  return false;
 }
 
 type HostIpMode = "none" | "dhcp" | "static" | "copy";
@@ -133,7 +164,7 @@ async function readBridgeConfig(name: string) {
   const raw = await fs.readFile(file, "utf8").catch(() => null);
   if (!raw) return null;
   return {
-    uplinkInterface: raw.match(/^\s*bridge_ports\s+(.+)$/m)?.[1]?.trim()?.split(/\s+/)?.[0] ?? undefined,
+    uplinkInterface: raw.match(/^\s*bridge_ports\s+(?!none\b)(\S+)/m)?.[1],
     hostIpMode: (raw.match(/^\s*#\s*AUXINUX_HOST_IP_MODE=(.+)$/m)?.[1]?.trim() as HostIpMode | undefined) ?? undefined,
   };
 }
@@ -234,8 +265,8 @@ async function getDefaultRouteInterface(): Promise<string | undefined> {
   return stdout.match(/\bdev\s+(\S+)/)?.[1];
 }
 
-const NETWORKD_DIR = "/etc/systemd/network";
-const NETPLAN_DIR = "/etc/netplan";
+const NETWORKD_DIR = `${ETC}/systemd/network`;
+const NETPLAN_DIR = `${ETC}/netplan`;
 
 type NetworkManager = "ifupdown" | "systemd-networkd" | "netplan" | "networkmanager" | "cloud-init" | "unknown";
 
@@ -250,39 +281,44 @@ async function detectNetworkManager(): Promise<NetworkManager> {
     execFileAsync("systemctl", ["is-active", unit]).then(() => true).catch(() => false);
   const isEnabled = async (unit: string) =>
     execFileAsync("systemctl", ["is-enabled", unit]).then(() => true).catch(() => false);
-  const hasFiles = async (glob: string) =>
-    execFileAsync("bash", ["-lc", `ls ${glob} >/dev/null 2>&1`]).then(() => true).catch(() => false);
-  const hasCmd = async (cmd: string) =>
-    execFileAsync("bash", ["-lc", `command -v ${cmd} >/dev/null 2>&1`]).then(() => true).catch(() => false);
+  const hasFiles = async (extension: RegExp, ...dirs: string[]) => {
+    for (const dir of dirs) if ((await fs.readdir(dir).catch(() => [] as string[])).some((name) => extension.test(name))) return true;
+    return false;
+  };
 
   // Netplan FIRST: on cloud/OVH hosts (and Ubuntu Server) netplan is the source of
   // truth and REGENERATES the systemd-networkd / NetworkManager backend config on
   // EVERY boot. Writing raw networkd or ifupdown there is silently overwritten on
   // reboot (the classic "bridge had no uplink after reboot, server offline" bug).
   // So if netplan owns the box, we must write netplan — even though networkd renders it.
-  if ((await hasCmd("netplan")) && (await hasFiles("/etc/netplan/*.yaml /etc/netplan/*.yml"))) {
+  if ((await commandExists("netplan")) && (await hasFiles(/\.ya?ml$/, NETPLAN_DIR))) {
     return "netplan";
   }
   // Pure systemd-networkd (no netplan layer above it).
   if ((await isEnabled("systemd-networkd.service")) || (await isActive("systemd-networkd.service"))) {
-    if (await hasFiles("/etc/systemd/network/*.network /run/systemd/network/*.network")) return "systemd-networkd";
+    if (await hasFiles(/\.network$/, NETWORKD_DIR, "/run/systemd/network")) return "systemd-networkd";
   }
   // NetworkManager (typical home/desktop Linux: Ubuntu desktop, Fedora, …).
   if ((await isActive("NetworkManager.service")) || (await isEnabled("NetworkManager.service"))) {
     return "networkmanager";
   }
   // Classic Debian ifupdown.
-  const hasIfupdown = await execFileAsync("bash", ["-lc",
-    "grep -rqsE '^[[:space:]]*(auto|iface|allow-hotplug)[[:space:]]' /etc/network/interfaces /etc/network/interfaces.d 2>/dev/null"])
-    .then(() => true).catch(() => false);
+  const contents = await Promise.all((await ifupdownFiles()).map((file) => fs.readFile(file, "utf8").catch(() => "")));
+  const hasIfupdown = contents.some((content) => /^\s*(auto|iface|allow-hotplug)\s/m.test(content));
   if (hasIfupdown) return "ifupdown";
   return "unknown";
 }
 
+async function commandExists(name: string): Promise<boolean> {
+  for (const dir of (process.env.PATH ?? "").split(":").filter(Boolean)) {
+    if (await fs.access(path.join(dir, name), fs.constants.X_OK).then(() => true, () => false)) return true;
+  }
+  return false;
+}
+
 /** Whether cloud-init is present on the host (so we know to neutralize its network regen). */
 async function cloudInitPresent(): Promise<boolean> {
-  return execFileAsync("bash", ["-lc", "[ -f /etc/cloud/cloud.cfg ] && command -v cloud-init >/dev/null 2>&1"])
-    .then(() => true).catch(() => false);
+  return (await fs.access(`${ETC}/cloud/cloud.cfg`).then(() => true, () => false)) && commandExists("cloud-init");
 }
 
 /** True when the interface's primary IPv4 is a DHCP lease (kernel "dynamic" flag). */
@@ -322,7 +358,7 @@ async function captureDnsServers(): Promise<string[]> {
  */
 async function applyLiveDns(dev: string, servers: string[]): Promise<void> {
   const list = servers.length ? servers : ["1.1.1.1", "9.9.9.9"];
-  const hasResolvectl = await execFileAsync("sh", ["-c", "command -v resolvectl"]).then(() => true).catch(() => false);
+  const hasResolvectl = await commandExists("resolvectl");
   if (hasResolvectl) {
     await execFileAsync("resolvectl", ["dns", dev, ...list]).catch(() => {});
     await execFileAsync("resolvectl", ["domain", dev, "~."]).catch(() => {});
@@ -335,7 +371,7 @@ async function applyLiveDns(dev: string, servers: string[]): Promise<void> {
       const current = await fs.readFile("/etc/resolv.conf", "utf8").catch(() => "");
       const hasUsable = /^\s*nameserver\s+(?!127\.0\.0\.53)[0-9.]+/m.test(current);
       if (!hasUsable) {
-        await fs.writeFile("/etc/resolv.conf", list.map((s) => `nameserver ${s}`).join("\n") + "\n");
+        await writeFileAtomic("/etc/resolv.conf", list.map((s) => `nameserver ${s}`).join("\n") + "\n");
       }
     }
   } catch {}
@@ -346,9 +382,9 @@ async function applyLiveDns(dev: string, servers: string[]): Promise<void> {
  * the bridge — otherwise it can overwrite our config and strand the host.
  */
 async function disableCloudInitNetwork(): Promise<void> {
-  await fs.mkdir("/etc/cloud/cloud.cfg.d", { recursive: true }).catch(() => {});
-  await fs.writeFile(
-    "/etc/cloud/cloud.cfg.d/99-auxinux-disable-network.cfg",
+  await fs.mkdir(`${ETC}/cloud/cloud.cfg.d`, { recursive: true }).catch(() => {});
+  await writeFileAtomic(
+    `${ETC}/cloud/cloud.cfg.d/99-auxinux-disable-network.cfg`,
     "# Managed by AuxiNux Virtua — bridge is managed by the host network stack\nnetwork: {config: disabled}\n",
   ).catch(() => {});
 }
@@ -359,17 +395,51 @@ async function disableCloudInitNetwork(): Promise<void> {
  * host's connectivity — this is the classic "created a bridge and the server
  * went offline" footgun (typical on OVH/cloud hosts). Refuse it loudly.
  */
-async function assertBridgeWontLockOutHost(uplinkInterface: string | undefined, hostIpMode: HostIpMode) {
-  if (process.env.AUXINUX_ALLOW_UNSAFE_BRIDGE === "1") return; // explicit opt-out
+async function assertBridgeWontLockOutHost(uplinkInterface: string | undefined, hostIpMode: HostIpMode, newAddress?: string) {
   if (!uplinkInterface) return; // internal/routed bridge: never touches the uplink
-  const defaultDev = await getDefaultRouteInterface();
-  if (defaultDev && defaultDev === uplinkInterface && (hostIpMode === "none" || hostIpMode === "dhcp")) {
+  // Taking a card away from another bridge or bond cuts everything behind that one.
+  const master = await fs.readlink(`/sys/class/net/${uplinkInterface}/master`).then((link) => path.basename(link), () => null);
+  if (master) throw new Error(`${uplinkInterface} already belongs to ${master}: remove it from there first`);
+
+  if (process.env.AUXINUX_ALLOW_UNSAFE_BRIDGE === "1") return; // explicit opt-out
+  const defaultDevs = [
+    await getDefaultRouteInterface(),
+    ...defaultRouteDevsFromIpJson(await execFileAsync("ip", ["-6", "-j", "route", "show", "default"]).then((r) => r.stdout, () => "[]")),
+  ];
+  if (defaultDevs.includes(uplinkInterface) && (hostIpMode === "none" || hostIpMode === "dhcp")) {
     throw new Error(
       `Refusing to bridge ${uplinkInterface}: it carries the host's default route and Host IP mode is "${hostIpMode}", ` +
       `which would cut off the server. Use Host IP mode "copy" (migrate the host IP to the bridge) or "static" with the ` +
       `host IP+gateway, or pick a routed bridge with no uplink. (Override with AUXINUX_ALLOW_UNSAFE_BRIDGE=1 if you know what you are doing.)`,
     );
   }
+  if (hostIpMode === "copy") return;
+  // Not the default route, but someone is connected through it right now
+  // (administration network, VPN): losing its address is losing the server too.
+  const kept = newAddress?.split("/")[0];
+  const inUse = await establishedLocalAddresses();
+  const lost = (await getInterfaceIPv4(uplinkInterface)).map((cidr) => cidr.split("/")[0]).find((ip) => ip !== kept && inUse.has(ip));
+  if (lost) {
+    throw new Error(
+      `Refusing to bridge ${uplinkInterface}: ${lost} has open connections (SSH or web interface) and Host IP mode "${hostIpMode}" would drop it. ` +
+      `Use Host IP mode "copy". (Override with AUXINUX_ALLOW_UNSAFE_BRIDGE=1 if you know what you are doing.)`,
+    );
+  }
+}
+
+/** Local IPv4 addresses of the established TCP connections, from /proc/net/tcp and tcp6 (mapped addresses). */
+export function parseEstablished(tcp: string): string[] {
+  const found = new Set<string>();
+  for (const line of tcp.split("\n")) {
+    const m = line.match(/^\s*\d+:\s+(?:0000000000000000FFFF0000)?([0-9A-F]{8}):[0-9A-F]{4}\s+\S+\s+01\s/);
+    if (m) found.add((m[1].match(/../g) ?? []).reverse().map((hex) => parseInt(hex, 16)).join("."));
+  }
+  return [...found];
+}
+
+async function establishedLocalAddresses(): Promise<Set<string>> {
+  const tables = await Promise.all(["tcp", "tcp6"].map((name) => fs.readFile(`/proc/net/${name}`, "utf8").catch(() => "")));
+  return new Set(tables.flatMap(parseEstablished));
 }
 
 interface BridgePersistParams {
@@ -377,6 +447,8 @@ interface BridgePersistParams {
   uplinkInterface?: string;
   hostIpMode: HostIpMode;
   ipAddress?: string;
+  /** Other host addresses moved to the bridge with the main one. */
+  extraAddresses?: string[];
   gateway?: string;
   stp: boolean;
   mtu?: number;
@@ -449,6 +521,7 @@ async function writeBridgeConfigIfupdown(params: BridgePersistParams) {
   if (params.mtu) lines.push(`    mtu ${params.mtu}`);
   if (!useDhcp && (params.hostIpMode === "static" || params.hostIpMode === "copy") && params.ipAddress) {
     lines.push(`    address ${params.ipAddress}`);
+    for (const extra of params.extraAddresses ?? []) lines.push(`    post-up ip addr add ${extra} dev ${params.name} || true`);
   }
   if (!useDhcp && (params.hostIpMode === "static" || params.hostIpMode === "copy") && params.gateway) {
     lines.push(`    gateway ${params.gateway}`);
@@ -458,8 +531,55 @@ async function writeBridgeConfigIfupdown(params: BridgePersistParams) {
   if (!useDhcp && params.dns && params.dns.length > 0) {
     lines.push(`    dns-nameservers ${params.dns.join(" ")}`);
   }
+  // The IPv6 stanza of the card is disabled below with the rest: without this
+  // the host loses IPv6 at the next boot.
+  if (params.ipv6Addresses?.length) {
+    lines.push("", `iface ${params.name} inet6 static`, `    address ${params.ipv6Addresses[0]}`);
+    for (const extra of params.ipv6Addresses.slice(1)) lines.push(`    post-up ip -6 addr add ${extra} dev ${params.name} || true`);
+    if (params.ipv6Gateway && params.ipv6OnLink) {
+      lines.push(`    post-up ip -6 route replace ${params.ipv6Gateway} dev ${params.name} || true`);
+      lines.push(`    post-up ip -6 route replace default via ${params.ipv6Gateway} dev ${params.name} onlink || true`);
+    } else if (params.ipv6Gateway) {
+      lines.push(`    gateway ${params.ipv6Gateway}`);
+    }
+  } else if (params.ipv6AcceptRa) {
+    lines.push("", `iface ${params.name} inet6 auto`);
+  }
   lines.push("");
-  await fs.writeFile(configPath, `${lines.join("\n")}\n`);
+  await writeFileAtomic(configPath, `${lines.join("\n")}\n`);
+  if (params.uplinkInterface) await releaseIfupdownUplink(params.uplinkInterface);
+}
+
+function uplinkConfigPath(uplink: string) {
+  return path.join(INTERFACES_DIR, `auxinuxvirtual-uplink-${uplink}.cfg`);
+}
+
+async function ifupdownFiles(): Promise<string[]> {
+  const extra = await fs.readdir(INTERFACES_DIR).catch(() => [] as string[]);
+  return [INTERFACES_FILE, ...extra.map((name) => path.join(INTERFACES_DIR, name))];
+}
+
+/** The card becomes a plain port: its own address stanza would compete with the bridge at the next boot. */
+async function releaseIfupdownUplink(uplink: string) {
+  for (const file of await ifupdownFiles()) {
+    const content = await fs.readFile(file, "utf8").catch(() => null);
+    if (content === null || file === uplinkConfigPath(uplink)) continue;
+    const next = disableUplinkStanzas(content, uplink);
+    if (next !== content) await writeFileAtomic(file, next);
+  }
+  await writeFileAtomic(uplinkConfigPath(uplink), `# Managed by AuxiNux Virtua\nallow-hotplug ${uplink}\niface ${uplink} inet manual\n`);
+}
+
+async function restoreIfupdownUplink(uplink: string) {
+  let restored = false;
+  for (const file of await ifupdownFiles()) {
+    const content = await fs.readFile(file, "utf8").catch(() => null);
+    if (content === null) continue;
+    const next = restoreUplinkStanzas(content, uplink);
+    if (next !== content) { await writeFileAtomic(file, next); restored = true; }
+  }
+  // Two definitions of the same card are an error; without another one, keep ours.
+  if (restored) await fs.rm(uplinkConfigPath(uplink), { force: true });
 }
 
 /**
@@ -513,7 +633,7 @@ async function writeBridgeConfigNetworkd(params: BridgePersistParams) {
     `ForwardDelaySec=0`,
     ``,
   ];
-  await fs.writeFile(`${NETWORKD_DIR}/10-${params.name}.netdev`, netdev.join("\n"));
+  await writeFileAtomic(`${NETWORKD_DIR}/10-${params.name}.netdev`, netdev.join("\n"));
 
   // 2) Bind the uplink into the bridge (no IP on the port itself).
   if (params.uplinkInterface) {
@@ -526,7 +646,7 @@ async function writeBridgeConfigNetworkd(params: BridgePersistParams) {
       `Bridge=${params.name}`,
       ``,
     ];
-    await fs.writeFile(`${NETWORKD_DIR}/10-${params.uplinkInterface}-bind.network`, uplinkNet.join("\n"));
+    await writeFileAtomic(`${NETWORKD_DIR}/10-${params.uplinkInterface}-bind.network`, uplinkNet.join("\n"));
   }
 
   // 3) The bridge's own L3 config (DHCP or static).
@@ -543,6 +663,7 @@ async function writeBridgeConfigNetworkd(params: BridgePersistParams) {
     for (const d of params.dns ?? []) bridgeNet.push(`DNS=${d}`);
   } else {
     if (params.ipAddress) bridgeNet.push(`Address=${params.ipAddress}`);
+    for (const extra of params.extraAddresses ?? []) bridgeNet.push(`Address=${extra}`);
     if (params.gateway) bridgeNet.push(`Gateway=${params.gateway}`);
     // Static bridge MUST carry DNS explicitly or the host loses name resolution.
     const dnsList = (params.dns && params.dns.length > 0) ? params.dns : ["1.1.1.1", "9.9.9.9"];
@@ -558,7 +679,7 @@ async function writeBridgeConfigNetworkd(params: BridgePersistParams) {
   }
   if (params.mtu) { bridgeNet.push(``, `[Link]`, `MTUBytes=${params.mtu}`); }
   bridgeNet.push(``);
-  await fs.writeFile(`${NETWORKD_DIR}/20-${params.name}.network`, bridgeNet.join("\n"));
+  await writeFileAtomic(`${NETWORKD_DIR}/20-${params.name}.network`, bridgeNet.join("\n"));
 }
 
 /**
@@ -587,6 +708,8 @@ async function neutralizeForeignUplinkNetplan(uplink: string, ourFileBase: strin
 /** netplan persistence (/etc/netplan/*.yaml) — the source of truth on cloud/OVH/Ubuntu hosts. */
 async function writeBridgeConfigNetplan(params: BridgePersistParams) {
   await fs.mkdir(NETPLAN_DIR, { recursive: true });
+  const generate = () => execFileAsync("netplan", ["generate"], { timeout: 60_000 });
+  const wasValid = await generate().then(() => true, () => false);
   const base = `90-auxinux-${params.name}.yaml`;
   if (params.uplinkInterface) await neutralizeForeignUplinkNetplan(params.uplinkInterface, base);
   const useDhcp = params.hostIpMode === "dhcp" || (params.hostIpMode === "copy" && params.dhcpLease === true);
@@ -612,7 +735,7 @@ async function writeBridgeConfigNetplan(params: BridgePersistParams) {
   lines.push(`      dhcp6: false`);
   // Static addresses: IPv4 (when not DHCP) + captured static IPv6.
   const addresses: string[] = [];
-  if (!useDhcp && params.ipAddress) addresses.push(params.ipAddress);
+  if (!useDhcp && params.ipAddress) addresses.push(params.ipAddress, ...(params.extraAddresses ?? []));
   for (const a of params.ipv6Addresses ?? []) addresses.push(a);
   if (addresses.length) {
     lines.push(`      addresses:`);
@@ -644,12 +767,14 @@ async function writeBridgeConfigNetplan(params: BridgePersistParams) {
   lines.push(``);
 
   const file = `${NETPLAN_DIR}/${base}`;
-  await fs.writeFile(file, lines.join("\n"));
-  await fs.chmod(file, 0o600).catch(() => {});
+  await writeFileAtomic(file, lines.join("\n"), { mode: 0o600 });
   // Stop cloud-init from regenerating a conflicting netplan on the next boot.
   if (await cloudInitPresent()) await disableCloudInitNetwork();
-  // Validate the merged config now (surfaces YAML/structure errors immediately).
-  await execFileAsync("netplan", ["generate"]).catch(() => {});
+  // A configuration netplan refuses means no network at all at the next boot:
+  // the caller then undoes everything (unless it was already refused before).
+  await generate().catch((error) => {
+    if (wasValid) throw new Error(`netplan refuses the new configuration: ${error instanceof Error ? error.message : String(error)}`);
+  });
 }
 
 /**
@@ -660,6 +785,10 @@ async function writeBridgeConfigNetplan(params: BridgePersistParams) {
  * (profiles are kept, never deleted, so this stays reversible with nmcli).
  */
 async function neutralizeForeignUplinkNmProfiles(uplink: string) {
+  await setUplinkNmAutoconnect(uplink, "no");
+}
+
+async function setUplinkNmAutoconnect(uplink: string, value: "yes" | "no") {
   const { stdout } = await execFileAsync("nmcli", ["-t", "-f", "UUID,NAME", "connection", "show"]).catch(() => ({ stdout: "" }));
   for (const line of stdout.split("\n")) {
     const sep = line.indexOf(":");
@@ -669,7 +798,7 @@ async function neutralizeForeignUplinkNmProfiles(uplink: string) {
     if (name.startsWith("auxinux-")) continue;
     const { stdout: ifname } = await execFileAsync("nmcli", ["-g", "connection.interface-name", "connection", "show", "uuid", uuid]).catch(() => ({ stdout: "" }));
     if (ifname.trim() === uplink) {
-      await execFileAsync("nmcli", ["connection", "modify", "uuid", uuid, "connection.autoconnect", "no"]).catch(() => {});
+      await execFileAsync("nmcli", ["connection", "modify", "uuid", uuid, "connection.autoconnect", value]).catch(() => {});
     }
   }
 }
@@ -698,11 +827,12 @@ async function writeBridgeConfigNetworkManager(params: BridgePersistParams) {
   if (useDhcp) {
     await execFileAsync("nmcli", ["connection", "modify", con, "ipv4.method", "auto"]).catch(() => {});
   } else if (params.ipAddress) {
-    const args = ["connection", "modify", con, "ipv4.method", "manual", "ipv4.addresses", params.ipAddress];
+    const args = ["connection", "modify", con, "ipv4.method", "manual", "ipv4.addresses", [params.ipAddress, ...(params.extraAddresses ?? [])].join(",")];
     if (params.gateway) args.push("ipv4.gateway", params.gateway);
     const dnsList = (params.dns && params.dns.length > 0) ? params.dns : ["1.1.1.1", "9.9.9.9"];
     args.push("ipv4.dns", dnsList.join(" "));
-    await execFileAsync("nmcli", args).catch(() => {});
+    // Not optional: without it the host has no address at the next boot.
+    await execFileAsync("nmcli", args);
   }
   // IPv6: static captured addresses, else accept RA.
   if (params.ipv6Addresses && params.ipv6Addresses.length) {
@@ -720,7 +850,7 @@ async function writeBridgeConfigNetworkManager(params: BridgePersistParams) {
       "connection", "add", "type", "ethernet", "con-name", port, "ifname", params.uplinkInterface,
       "master", params.name, "connection.autoconnect", "yes",
       "connection.autoconnect-priority", "100",
-    ]).catch(() => {});
+    ]);
   }
 }
 
@@ -811,6 +941,7 @@ async function hostHasConnectivity(gateway: string | undefined, bridgeDev?: stri
 }
 
 interface UplinkSnapshot {
+  mtu?: number;
   ipv4: string[];
   gateway?: string;
   ipv6: CapturedIpv6;
@@ -825,6 +956,7 @@ interface UplinkSnapshot {
 async function restoreUplink(bridgeName: string, uplink: string, original: UplinkSnapshot) {
   await execFileAsync("ip", ["link", "set", "dev", uplink, "nomaster"]).catch(() => {});
   await execFileAsync("ip", ["link", "delete", bridgeName, "type", "bridge"]).catch(() => {});
+  if (original.mtu) await execFileAsync("ip", ["link", "set", "dev", uplink, "mtu", String(original.mtu)]).catch(() => {});
   await execFileAsync("ip", ["link", "set", "dev", uplink, "up"]).catch(() => {});
   // Addresses first (immediate reachability), the DHCP renewal last.
   for (const address of original.ipv4) {
@@ -874,7 +1006,7 @@ async function createBridge(p: Record<string, unknown>) {
   if (uplinkInterface) await assertInterfaceExists(uplinkInterface);
   if ((hostIpMode === "static") && !ipAddress) throw new Error("Static bridge mode requires an IP address");
   // Prevent the "bridge bricked my server" footgun (esp. on OVH/cloud hosts).
-  await assertBridgeWontLockOutHost(uplinkInterface, hostIpMode);
+  await assertBridgeWontLockOutHost(uplinkInterface, hostIpMode, ipAddress);
 
   let runtimeIpAddresses: string[] = [];
   let runtimeGateway = gateway;
@@ -933,9 +1065,11 @@ async function createBridge(p: Record<string, unknown>) {
         gateway: await getDefaultGateway(uplinkInterface),
         ipv6: hostIpMode === "copy" ? capturedIpv6 : await captureUplinkIpv6(uplinkInterface),
         wasDhcp: await interfaceIsDhcp(uplinkInterface).catch(() => false),
+        mtu: await fs.readFile(`/sys/class/net/${uplinkInterface}/mtu`, "utf8").then((value) => parseInt(value, 10) || undefined, () => undefined),
       }
     : undefined;
   let uplinkTouched = false;
+  let persistStarted = false;
   let rolledBack = false;
   const rollbackUplink = async () => {
     if (!uplinkInterface || !originalUplink || !uplinkTouched || rolledBack) return;
@@ -954,6 +1088,7 @@ async function createBridge(p: Record<string, unknown>) {
     if (mtu) {
       await execFileAsync("ip", ["link", "set", "dev", name, "mtu", String(mtu)]);
       if (uplinkInterface) {
+        uplinkTouched = true;
         await execFileAsync("ip", ["link", "set", "dev", uplinkInterface, "mtu", String(mtu)]).catch(() => {});
       }
     }
@@ -998,7 +1133,7 @@ async function createBridge(p: Record<string, unknown>) {
     }
 
     if (hostIpMode === "dhcp") {
-      await execFileAsync("dhclient", ["-4", "-v", name]);
+      await execFileAsync("dhclient", ["-4", "-v", name], { timeout: 75_000 });
     }
 
     // Tell the upstream switch/gateway about the move RIGHT NOW (gratuitous ARP),
@@ -1029,11 +1164,13 @@ async function createBridge(p: Record<string, unknown>) {
     }
 
     if (persist) {
+      persistStarted = true;
       persistedVia = await writeBridgeConfig({
         name,
         uplinkInterface,
         hostIpMode,
         ipAddress: hostIpMode === "copy" ? runtimeIpAddresses[0] : ipAddress,
+        extraAddresses: hostIpMode === "copy" ? runtimeIpAddresses.slice(1) : [],
         gateway: runtimeGateway,
         stp,
         mtu,
@@ -1051,6 +1188,9 @@ async function createBridge(p: Record<string, unknown>) {
     // host without its address (= no SSH, no web UI). Restore it first.
     await rollbackUplink().catch(() => {});
     await execFileAsync("ip", ["link", "delete", name, "type", "bridge"]).catch(() => {});
+    // The card's own configuration was already set aside: without this the
+    // host works until its next boot, then comes up without any network.
+    if (persistStarted) await removeBridgePersistence(name, uplinkInterface).catch(() => {});
     throw error;
   }
 
@@ -1090,8 +1230,9 @@ async function assertBridgeDeletionKeepsRemoteAccess(name: string, members: stri
   const protectedAddresses = Array.isArray(protectedRaw)
     ? protectedRaw.filter((a): a is string => typeof a === "string" && /^[0-9a-fA-F:.]{2,45}$/.test(a.trim())).map((a) => a.trim())
     : [];
-  const addrJson = await execFileAsync("ip", ["-j", "addr", "show", "dev", name]).then((r) => r.stdout, () => "[]");
-  const v4 = await execFileAsync("ip", ["-j", "route", "show", "default"]).then((r) => r.stdout, () => "[]");
+  // Not knowing is not a yes: these two must answer.
+  const addrJson = (await execFileAsync("ip", ["-j", "addr", "show", "dev", name])).stdout;
+  const v4 = (await execFileAsync("ip", ["-j", "route", "show", "default"])).stdout;
   const v6 = await execFileAsync("ip", ["-6", "-j", "route", "show", "default"]).then((r) => r.stdout, () => "[]");
   const uplinkMembers: string[] = [];
   for (const m of members) if (await isUplinkInterface(m)) uplinkMembers.push(m);
@@ -1108,16 +1249,31 @@ async function assertBridgeDeletionKeepsRemoteAccess(name: string, members: stri
 
 async function deleteBridge(rawName: string, protectedAddresses?: unknown) {
   const name = validateIfName(rawName, "bridge name");
-  const bridge = (await listBridges()).find((entry) => entry.name === name) as { interfaces?: string[] } | undefined;
-  await assertBridgeDeletionKeepsRemoteAccess(name, bridge?.interfaces ?? [], protectedAddresses);
-  for (const member of bridge?.interfaces ?? []) {
+  if (/^(docker0|br-[0-9a-f]{12}|virbr\d+|lxcbr\d+)$/.test(name)) {
+    throw new Error(`${name} belongs to Docker, libvirt or LXC: delete its network there`);
+  }
+  const bridge = (await listBridges()).find((entry) => entry.name === name);
+  if (!bridge) throw new Error(`Bridge ${name} does not exist`);
+  await assertBridgeDeletionKeepsRemoteAccess(name, bridge.interfaces, protectedAddresses);
+  const guests = bridge.interfaces.filter(isGuestPort);
+  if (guests.length > 0) {
+    throw new Error(`Bridge ${name} is used by ${guests.length} running virtual machine(s) or container(s) (${guests.join(", ")}): stop them or move them to another network first`);
+  }
+  for (const member of bridge.interfaces) {
     await execFileAsync("ip", ["link", "set", "dev", member, "nomaster"]).catch(() => {});
   }
   await execFileAsync("ip", ["link", "set", name, "down"]).catch(() => {});
   await execFileAsync("ip", ["link", "delete", name, "type", "bridge"]);
+  await removeBridgePersistence(name, bridge.uplinkInterface);
+  return { ok: true };
+}
+
+/** Forget a bridge in every network stack and give the card its own configuration back. */
+async function removeBridgePersistence(name: string, uplink?: string) {
   // Remove persistence in ALL supported formats so the bridge does not come back
   // on reboot (ifupdown drop-in AND systemd-networkd .netdev/.network).
   await fs.rm(bridgeConfigPath(name), { force: true }).catch(() => {});
+  if (uplink) await restoreIfupdownUplink(uplink).catch(() => {});
   await fs.rm(`${NETWORKD_DIR}/10-${name}.netdev`, { force: true }).catch(() => {});
   await fs.rm(`${NETWORKD_DIR}/20-${name}.network`, { force: true }).catch(() => {});
   // Remove any uplink-bind .network files that reference this bridge.
@@ -1135,7 +1291,7 @@ async function deleteBridge(rawName: string, protectedAddresses?: unknown) {
   await restoreNeutralizedBackups(NETPLAN_DIR);
   await restoreNeutralizedBackups(NETWORKD_DIR);
   await restoreNeutralizedBackups("/run/systemd/network");
-  if (await execFileAsync("bash", ["-lc", "command -v netplan >/dev/null 2>&1"]).then(() => true).catch(() => false)) {
+  if (await commandExists("netplan")) {
     await execFileAsync("netplan", ["generate"]).catch(() => {});
   }
   // NetworkManager persistence (bridge + its port connections).
@@ -1144,9 +1300,9 @@ async function deleteBridge(rawName: string, protectedAddresses?: unknown) {
   for (const con of nmList.split("\n")) {
     if (con.startsWith(`auxinux-${name}-port-`)) {
       await execFileAsync("nmcli", ["-t", "connection", "delete", con]).catch(() => {});
+      await setUplinkNmAutoconnect(con.slice(`auxinux-${name}-port-`.length), "yes");
     }
   }
-  return { ok: true };
 }
 
 /** Restore *.auxinux-disabled vendor backups in a directory back to their original names. */
@@ -1162,117 +1318,134 @@ async function restoreNeutralizedBackups(dir: string) {
 }
 
 function netmaskToCidr(netmask: string): number {
-  return netmask.split(".").map(Number).reduce((acc, octet) => {
-    let bits = 0;
-    let value = octet;
-    while (value > 0) {
-      bits += value & 1;
-      value >>= 1;
-    }
-    return acc + bits;
-  }, 0);
+  return netmask.split(".").map(Number).reduce((acc, octet) => acc + (octet >>> 0).toString(2).replace(/0/g, "").length, 0);
+}
+
+/** libvirt writes its XML with single quotes: only double ones were expected, and every network was shown as isolated, without a subnet. */
+export function describeNetworkXml(xml: string) {
+  const attr = (tag: string, name: string) => {
+    const element = xml.match(new RegExp(`<${tag}\\b[^>]*>`))?.[0] ?? "";
+    const m = element.match(new RegExp(`\\b${name}=(?:'([^']*)'|"([^"]*)")`));
+    return m ? m[1] ?? m[2] : undefined;
+  };
+  const mode = /<forward\b/.test(xml) ? attr("forward", "mode") ?? "nat" : "isolated";
+  const address = attr("ip", "address");
+  const cidr = attr("ip", "prefix") ?? netmaskToCidr(attr("ip", "netmask") ?? "255.255.255.0");
+  return {
+    bridge: attr("bridge", "name"),
+    mode: mode === "nat" || mode === "route" || mode === "bridge" ? mode : "isolated",
+    subnet: address ? `${address}/${cidr}` : undefined,
+    gateway: address,
+    dhcpStart: attr("range", "start"),
+    dhcpEnd: attr("range", "end"),
+  };
 }
 
 async function listVirtualNetworks() {
-  try {
-    const { stdout } = await execFileAsync("virsh", ["net-list", "--all"]);
-    const rows = stdout.split("\n").slice(2).map((line) => line.trim()).filter(Boolean);
-    const networks = await Promise.all(rows.map(async (row) => {
-      const parts = row.split(/\s{2,}/);
-      const name = parts[0];
-      if (!name) return null;
-
-      try {
-        const { stdout: xml } = await execFileAsync("virsh", ["net-dumpxml", name]);
-        const mode = xml.match(/<forward mode="([^"]+)"/)?.[1] ?? "isolated";
-        const subnet = xml.match(/<ip address="([^"]+)" netmask="([^"]+)"/);
-        const dhcpRange = xml.match(/<range start="([^"]+)" end="([^"]+)"/);
-        return {
-          name,
-          active: parts[1] === "active",
-          autostart: parts[2] === "yes",
-          persistent: true,
-          bridge: xml.match(/<bridge name="([^"]+)"/)?.[1],
-          mode: mode === "nat" || mode === "route" || mode === "bridge" ? mode : "isolated",
-          subnet: subnet ? `${subnet[1]}/${netmaskToCidr(subnet[2])}` : undefined,
-          gateway: subnet ? subnet[1] : undefined,
-          dhcpStart: dhcpRange?.[1],
-          dhcpEnd: dhcpRange?.[2],
-        };
-      } catch {
-        return { name, active: parts[1] === "active", autostart: parts[2] === "yes", persistent: true, mode: "isolated" };
-      }
-    }));
-    return networks.filter(Boolean);
-  } catch {
-    return [];
-  }
+  const rows = (await virsh("net-list", "--all")).split("\n").slice(2).map((line) => line.trim().split(/\s{2,}/)).filter((parts) => parts[0]);
+  const xmls = await virshBatch(rows.map(([name]) => ["net-dumpxml", name]));
+  return rows.map(([name, active, autostart], i) => ({
+    name,
+    active: active === "active",
+    autostart: autostart === "yes",
+    persistent: true,
+    ...(xmls[i] ? describeNetworkXml(xmls[i]) : { mode: "isolated" }),
+  }));
 }
 
-function validateNetworkName(value: string, field: string): string {
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(value)) {
+function validateNetworkName(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(value)) {
     throw new Error(`Invalid ${field}: only alphanumeric characters, hyphens, and underscores are allowed`);
   }
   return value;
 }
 
+/** First address for the host, and the DHCP range (.100 to .200 in a /24, the whole rest of a smaller one). */
+export function planSubnet(subnet: unknown) {
+  const m = typeof subnet === "string" ? subnet.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/) : null;
+  const ip = m ? ipv4ToInt(m[1]) : NaN;
+  const cidr = parseInt(m?.[2] ?? "24", 10);
+  if (Number.isNaN(ip) || cidr < 8 || cidr > 29) throw new Error("Invalid subnet: must be an IPv4 network such as 192.168.100.0/24 (/8 to /29)");
+  const size = 2 ** (32 - cidr);
+  const base = Math.floor(ip / size) * size;
+  const text = (value: number) => [24, 16, 8, 0].map((shift) => Math.floor(value / 2 ** shift) % 256).join(".");
+  return {
+    gateway: text(base + 1),
+    netmask: text(2 ** 32 - size),
+    dhcpStart: text(size >= 256 ? base + 100 : base + 2),
+    dhcpEnd: text(size >= 256 ? base + 200 : base + size - 2),
+  };
+}
+
 async function createVirtualNetwork(p: Record<string, unknown>) {
-  const name = validateNetworkName(p.name as string, "network name");
-  const subnet = (p.subnet as string) ?? "192.168.100.0/24";
-  const rawMode = (p.mode as string) ?? "nat";
-  if (!["nat", "route", "bridge", "isolated"].includes(rawMode)) {
+  const name = validateNetworkName(p.name, "network name");
+  const mode = p.mode ?? "nat";
+  if (typeof mode !== "string" || !["nat", "route", "bridge", "isolated"].includes(mode)) {
     throw new Error("Invalid network mode: must be nat, route, bridge, or isolated");
   }
-  const mode = rawMode;
-  const dhcp = (p.dhcp as boolean) ?? true;
-  const bridgeName = validateNetworkName((p.bridgeName as string) ?? `vnet-${name}`, "bridge name");
-  const [networkIp, cidrStr] = subnet.split("/");
-  const cidr = parseInt(cidrStr ?? "24", 10);
-  const parts = networkIp.split(".");
-  const gateway = `${parts[0]}.${parts[1]}.${parts[2]}.1`;
-  const dhcpStart = `${parts[0]}.${parts[1]}.${parts[2]}.100`;
-  const dhcpEnd = `${parts[0]}.${parts[1]}.${parts[2]}.200`;
-  const netmask = cidr >= 24 ? "255.255.255.0" : "255.255.0.0";
+  const { gateway, netmask, dhcpStart, dhcpEnd } = planSubnet(p.subnet ?? "192.168.100.0/24");
+  const dhcp = p.dhcp !== false;
+  // 15 characters is the kernel's limit for an interface name.
+  const defaultBridge = `vnet-${name}`.length <= 15 && !name.includes(".") ? `vnet-${name}` : `vnet-${createHash("sha256").update(name).digest("hex").slice(0, 10)}`;
+  const bridgeName = p.bridgeName ? validateIfName(p.bridgeName, "bridge name") : defaultBridge;
 
-  const forward = mode === "isolated" ? "" : `<forward mode="${mode}"/>`;
-  const dhcpSection = dhcp ? `<dhcp><range start="${dhcpStart}" end="${dhcpEnd}"/></dhcp>` : "";
-  const xml = `<network>
+  // `net-define` silently replaces a network of the same name, under the
+  // machines that use it.
+  if ((await virsh("net-list", "--all", "--name")).split("\n").some((line) => line.trim() === name)) throw new Error(`Network ${name} already exists`);
+  const bridgeExists = await fs.access(`/sys/class/net/${bridgeName}`).then(() => true, () => false);
+  if (mode === "bridge" && !bridgeExists) throw new Error(`Bridge ${bridgeName} does not exist`);
+  if (mode !== "bridge" && bridgeExists) throw new Error(`Interface ${bridgeName} already exists`);
+
+  // In bridge mode the network only points at an existing bridge: libvirt
+  // refuses an address there.
+  const xml = mode === "bridge"
+    ? `<network>
   <name>${name}</name>
-  ${forward}
+  <forward mode="bridge"/>
+  <bridge name="${bridgeName}"/>
+</network>`
+    : `<network>
+  <name>${name}</name>
+  ${mode === "isolated" ? "" : `<forward mode="${mode}"/>`}
   <bridge name="${bridgeName}" stp="on" delay="0"/>
   <ip address="${gateway}" netmask="${netmask}">
-    ${dhcpSection}
+    ${dhcp ? `<dhcp><range start="${dhcpStart}" end="${dhcpEnd}"/></dhcp>` : ""}
   </ip>
 </network>`;
 
   const tmp = runnerTmpFile(`auxinux-net-${Date.now()}.xml`);
   await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
-    await execFileAsync("virsh", ["net-define", tmp]);
-    await execFileAsync("virsh", ["net-start", name]);
-    await execFileAsync("virsh", ["net-autostart", name]);
+    await virsh("net-define", tmp);
+    try {
+      await virsh("net-start", name);
+      await virsh("net-autostart", name);
+    } catch (error) {
+      // libvirt refuses a subnet the host already uses, for instance.
+      await virsh("net-destroy", name).catch(() => {});
+      await virsh("net-undefine", name).catch(() => {});
+      throw error;
+    }
   } finally {
     await fs.unlink(tmp).catch(() => {});
   }
   return { ok: true };
 }
 
-async function deleteVirtualNetwork(name: string) {
-  await execFileAsync("virsh", ["net-destroy", name]).catch(() => {});
-  await execFileAsync("virsh", ["net-undefine", name]);
+async function deleteVirtualNetwork(rawName: unknown) {
+  const name = validateNetworkName(rawName, "network name");
+  const domains = await listDomainNames();
+  const xmls = await virshBatch(domains.map((domain) => ["dumpxml", domain]));
+  const users = domains.filter((_, i) => new RegExp(`<source\\b[^>]*\\bnetwork=['"]${name.replace(/\./g, "\\.")}['"]`).test(xmls[i]));
+  if (users.length > 0) throw new Error(`Network ${name} is used by ${users.join(", ")}: they could not start any more. Move them to another network first`);
+  await virsh("net-destroy", name).catch(() => {});
+  await virsh("net-undefine", name);
   return { ok: true };
 }
 
 async function listInterfaces() {
   try {
-    const { stdout } = await execFileAsync("ip", ["-j", "addr", "show"]);
-    const ifaces = JSON.parse(stdout) as Array<{
-      ifname: string;
-      flags: string[];
-      address: string;
-      mtu: number;
-      addr_info?: Array<{ family: string; local: string; prefixlen: number }>;
-    }>;
+    const ifaces = await ipJson<IpAddrEntry[]>("addr", "show");
     return ifaces.map((iface) => ({
       name: iface.ifname,
       state: iface.flags.includes("UP") ? "UP" : "DOWN",
