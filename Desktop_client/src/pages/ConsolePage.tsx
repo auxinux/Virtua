@@ -1,15 +1,17 @@
 import { Boxes, ChevronsDown, ChevronsUp, Container, Expand, Minimize2, Monitor, PanelLeftClose, PanelLeftOpen, Play, RotateCcw, Search, Square } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useState } from "react";
 import { NavLink, useNavigate, useParams } from "react-router-dom";
 import { GraphicalConsole } from "@/components/GraphicalConsole";
+import { isStoppedState } from "@/components/consoleSession";
 import { MetricBar } from "@/components/MetricBar";
 import { StatusBadge } from "@/components/StatusBadge";
-import { TextConsole } from "@/components/TextConsole";
 import { virtuaClient } from "@/api/virtuaClient";
 import type { ConsoleMode, PowerAction, ResourceKind, VirtuaResource, VirtuaUser } from "@/types";
 import { useLanguage } from "@/i18n";
 import { setConsolePrefs, useConsolePrefs } from "@/consolePrefs";
+
+const TextConsole = lazy(() => import("@/components/TextConsole").then((m) => ({ default: m.TextConsole })));
 
 const kindIcons: Record<ResourceKind, typeof Monitor> = {
   vm: Monitor,
@@ -19,10 +21,6 @@ const kindIcons: Record<ResourceKind, typeof Monitor> = {
 
 function isRunningState(state: string) {
   return ["running", "run", "active", "started", "up"].includes(state.toLowerCase());
-}
-
-function isStoppedState(state: string) {
-  return ["stopped", "stop", "inactive", "shutoff", "shut off", "down", "exited"].includes(state.toLowerCase());
 }
 
 function guestAgentLabel(resource: VirtuaResource, t: (k: string) => string) {
@@ -85,7 +83,7 @@ function StopChoiceDialog({
   );
 }
 
-function ResourceListItem({ resource, onContextMenu }: { resource: VirtuaResource; onContextMenu: (event: MouseEvent, resource: VirtuaResource) => void }) {
+const ResourceListItem = memo(function ResourceListItem({ resource, onContextMenu }: { resource: VirtuaResource; onContextMenu: (event: MouseEvent, resource: VirtuaResource) => void }) {
   const Icon = kindIcons[resource.kind];
 
   return (
@@ -106,13 +104,13 @@ function ResourceListItem({ resource, onContextMenu }: { resource: VirtuaResourc
         </div>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-medium">{resource.name}</p>
-          <p className="truncate text-xs text-virtua-muted">{resource.node} / {resource.ip}</p>
+          <p className="truncate text-xs text-virtua-muted">{[resource.node, resource.ip].filter(Boolean).join(" / ")}</p>
         </div>
         <StatusBadge status={resource.state} />
       </div>
     </NavLink>
   );
-}
+});
 
 function ResourceContextMenu({
   resource,
@@ -359,7 +357,7 @@ export function ConsolePage({
   const showDetails = !prefs.focus && !prefs.detailsCollapsed;
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<ResourceKind | "all">("all");
-  const [mode, setMode] = useState<ConsoleMode>("text");
+  const [chosenMode, setChosenMode] = useState<{ id: string; mode: ConsoleMode } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ resource: VirtuaResource; x: number; y: number } | null>(null);
   const [stopChoiceResource, setStopChoiceResource] = useState<VirtuaResource | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);
@@ -393,18 +391,15 @@ export function ConsolePage({
     }
   }, [navigate, resourceId, selectedResource]);
 
-  useEffect(() => {
-    if (selectedResource && !selectedResource.consoleModes.includes(mode)) {
-      setMode(selectedResource.consoleModes[0]);
-    }
-  }, [mode, selectedResource]);
+  // Derived, not corrected afterwards by an effect: selecting a machine first
+  // opened a console in the previous one's mode, then a second one.
+  const modes = selectedResource?.consoleModes ?? [];
+  const mode: ConsoleMode = chosenMode && chosenMode.id === selectedResource?.id && modes.includes(chosenMode.mode)
+    ? chosenMode.mode
+    : selectedResource?.kind === "vm" && modes.includes("graphical") ? "graphical" : modes[0] ?? "text";
+  const setMode = (next: ConsoleMode) => selectedResource && setChosenMode({ id: selectedResource.id, mode: next });
 
-  useEffect(() => {
-    if (!selectedResource) return;
-    setMode(selectedResource.kind === "vm" && selectedResource.consoleModes.includes("graphical") ? "graphical" : selectedResource.consoleModes[0]);
-  }, [selectedResource?.id]);
-
-  const openContextMenu = (event: MouseEvent, resource: VirtuaResource) => {
+  const openContextMenu = useCallback((event: MouseEvent, resource: VirtuaResource) => {
     event.preventDefault();
     event.stopPropagation();
     const menuWidth = 256;
@@ -414,7 +409,7 @@ export function ConsolePage({
       x: Math.min(event.clientX, window.innerWidth - menuWidth - 8),
       y: Math.min(event.clientY, window.innerHeight - menuHeight - 8),
     });
-  };
+  }, []);
 
   const runContextPowerAction = async (resource: VirtuaResource, action: PowerAction) => {
     setContextError(null);
@@ -610,7 +605,7 @@ export function ConsolePage({
               onChanged={onChanged}
               toolbarExtras={!showDetails ? foldedControls : undefined}
             />
-          ) : <TextConsole resource={selectedResource} />}
+          ) : <Suspense fallback={null}><TextConsole resource={selectedResource} /></Suspense>}
           {!showDetails && (mode !== "graphical" || !selectedResource.permissions.canConsole) ? (
             // The text console has no action bar: a corner control, faint
             // until hovered, brings the bars back.
@@ -629,7 +624,7 @@ export function ConsolePage({
           onClose={() => setContextMenu(null)}
           onConsole={() => {
             navigate(`/console/${contextMenu.resource.id}`);
-            if (contextMenu.resource.kind === "vm" && contextMenu.resource.consoleModes.includes("graphical")) setMode("graphical");
+            if (contextMenu.resource.kind === "vm" && contextMenu.resource.consoleModes.includes("graphical")) setChosenMode({ id: contextMenu.resource.id, mode: "graphical" });
             setContextMenu(null);
           }}
           onConfig={() => {

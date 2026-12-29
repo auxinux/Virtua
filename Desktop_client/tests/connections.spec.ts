@@ -377,3 +377,38 @@ test("the polling settles down when nothing happens and stops when hidden", asyn
   await page.clock.runFor(120_000);
   expect(server.sent).toHaveLength(0);
 });
+
+test("the buttons act on the row that was clicked, not on the first one", async ({ page }) => {
+  const server = new FakeServer("https://a.lan:8441", "andre", "alpha");
+  const rights = { canView: true, canPower: true, canConsole: true, canSnapshot: true, canCreate: true };
+  server.resources = ["un", "deux", "trois"].map((name) => ({ id: `vm:${name}`, type: "vm", name, node: "alpha", state: "stopped", permissions: rights }));
+  await signedIn(page, [server]);
+  await page.goto("/#/vms");
+  await page.getByRole("row", { name: /deux/ }).getByText("alpha").click();
+  await page.getByRole("button", { name: "Demarrer", exact: true }).click();
+  await expect.poll(() => server.sent.filter((r) => r.method === "POST" && !r.path.includes("/auth/")).map((r) => decodeURIComponent(r.path))).toEqual([expect.stringContaining("vm:deux")]);
+  await page.locator("main").getByRole("link", { name: "trois" }).click();
+  await expect(page).toHaveURL(/resources\/vm:trois/);
+});
+
+test("polls that bring nothing new do not redraw the page", async ({ page }) => {
+  const server = new FakeServer("https://a.lan:8441", "andre", "alpha");
+  server.resources = Array.from({ length: 200 }, (_, i) => ({ id: `vm:m${i}`, type: "vm", name: `m${i}`, node: "alpha", state: "running", cpuPercent: 1, permissions: { canView: true } }));
+  await signedIn(page, [server]);
+  await page.goto("/#/vms");
+  await expect(page.getByRole("link", { name: "m199" })).toBeVisible();
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => {
+    (window as any).mutations = [];
+    new MutationObserver((records) => records.forEach((r) => (window as any).mutations.push((r.target as any).parentElement?.closest("tr") ? "row" : "other")))
+      .observe(document.querySelector("main")!, { subtree: true, childList: true, characterData: true, attributes: true });
+  });
+  const polls = () => server.count("/api/desktop/resources");
+  const before = polls();
+  await expect.poll(polls, { timeout: 30_000 }).toBeGreaterThanOrEqual(before + 2);
+  expect(await page.evaluate(() => (window as any).mutations)).toEqual([]);
+  // One machine changed: one cell of one row.
+  (server.resources[42] as any).cpuPercent = 55;
+  await expect(page.getByRole("row", { name: /m42 / })).toContainText("55%", { timeout: 20_000 });
+  expect(await page.evaluate(() => (window as any).mutations.length)).toBeLessThanOrEqual(2);
+});

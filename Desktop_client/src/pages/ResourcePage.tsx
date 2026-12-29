@@ -3,7 +3,7 @@ import { cpuOptions, diskBusLabels, labelled, legacyNetworkOptions, machineOptio
 import { QuickCreatePanel, type WindowsLanguage } from "@/components/QuickCreatePanel";
 import { Boxes, Container, Loader2, Monitor, Plus, Play, RotateCcw, Square, Terminal } from "lucide-react";
 import type { FormEvent } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams, Link, useNavigate } from "react-router-dom";
 import { virtuaClient, type CreateResourcePayload } from "@/api/virtuaClient";
 import { guessGuestOs } from "@/api/localVirtua";
@@ -670,6 +670,43 @@ function CreateResourceDialog({
   );
 }
 
+/** Memoized: a poll that changes one machine draws one row again. */
+const ResourceRow = memo(function ResourceRow({ resource, selected, onSelect, onOpen }: {
+  resource: VirtuaResource;
+  selected: boolean;
+  onSelect: (id: string) => void;
+  onOpen: (id: string) => void;
+}) {
+  const Icon = icons[resource.kind];
+  return (
+    // One click selects the machine the buttons above act on (they always
+    // acted on the first of the list); its name, or a double click, opens it.
+    <tr
+      aria-selected={selected}
+      onClick={() => onSelect(resource.id)}
+      onDoubleClick={() => onOpen(resource.id)}
+      className={`cursor-pointer transition-colors hover:bg-virtua-panelHover ${selected ? "bg-virtua-accentSoft/35" : ""}`}
+    >
+      <td className="px-4 py-3">
+        <div className="flex items-center gap-2">
+          <Icon className="h-4 w-4 text-virtua-accent" />
+          <Link to={`/resources/${resource.id}`} className="font-medium text-virtua-text hover:text-virtua-accent hover:underline">
+            {resource.name}
+          </Link>
+        </div>
+      </td>
+      <td className="px-4 py-3 text-virtua-muted">{resource.kind.toUpperCase()}</td>
+      <td className="px-4 py-3 text-virtua-muted">{resource.node}</td>
+      <td className="px-4 py-3"><StatusBadge status={resource.state} /></td>
+      <td className="px-4 py-3 text-virtua-muted">{formatPercent(resource.cpu)}</td>
+      <td className="px-4 py-3 text-virtua-muted">{formatPercent(resource.memory)}</td>
+      <td className="px-4 py-3 font-mono text-xs text-virtua-muted">{resource.ip ?? "n/a"}</td>
+      <td className="px-4 py-3 text-virtua-muted">{resource.uptime ?? "n/a"}</td>
+      <td className="px-4 py-3 text-virtua-muted">{resource.image}</td>
+    </tr>
+  );
+});
+
 export function ResourcePage({
   kind,
   resources,
@@ -694,6 +731,7 @@ export function ResourcePage({
   onChanged?: () => void | Promise<void>;
 }) {
   const navigate = useNavigate();
+  const openResource = useCallback((id: string) => navigate(`/resources/${id}`), [navigate]);
   const visibleResources = useMemo(() => kind === "all" ? resources : resources.filter((resource) => resource.kind === kind), [kind, resources]);
   const [selectedId, setSelectedId] = useState<string | null>(visibleResources[0]?.id ?? null);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
@@ -702,7 +740,7 @@ export function ResourcePage({
   // ?create=windows11&lang=fr-CA (AuxiNux Shell, --quick-create-windows).
   const [searchParams, setSearchParams] = useSearchParams();
   const [quickLanguage, setQuickLanguage] = useState<WindowsLanguage | undefined>(undefined);
-  const [showStopChoice, setShowStopChoice] = useState(false);
+  const [stopTarget, setStopTarget] = useState<VirtuaResource | null>(null);
   const selectedResource = visibleResources.find((resource) => resource.id === selectedId) ?? visibleResources[0];
   // The server declares creation rights per kind in /api/desktop/me; falling
   // back to "does the user already own something" hid the button from users who
@@ -726,12 +764,12 @@ export function ResourcePage({
     setSearchParams({}, { replace: true });
   }, [searchParams, canCreate, setSearchParams]);
 
-  const runAction = async (action: PowerAction) => {
-    if (!selectedResource) return;
+  const runAction = async (action: PowerAction, target = selectedResource) => {
+    if (!target) return;
     setPendingAction(action);
     setError(null);
     try {
-      await runResourceAction(selectedResource.id, action);
+      await runResourceAction(target.id, action);
       await onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err || "Action impossible"));
@@ -750,20 +788,20 @@ export function ResourcePage({
         <div className="flex flex-wrap gap-2">
           {canCreate ? <ActionButton label="Creer" icon={Plus} onClick={() => setShowCreate(true)} /> : null}
           <ActionButton label="Demarrer" icon={Play} disabled={!canStart} onClick={() => void runAction("start")} />
-          <ActionButton label="Arreter" icon={Square} disabled={!canStop} onClick={() => setShowStopChoice(true)} />
+          <ActionButton label="Arreter" icon={Square} disabled={!canStop} onClick={() => setStopTarget(selectedResource ?? null)} />
           <ActionButton label="Redemarrer" icon={RotateCcw} disabled={!canRestart} onClick={() => void runAction("restart")} />
           <ActionButton label="Console" icon={Terminal} disabled={!selectedResource?.permissions.canConsole} onClick={() => selectedResource && navigate(`/console/${selectedResource.id}`)} />
         </div>
       </div>
 
       {error ? <div className="rounded border border-virtua-red/50 bg-virtua-red/15 px-3 py-2 text-sm text-virtua-red">{error}</div> : null}
-      {showStopChoice && selectedResource ? (
+      {stopTarget ? (
         <StopChoiceDialog
-          resource={selectedResource}
-          onClose={() => setShowStopChoice(false)}
+          resource={stopTarget}
+          onClose={() => setStopTarget(null)}
           onChoose={(action) => {
-            setShowStopChoice(false);
-            void runAction(action);
+            setStopTarget(null);
+            void runAction(action, stopTarget);
           }}
         />
       ) : null}
@@ -784,40 +822,9 @@ export function ResourcePage({
             </tr>
           </thead>
           <tbody className="divide-y divide-virtua-border">
-            {visibleResources.map((resource) => {
-              const Icon = icons[resource.kind];
-              return (
-                <tr
-                  key={resource.id}
-                  onClick={() => navigate(`/resources/${resource.id}`)}
-                  className={`cursor-pointer transition-colors hover:bg-virtua-panelHover ${selectedResource?.id === resource.id ? "bg-virtua-accentSoft/35" : ""}`}
-                >
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-2">
-                      <Icon className="h-4 w-4 text-virtua-accent" />
-                      <Link
-                        to={`/resources/${resource.id}`}
-                        className="font-medium text-virtua-text hover:text-virtua-accent"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setSelectedId(resource.id);
-                        }}
-                      >
-                        {resource.name}
-                      </Link>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-virtua-muted">{resource.kind.toUpperCase()}</td>
-                  <td className="px-4 py-3 text-virtua-muted">{resource.node}</td>
-                  <td className="px-4 py-3"><StatusBadge status={resource.state} /></td>
-                  <td className="px-4 py-3 text-virtua-muted">{formatPercent(resource.cpu)}</td>
-                  <td className="px-4 py-3 text-virtua-muted">{formatPercent(resource.memory)}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-virtua-muted">{resource.ip ?? "n/a"}</td>
-                  <td className="px-4 py-3 text-virtua-muted">{resource.uptime ?? "n/a"}</td>
-                  <td className="px-4 py-3 text-virtua-muted">{resource.image}</td>
-                </tr>
-              );
-            })}
+            {visibleResources.map((resource) => (
+              <ResourceRow key={resource.id} resource={resource} selected={selectedResource?.id === resource.id} onSelect={setSelectedId} onOpen={openResource} />
+            ))}
             {visibleResources.length === 0 ? (
               <tr>
                 <td colSpan={9} className="px-4 py-10 text-center text-sm text-virtua-muted">

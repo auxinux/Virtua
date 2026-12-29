@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { connections, groupOf, loadConnections, useConnections, type ConnectionGroup, type SavedConnection } from "@/api/connections";
@@ -17,25 +17,26 @@ import { cloudActions, cloudSource, localActions, localSource, proxmoxActions, p
 import type { UsageMode } from "@/types";
 
 // One chunk per page: the window opens without the consoles (xterm, noVNC,
-// SPICE), by far the largest part of the code.
-const loadConsole = () => import("@/pages/ConsolePage").then((m) => ({ default: m.ConsolePage }));
-const loadResources = () => import("@/pages/ResourcePage").then((m) => ({ default: m.ResourcePage }));
+// SPICE), by far the largest part of the code. Memoized: their props only
+// change with what they show.
+const loadConsole = () => import("@/pages/ConsolePage").then((m) => ({ default: memo(m.ConsolePage) }));
+const loadResources = () => import("@/pages/ResourcePage").then((m) => ({ default: memo(m.ResourcePage) }));
 const ConsolePage = lazy(loadConsole);
 const ResourcePage = lazy(loadResources);
-const Dashboard = lazy(() => import("@/pages/Dashboard").then((m) => ({ default: m.Dashboard })));
-const ResourceDetailPage = lazy(() => import("@/pages/ResourceDetailPage").then((m) => ({ default: m.ResourceDetailPage })));
-const SettingsPage = lazy(() => import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
-const LocalSettingsPage = lazy(() => import("@/pages/LocalSettingsPage").then((m) => ({ default: m.LocalSettingsPage })));
-const StoragePage = lazy(() => import("@/pages/StoragePage").then((m) => ({ default: m.StoragePage })));
-const TasksPage = lazy(() => import("@/pages/TasksPage").then((m) => ({ default: m.TasksPage })));
-const UnifiedPage = lazy(() => import("@/pages/UnifiedPage").then((m) => ({ default: m.UnifiedPage })));
-const DisposablePage = lazy(() => import("@/pages/DisposablePage").then((m) => ({ default: m.DisposablePage })));
-const ProxmoxResourcesPage = lazy(() => import("@/pages/ProxmoxResourcesPage").then((m) => ({ default: m.ProxmoxResourcesPage })));
-const ProxmoxDetailPage = lazy(() => import("@/pages/ProxmoxDetailPage").then((m) => ({ default: m.ProxmoxDetailPage })));
-const UsageModePage = lazy(() => import("@/pages/UsageModePage").then((m) => ({ default: m.UsageModePage })));
-const AuthPage = lazy(() => import("@/pages/AuthPage").then((m) => ({ default: m.AuthPage })));
-const ProxmoxAuthPage = lazy(() => import("@/pages/ProxmoxAuthPage").then((m) => ({ default: m.ProxmoxAuthPage })));
-const EngineSetup = lazy(() => import("@/components/EngineSetup").then((m) => ({ default: m.EngineSetup })));
+const Dashboard = lazy(() => import("@/pages/Dashboard").then((m) => ({ default: memo(m.Dashboard) })));
+const ResourceDetailPage = lazy(() => import("@/pages/ResourceDetailPage").then((m) => ({ default: memo(m.ResourceDetailPage) })));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage").then((m) => ({ default: memo(m.SettingsPage) })));
+const LocalSettingsPage = lazy(() => import("@/pages/LocalSettingsPage").then((m) => ({ default: memo(m.LocalSettingsPage) })));
+const StoragePage = lazy(() => import("@/pages/StoragePage").then((m) => ({ default: memo(m.StoragePage) })));
+const TasksPage = lazy(() => import("@/pages/TasksPage").then((m) => ({ default: memo(m.TasksPage) })));
+const UnifiedPage = lazy(() => import("@/pages/UnifiedPage").then((m) => ({ default: memo(m.UnifiedPage) })));
+const DisposablePage = lazy(() => import("@/pages/DisposablePage").then((m) => ({ default: memo(m.DisposablePage) })));
+const ProxmoxResourcesPage = lazy(() => import("@/pages/ProxmoxResourcesPage").then((m) => ({ default: memo(m.ProxmoxResourcesPage) })));
+const ProxmoxDetailPage = lazy(() => import("@/pages/ProxmoxDetailPage").then((m) => ({ default: memo(m.ProxmoxDetailPage) })));
+const UsageModePage = lazy(() => import("@/pages/UsageModePage").then((m) => ({ default: memo(m.UsageModePage) })));
+const AuthPage = lazy(() => import("@/pages/AuthPage").then((m) => ({ default: memo(m.AuthPage) })));
+const ProxmoxAuthPage = lazy(() => import("@/pages/ProxmoxAuthPage").then((m) => ({ default: memo(m.ProxmoxAuthPage) })));
+const EngineSetup = lazy(() => import("@/components/EngineSetup").then((m) => ({ default: memo(m.EngineSetup) })));
 
 /** The pages most used next, fetched while the window is idle. */
 function preloadPages() {
