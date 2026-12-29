@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { reconcileStorageMounts } from "./storageReconcile";
+import { existingPoolAction, reconcileStorageMounts } from "./storageReconcile";
 
 describe("reconcileStorageMounts", () => {
   it("reconciles every enabled storage on every non-offline node", async () => {
@@ -39,5 +39,27 @@ describe("reconcileStorageMounts", () => {
 
     expect(mount).toHaveBeenCalledTimes(2);
     expect(result.failures).toEqual([{ node: "node1", storage: "bad", error: "mount failed" }]);
+  });
+});
+
+describe("existingPoolAction", () => {
+  it("never removes a share whose server is only slow or restarting", () => {
+    for (const type of ["nfs", "nfs4", "cifs", "smbfs", "glusterfs"]) {
+      expect(existingPoolAction({ type, mounted: false, mountIssue: "access-timeout" })).toBe("wait");
+      expect(existingPoolAction({ type, mounted: false, mountIssue: "access-error" })).toBe("wait");
+    }
+  });
+
+  it("mounts again what is not mounted, or whose daemon died", () => {
+    expect(existingPoolAction({ type: "nfs", mounted: false, mountIssue: "not-mounted" })).toBe("remount");
+    expect(existingPoolAction({ type: "nfs", mounted: false, mountIssue: "disconnected" })).toBe("remount");
+    expect(existingPoolAction({ type: "s3", mounted: false, mountIssue: "access-timeout" })).toBe("remount");
+    expect(existingPoolAction({ type: "nfs", mounted: false })).toBe("remount"); // older node
+  });
+
+  it("uses a healthy, unknown or local pool as it is", () => {
+    expect(existingPoolAction({ type: "nfs", mounted: true })).toBe("use");
+    expect(existingPoolAction({ type: "nfs" })).toBe("use");
+    expect(existingPoolAction({ type: "directory", mounted: false, mountIssue: "not-mounted" })).toBe("use");
   });
 });

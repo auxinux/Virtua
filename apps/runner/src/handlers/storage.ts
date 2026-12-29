@@ -111,7 +111,7 @@ const stuckProbes = new Set<string>();
  * action was blocked.
  */
 function probePath(target: string, readEntries: boolean, timeoutMs: number): Promise<void> {
-  if (stuckProbes.has(target)) return Promise.reject(new Error(`${target} does not respond`));
+  if (stuckProbes.has(target)) return Promise.reject(Object.assign(new Error(`${target} does not respond`), { code: "ETIMEDOUT" }));
   return new Promise((resolve, reject) => {
     const [cmd, args] = readEntries ? ["find", [target, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"]] : ["stat", ["-c", "%F", target]];
     const child = spawn(cmd as string, args as string[], { stdio: ["ignore", "ignore", "pipe"] });
@@ -121,7 +121,7 @@ function probePath(target: string, readEntries: boolean, timeoutMs: number): Pro
       stuckProbes.add(target);
       child.kill("SIGKILL");
       child.unref();
-      reject(new Error(`${target} does not respond (${timeoutMs} ms)`));
+      reject(Object.assign(new Error(`${target} does not respond (${timeoutMs} ms)`), { code: "ETIMEDOUT" }));
     }, timeoutMs);
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code) => { // not "exit": stderr has to be complete

@@ -43,3 +43,25 @@ export async function reconcileStorageMounts<N extends ReconcileNode, S extends 
 
   return { failures };
 }
+
+export interface NodePoolState {
+  type?: string;
+  mounted?: boolean;
+  /** Reported by nodes from 0.9.0. */
+  mountIssue?: string;
+}
+
+const NETWORK_TYPES = new Set(["nfs", "nfs4", "cifs", "smbfs", "glusterfs", "s3"]);
+
+/**
+ * What to do with a pool a node already knows.
+ *
+ * "wait": the share is mounted and its server does not answer. It resumes by
+ * itself when the server is back; removing the pool would force the unmount
+ * under the guests whose disks are on it.
+ */
+export function existingPoolAction(pool: NodePoolState): "use" | "wait" | "remount" {
+  if (!NETWORK_TYPES.has(pool.type ?? "") || pool.mounted !== false) return "use";
+  const unreachable = pool.mountIssue === "access-timeout" || pool.mountIssue === "access-error";
+  return pool.type !== "s3" && unreachable ? "wait" : "remount";
+}

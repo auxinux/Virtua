@@ -5940,8 +5940,13 @@ app.get("/api/internal/storage/pools", async (req, reply) => {
   // dead rclone mount is reported as unmounted and VDM can remount it.
   return Promise.all(pools.map(async (pool) => {
     let alive: boolean | undefined;
+    // Why it is not alive: a share that is mounted but does not answer comes
+    // back by itself, one that is not mounted has to be mounted again.
+    let mountIssue: string | undefined;
     try {
-      alive = (await callRunner<{ alive: boolean }>("storage_pool_alive", { path: pool.path })).alive;
+      const probe = await callRunner<{ alive: boolean; reason?: string }>("storage_pool_alive", { path: pool.path });
+      alive = probe.alive;
+      mountIssue = probe.reason;
     } catch {
       alive = undefined; // runner unreachable → unknown
     }
@@ -5951,6 +5956,7 @@ app.get("/api/internal/storage/pools", async (req, reply) => {
         ...pool,
         content: JSON.parse(pool.content),
         mounted: alive,
+        mountIssue,
         totalBytes: df.totalBytes,
         usedBytes: df.usedBytes,
         freeBytes: df.freeBytes,
@@ -5962,6 +5968,7 @@ app.get("/api/internal/storage/pools", async (req, reply) => {
         ...pool,
         content: JSON.parse(pool.content),
         mounted: alive,
+        mountIssue,
         totalBytes: pool.total_bytes,
         usedBytes: pool.used_bytes,
         freeBytes: 0,

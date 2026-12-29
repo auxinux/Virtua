@@ -6,7 +6,8 @@ export interface PoolLivenessDeps {
 
 export type PoolLiveness =
   | { alive: true }
-  | { alive: false; reason: "not-mounted" | "access-timeout" | "access-error" };
+  /** disconnected: this mount is dead for good (FUSE daemon gone, stale NFS handle). */
+  | { alive: false; reason: "not-mounted" | "access-timeout" | "access-error" | "disconnected" };
 
 const DEFAULT_ACCESS_TIMEOUT_MS = 2_000;
 
@@ -42,7 +43,9 @@ export async function probePoolAlive(poolPath: string, deps: PoolLivenessDeps): 
     const access = await settleWithin(deps.readDirectory(poolPath), deps.accessTimeoutMs ?? DEFAULT_ACCESS_TIMEOUT_MS);
     if (access.timedOut) return { alive: false, reason: "access-timeout" };
     return { alive: true };
-  } catch {
-    return { alive: false, reason: "access-error" };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ETIMEDOUT") return { alive: false, reason: "access-timeout" };
+    return { alive: false, reason: code === "ENOTCONN" || code === "ESTALE" ? "disconnected" : "access-error" };
   }
 }

@@ -35,7 +35,7 @@ import {
 } from "./security.js";
 import { selectRetainedBackups } from "./retention.js";
 import { parseLogSettings, serializeLogSettings, shouldLog, recordVdmLog, purgeOldLogs, LOG_SETTINGS_KEY, type VdmLogLevel, type VdmLogCategory, type VdmLogSettings } from "./logs.js";
-import { reconcileStorageMounts } from "./storageReconcile.js";
+import { existingPoolAction, reconcileStorageMounts } from "./storageReconcile.js";
 import { registerVdmDesktopApi, revokeUserDesktopDevices } from "./desktop.js";
 import { NodeCache, isUnreachable, tagInventory } from "./nodeCache.js";
 import { LeaderLease, LEASE_TTL_MS } from "./leader.js";
@@ -742,15 +742,16 @@ function mapJoinTokenRow(row: VdmJoinTokenRow) {
 async function ensureStorageMountedOnNode(node: VdmNodeRow, storage: VdmSharedStorageRow): Promise<string> {
   if (!storage.enabled) throw new Error(`Shared storage ${storage.name} is disabled`);
   // Check if a pool with this name already exists on the node
-  const localPools = await fetchNode<Array<{ name: string; path?: string; type?: string; mountSource?: string; mounted?: boolean }>>(node, "/api/internal/storage/pools");
+  const localPools = await fetchNode<Array<{ name: string; path?: string; type?: string; mountSource?: string; mounted?: boolean; mountIssue?: string }>>(node, "/api/internal/storage/pools");
   const existing = localPools.find((p) => p.name === storage.name);
   if (existing) {
     if (existing.path && existing.path !== storage.local_mount_path) throw new Error(`Storage ${storage.name} path mismatch on ${node.name}`);
     // Network/FUSE pools (NFS/SMB/GlusterFS/S3) can be registered in the node DB
     // while their mount died (rclone daemon gone, NFS timeout). If the node
     // reports the actual mount state and it is down, recreate the pool to remount.
-    const networkTypes = new Set(["nfs", "nfs4", "cifs", "smbfs", "glusterfs", "s3"]);
-    if (networkTypes.has(existing.type ?? "") && existing.mounted === false) {
+    const action = existingPoolAction(existing);
+    if (action === "wait") throw new Error(`Storage ${storage.name} does not answer on ${node.name}: its server is unreachable. It resumes by itself when the server is back.`);
+    if (action === "remount") {
       recordVdmLog(db, "warn", node.name, "storage", `Storage ${storage.name} registered but not mounted on ${node.name} — remounting`);
       await fetchNode(node, `/api/internal/storage/pools/${encodeURIComponent(storage.name)}`, { method: "DELETE" });
     } else {
