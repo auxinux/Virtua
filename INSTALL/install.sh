@@ -1960,7 +1960,12 @@ write_env_file() {
         info "Creating .env file"
     fi
 
-    cat > "$env_file" <<EOF
+    # Written aside and renamed: a full disk or a crash must not truncate the
+    # file that holds the session secret, and it is never world-readable.
+    local env_tmp="${env_file}.new"
+    rm -f -- "$env_tmp"
+    (umask 077; : > "$env_tmp")
+    cat > "$env_tmp" <<EOF
 # AuxiNux API — configuration
 AUXINUX_PORT=${env_port}
 AUXINUX_DATA_DIR=${env_data_dir}
@@ -1974,9 +1979,10 @@ VM_DISKS_DIR=${env_vm_disks_dir}
 NODE_ENV=${env_node_env}
 EOF
     if [[ -n "$extra_lines" ]]; then
-        printf '%s\n' "$extra_lines" >> "$env_file"
+        printf '%s\n' "$extra_lines" >> "$env_tmp"
     fi
-    chmod 0600 "$env_file"
+    chmod 0600 "$env_tmp"
+    mv -f -- "$env_tmp" "$env_file"
 }
 
 write_systemd_units() {
@@ -1999,9 +2005,15 @@ User=root
 Group=root
 WorkingDirectory=${INSTALL_DIR}/apps/runner
 ExecStart=/usr/bin/node "${INSTALL_DIR}/apps/runner/dist/runner.js"
-Restart=on-failure
+# "always": nobody is there to restart it by hand; systemctl stop still works.
+Restart=always
 RestartSec=5
 TimeoutStopSec=30
+# Only the runner itself is stopped, as for libvirtd and dockerd. S3 pools are
+# served by "rclone mount" processes it started: the default (control-group)
+# killed them at every update or restart, pulling the disks from under the
+# running guests. A network change or a backup in progress also completes.
+KillMode=process
 Environment=AUXINUX_RUNNER_SOCK=${AUXINUX_RUNNER_SOCK}
 RuntimeDirectory=auxinuxvirtual
 RuntimeDirectoryMode=0750
@@ -2030,7 +2042,7 @@ Group=root
 WorkingDirectory=${INSTALL_DIR}/apps/api
 EnvironmentFile=${INSTALL_DIR}/apps/api/.env
 ExecStart=/usr/bin/node "${INSTALL_DIR}/apps/api/dist/server.js"
-Restart=on-failure
+Restart=always
 RestartSec=5
 TimeoutStopSec=30
 StandardOutput=journal
@@ -2041,10 +2053,12 @@ LimitNPROC=8192
 # The API owns the host maintenance PTY. Keep setuid helpers available so
 # root shell commands such as apt, su, kernel packages and Debian package hooks
 # work normally from the web maintenance terminal.
+# No ProtectClock: it implies DeviceAllow=char-rtc, which turns the unit's
+# device access into an allow-list. Every block device was then refused in that
+# terminal: grub-install during a kernel upgrade, fdisk, mkfs, smartctl...
 NoNewPrivileges=false
 ProtectKernelTunables=false
 ProtectKernelModules=false
-ProtectClock=true
 RestrictSUIDSGID=false
 
 [Install]
