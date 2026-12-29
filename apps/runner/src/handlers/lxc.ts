@@ -321,8 +321,12 @@ async function ensureStableUsbLink(vendorId: string, productId: string, bus?: st
   await fs.access(currentHostPath);
   await fs.mkdir(STABLE_USB_DIR, { recursive: true });
   const stablePath = stableUsbHostPath(vendorId, productId);
-  await fs.rm(stablePath, { force: true });
-  await fs.symlink(currentHostPath, stablePath);
+  if (await fs.readlink(stablePath).catch(() => "") !== currentHostPath) {
+    const tmp = `${stablePath}.${process.pid}.tmp`;
+    await fs.rm(tmp, { force: true });
+    await fs.symlink(currentHostPath, tmp);
+    await fs.rename(tmp, stablePath);
+  }
   return { ...resolved, currentHostPath, stablePath };
 }
 

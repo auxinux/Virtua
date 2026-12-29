@@ -3,27 +3,39 @@ import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { writeFileAtomic } from "./atomicFile";
 import { detectSshPorts } from "./firewall";
+import { withKeyedLock } from "./guestOps";
+import { ReadCache } from "./readCache";
+import { listDomainNames, virshBatch } from "./virshCli";
 
 const execFileAsync = promisify(execFile);
 const LXC_DIR = process.env.LXC_DIR ?? "/var/lib/lxc";
 const AUXINUX_DATA_DIR = process.env.AUXINUX_DATA_DIR ?? "/var/lib/auxinuxvirtual";
 const STABLE_USB_DIR = path.join(AUXINUX_DATA_DIR, "usb");
 
+const reads = new ReadCache();
+
+async function aptStateStamp(): Promise<string> {
+  const files = ["/var/cache/apt/pkgcache.bin", "/var/lib/apt/lists", "/var/lib/dpkg/status", "/var/run/reboot-required"];
+  return (await Promise.all(files.map((file) => fs.stat(file).then((st) => st.mtimeMs, () => 0)))).join("-");
+}
+
 export async function handleSystem(action: string, params: unknown): Promise<unknown> {
   switch (action) {
     case "system_ping": return { pong: true, time: Date.now() };
-    case "system_stats": return getSystemStats();
-    case "system_info": return getSystemInfo();
+    case "system_stats": return reads.get("stats", 1000, getSystemStats);
+    case "system_info": return reads.get("info", 5000, getSystemInfo);
     case "system_disk_io": return getDiskIo();
-    case "system_services": return getServiceStatuses();
-    case "system_updates": return getUpdateStatus();
-    case "system_usb_devices": return getUsbDevices();
+    case "system_services": return reads.get("services", 2000, getServiceStatuses);
+    // Over a second of CPU: only again once apt or dpkg changed something.
+    case "system_updates": return reads.get(`updates:${await aptStateStamp()}`, 10 * 60_000, getUpdateStatus);
+    case "system_usb_devices": return reads.get("usb", 1000, getUsbDevices);
     case "system_gpu_devices": return getGpuDevices();
     case "system_reboot_safety": return getRebootSafety();
     case "system_ssh_status": return getSshAccessStatus();
-    case "system_ssh_set_mode": return setSshAccessMode(params as Record<string, unknown>);
-    case "system_ssh_generate_key": return generateSshAccessKey();
+    case "system_ssh_set_mode": return withKeyedLock("ssh-access", () => setSshAccessMode((params ?? {}) as Record<string, unknown>));
+    case "system_ssh_generate_key": return withKeyedLock("ssh-access", generateSshAccessKey);
     case "system_ssh_private_key": return getSshPrivateKey();
     case "system_reboot": return rebootHost();
     case "system_shutdown": return shutdownHost();
@@ -47,19 +59,24 @@ function stableUsbHostPath(vendorId: string, productId: string) {
 async function ensureStableUsbLink(vendorId: string, productId: string, bus: string, device: string) {
   const currentHostPath = `/dev/bus/usb/${bus}/${device}`;
   await fs.access(currentHostPath);
-  await fs.mkdir(STABLE_USB_DIR, { recursive: true });
   const stablePath = stableUsbHostPath(vendorId, productId);
-  await fs.rm(stablePath, { force: true });
-  await fs.symlink(currentHostPath, stablePath);
+  if (await fs.readlink(stablePath).catch(() => "") === currentHostPath) return;
+  await fs.mkdir(STABLE_USB_DIR, { recursive: true });
+  // In one step: a container starting at that moment must find the link.
+  const tmp = `${stablePath}.${process.pid}.tmp`;
+  await fs.rm(tmp, { force: true });
+  await fs.symlink(currentHostPath, tmp);
+  await fs.rename(tmp, stablePath);
 }
 
 async function collectAssignedUsbDevices() {
   const assignments = new Map<string, { type: "vm" | "lxc"; name: string }>();
 
   try {
-    const { stdout } = await execFileAsync("virsh", ["list", "--all", "--name"], { timeout: 5000 });
-    for (const name of stdout.trim().split("\n").filter(Boolean)) {
-      const { stdout: xml } = await execFileAsync("virsh", ["dumpxml", name], { timeout: 5000 });
+    const names = await listDomainNames();
+    const xmls = await virshBatch(names.map((name) => ["dumpxml", name]));
+    for (const [i, name] of names.entries()) {
+      const xml = xmls[i];
       for (const match of xml.matchAll(/<hostdev\b[\s\S]*?<\/hostdev>/gi)) {
         const block = match[0];
         if (!/type=['"]usb['"]/i.test(block)) continue;
@@ -286,15 +303,8 @@ async function getNetworkStats(): Promise<{ rxBytes: number; txBytes: number }> 
 
 async function getDiskUsage(): Promise<{ total: number; used: number; free: number }> {
   try {
-    const { stdout } = await execFileAsync("df", ["-B1", "--output=size,used,avail", "/"]);
-    const lines = stdout.trim().split("\n");
-    if (lines.length < 2) return { total: 0, used: 0, free: 0 };
-    const parts = lines[1].trim().split(/\s+/);
-    return {
-      total: parseInt(parts[0]) || 0,
-      used: parseInt(parts[1]) || 0,
-      free: parseInt(parts[2]) || 0,
-    };
+    const st = await fs.statfs("/");
+    return { total: st.blocks * st.bsize, used: (st.blocks - st.bfree) * st.bsize, free: st.bavail * st.bsize };
   } catch {
     return { total: 0, used: 0, free: 0 };
   }
@@ -353,17 +363,9 @@ async function getSystemInfo() {
     ip.startsWith("172.17.") ||      // docker0 default
     ip.startsWith("192.168.122.");   // libvirt virbr0 default
 
-  let allIps: string[] = [];
-  try {
-    const { stdout } = await execFileAsync("ip", ["-j", "addr", "show"]);
-    const ifaces = JSON.parse(stdout) as Array<{ ifname: string; addr_info: Array<{ family: string; local: string }> }>;
-    for (const iface of ifaces) {
-      if (iface.ifname === "lo") continue;
-      for (const addr of iface.addr_info || []) {
-        if (addr.family === "inet") allIps.push(addr.local);
-      }
-    }
-  } catch {}
+  const allIps = Object.entries(os.networkInterfaces())
+    .filter(([name]) => name !== "lo")
+    .flatMap(([, addresses]) => (addresses ?? []).filter((addr) => addr.family === "IPv4").map((addr) => addr.address));
 
   // publicIps: primary first, then any other non-infra IPs. Always a sane order
   // so the UI's publicIps[0] is the real reachable address.
@@ -398,53 +400,54 @@ async function getDiskIo() {
   }
 }
 
+/** `systemctl show a b c`: one block of KEY=value lines per unit, separated by an empty line. */
+export function parseUnitBlocks(stdout: string): Array<Record<string, string>> {
+  return stdout.split(/\n\s*\n/).map((block) => Object.fromEntries(block.split("\n").filter((line) => line.includes("=")).map((line) => {
+    const separator = line.indexOf("=");
+    return [line.slice(0, separator), line.slice(separator + 1)];
+  }))).filter((fields) => fields.Id);
+}
+
 async function getServiceStatuses() {
-  const results = await Promise.all(HEALTH_SERVICES.map(async (unit) => {
-    try {
-      const { stdout } = await execFileAsync("systemctl", [
-        "show",
-        unit,
-        "--no-page",
-        "--property=Id,Description,ActiveState,SubState,UnitFileState,Result,ExecMainStatus",
-      ]);
-      const fields = Object.fromEntries(stdout.trim().split("\n").filter(Boolean).map((line) => {
-        const [key, ...rest] = line.split("=");
-        return [key, rest.join("=")];
-      }));
-      const activeState = String(fields.ActiveState ?? "unknown");
-      const result = String(fields.Result ?? "");
-      const status =
-        activeState === "active" ? "running" :
-        activeState === "failed" ? "failed" :
-        activeState === "inactive" ? "inactive" :
-        activeState === "activating" ? "running" :
-        "unknown";
+  let units: Array<Record<string, string>> = [];
+  let failure = "Unable to read service state";
+  try {
+    const { stdout } = await execFileAsync("systemctl", [
+      "show", ...HEALTH_SERVICES, "--no-page",
+      "--property=Id,Names,Description,ActiveState,SubState,UnitFileState,Result,ExecMainStatus",
+    ], { timeout: 15_000 });
+    units = parseUnitBlocks(stdout);
+  } catch (error) {
+    if (error instanceof Error) failure = error.message;
+  }
+  return HEALTH_SERVICES.map((unit) => {
+    const fields = units.find((entry) => entry.Id === unit || entry.Names?.split(" ").includes(unit));
+    if (!fields) {
       return {
-        name: String(fields.Id ?? unit),
-        description: String(fields.Description ?? unit),
-        activeState,
-        subState: String(fields.SubState ?? ""),
-        unitFileState: String(fields.UnitFileState ?? ""),
-        result,
-        execMainStatus: Number(fields.ExecMainStatus ?? 0),
-        status,
-        errorReason: status === "failed" ? `${activeState}/${fields.SubState ?? "unknown"} (${result || "error"})` : undefined,
-      };
-    } catch (error) {
-      return {
-        name: unit,
-        description: unit,
-        activeState: "unknown",
-        subState: "unknown",
-        unitFileState: "unknown",
-        result: "unknown",
-        execMainStatus: 0,
-        status: "unknown",
-        errorReason: error instanceof Error ? error.message : "Unable to read service state",
+        name: unit, description: unit, activeState: "unknown", subState: "unknown", unitFileState: "unknown",
+        result: "unknown", execMainStatus: 0, status: "unknown", errorReason: failure,
       };
     }
-  }));
-  return results;
+    const activeState = String(fields.ActiveState ?? "unknown");
+    const result = String(fields.Result ?? "");
+    const status =
+      activeState === "active" ? "running" :
+      activeState === "failed" ? "failed" :
+      activeState === "inactive" ? "inactive" :
+      activeState === "activating" ? "running" :
+      "unknown";
+    return {
+      name: String(fields.Id ?? unit),
+      description: String(fields.Description ?? unit),
+      activeState,
+      subState: String(fields.SubState ?? ""),
+      unitFileState: String(fields.UnitFileState ?? ""),
+      result,
+      execMainStatus: Number(fields.ExecMainStatus ?? 0),
+      status,
+      errorReason: status === "failed" ? `${activeState}/${fields.SubState ?? "unknown"} (${result || "error"})` : undefined,
+    };
+  });
 }
 
 /**
@@ -495,7 +498,7 @@ async function execText(command: string, args: string[], timeout = 4000): Promis
 
 async function execSshd(args: string[], timeout = 5000): Promise<string> {
   let lastError: unknown;
-  for (const command of ["/usr/sbin/sshd", "/usr/local/sbin/sshd", "sshd"]) {
+  for (const command of process.env.VIRTUA_SSHD ? [process.env.VIRTUA_SSHD] : ["/usr/sbin/sshd", "/usr/local/sbin/sshd", "sshd"]) {
     try {
       const { stdout } = await execFileAsync(command, args, { timeout });
       return stdout.trim();
@@ -535,9 +538,10 @@ async function findSshUnit() {
 
 type SshAccessMode = "key-only" | "key-and-password" | "password-only";
 
-const SSH_DROPIN_DIR = "/etc/ssh/sshd_config.d";
+const SSH_ROOT = process.env.VIRTUA_SSH_ROOT ?? "";
+const SSH_DROPIN_DIR = `${SSH_ROOT}/etc/ssh/sshd_config.d`;
 const SSH_DROPIN_FILE = path.join(SSH_DROPIN_DIR, "90-auxinux-virtua.conf");
-const SSH_KEY_DIR = "/root/.ssh";
+const SSH_KEY_DIR = `${SSH_ROOT}/root/.ssh`;
 const SSH_KEY_PATH = path.join(SSH_KEY_DIR, "auxinux-virtua-admin_ed25519");
 const SSH_AUTHORIZED_KEYS = path.join(SSH_KEY_DIR, "authorized_keys");
 const SSH_KEY_MARKER = "auxinux-virtua-managed-admin-key";
@@ -629,23 +633,59 @@ async function setSshAccessMode(params: Record<string, unknown>) {
       "Cannot enable key-only SSH: no authorized public key exists for root. Generate the Virtua SSH key first, or install a key in /root/.ssh/authorized_keys.",
     );
   }
-  await fs.mkdir(SSH_DROPIN_DIR, { recursive: true });
-  await fs.writeFile(SSH_DROPIN_FILE, renderSshAccessConfig(mode), { mode: 0o644 });
-  await reloadSshService();
+  if (mode === "password-only" && !(await anyAccountHasPassword())) {
+    throw new Error("Cannot enable password-only SSH: no account of this server has a password. Set one first (passwd), or keep the key.");
+  }
+  const previous = await fs.readFile(SSH_DROPIN_FILE, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
+  await writeFileAtomic(SSH_DROPIN_FILE, renderSshAccessConfig(mode), { mode: 0o644 });
+  try {
+    await assertSshStaysReachable(mode);
+    await reloadSshService();
+  } catch (error) {
+    // Left in place, a refused file keeps sshd from starting at the next boot.
+    if (previous === null) await fs.rm(SSH_DROPIN_FILE, { force: true });
+    else await writeFileAtomic(SSH_DROPIN_FILE, previous, { mode: 0o644 });
+    await reloadSshService().catch(() => {});
+    throw error;
+  }
   return getSshAccessStatus();
+}
+
+/**
+ * sshd keeps the FIRST value it reads: another file of sshd_config.d (cloud
+ * images ship `50-cloud-init.conf` with PasswordAuthentication no) wins over
+ * ours. Turning keys off while passwords stay refused closes SSH for good.
+ */
+async function assertSshStaysReachable(mode: SshAccessMode) {
+  await execSshd(["-t"], 5000);
+  const effective = await getSshEffectiveConfig();
+  if (Object.values(effective).every((value) => !value)) return; // sshd -T unavailable
+  const yes = (value: string) => value === "yes";
+  const refused = mode === "password-only"
+    ? [["PasswordAuthentication", yes(effective.passwordAuthentication) || yes(effective.kbdInteractiveAuthentication)], ["PermitRootLogin", yes(effective.permitRootLogin)]] as const
+    : mode === "key-only" ? [["PubkeyAuthentication", yes(effective.pubkeyAuthentication)]] as const : [];
+  const blocked = refused.filter(([, ok]) => !ok).map(([name]) => name);
+  if (blocked.length > 0) {
+    throw new Error(`Another SSH configuration file overrides ${blocked.join(" and ")} (see /etc/ssh/sshd_config and /etc/ssh/sshd_config.d): this mode would lock everyone out, nothing was changed`);
+  }
+}
+
+async function anyAccountHasPassword(): Promise<boolean> {
+  const shadow = await fs.readFile(`${SSH_ROOT}/etc/shadow`, "utf8");
+  return shadow.split("\n").some((line) => /^[^:]+:\$/.test(line));
 }
 
 async function ensureManagedAuthorizedKey(publicKey: string) {
   await fs.mkdir(SSH_KEY_DIR, { recursive: true, mode: 0o700 });
   await fs.chmod(SSH_KEY_DIR, 0o700).catch(() => {});
   const managedLine = `${publicKey.trim()} ${SSH_KEY_MARKER}`;
-  const existing = await fs.readFile(SSH_AUTHORIZED_KEYS, "utf8").catch(() => "");
+  // Unreadable is not empty: the administrator's other keys are in there.
+  const existing = await fs.readFile(SSH_AUTHORIZED_KEYS, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
   const lines = existing
     .split("\n")
     .filter((line) => line.trim() && !line.includes(SSH_KEY_MARKER));
   lines.push(managedLine);
-  await fs.writeFile(SSH_AUTHORIZED_KEYS, `${lines.join("\n")}\n`, { mode: 0o600 });
-  await fs.chmod(SSH_AUTHORIZED_KEYS, 0o600).catch(() => {});
+  await writeFileAtomic(SSH_AUTHORIZED_KEYS, `${lines.join("\n")}\n`, { mode: 0o600 });
 }
 
 async function keyFingerprint(publicKeyPath: string) {
@@ -656,19 +696,21 @@ async function keyFingerprint(publicKeyPath: string) {
 async function generateSshAccessKey() {
   await fs.mkdir(SSH_KEY_DIR, { recursive: true, mode: 0o700 });
   await fs.chmod(SSH_KEY_DIR, 0o700).catch(() => {});
-  await fs.rm(SSH_KEY_PATH, { force: true }).catch(() => {});
-  await fs.rm(`${SSH_KEY_PATH}.pub`, { force: true }).catch(() => {});
+  // Beside the current pair, which stays valid until the new one is authorized.
+  const fresh = `${SSH_KEY_PATH}.new`;
+  await fs.rm(fresh, { force: true });
+  await fs.rm(`${fresh}.pub`, { force: true });
   const hostname = os.hostname() || "virtua";
   await execFileAsync("ssh-keygen", [
     "-t", "ed25519",
     "-N", "",
     "-C", `auxinux-virtua-admin@${hostname}`,
-    "-f", SSH_KEY_PATH,
+    "-f", fresh,
   ], { timeout: 10_000 });
-  await fs.chmod(SSH_KEY_PATH, 0o600).catch(() => {});
-  await fs.chmod(`${SSH_KEY_PATH}.pub`, 0o644).catch(() => {});
-  const publicKey = await fs.readFile(`${SSH_KEY_PATH}.pub`, "utf8");
-  await ensureManagedAuthorizedKey(publicKey);
+  await fs.chmod(fresh, 0o600);
+  await ensureManagedAuthorizedKey(await fs.readFile(`${fresh}.pub`, "utf8"));
+  await fs.rename(fresh, SSH_KEY_PATH);
+  await fs.rename(`${fresh}.pub`, `${SSH_KEY_PATH}.pub`);
   return getSshAccessStatus();
 }
 
