@@ -47,6 +47,7 @@ import {
   verifyAccessToken,
 } from "@auxinux/shared/dist/desktop/token.js";
 import { NodeRequestError, type VdmNodeRow } from "./nodeClient.js";
+import { NodeCache, type NodeRead } from "./nodeCache.js";
 
 type Role = "ADMIN" | "USER";
 
@@ -74,6 +75,10 @@ export interface VdmDesktopDeps {
   loginLockedFor?: (username: string, address: string) => number;
   onLoginFailed?: (username: string, address: string) => void;
   onLoginSucceeded?: (username: string, address: string) => void;
+  /** Node reads shared with the web panel (own cache when absent). */
+  nodeCache?: NodeCache;
+  /** Throws 409 while a task (backup, migration…) holds the resource. */
+  assertNotBusy?: (type: DesktopResourceType, node: string, name: string) => void;
 }
 
 const ACCESS_TTL_SEC = Math.max(60, Number.parseInt(process.env.AUXINUX_DESKTOP_ACCESS_TTL ?? "900", 10) || 900);
@@ -81,6 +86,13 @@ const REFRESH_TTL_DAYS = Math.max(1, Number.parseInt(process.env.AUXINUX_DESKTOP
 const DEVICE_IDLE_DAYS = Math.max(1, Number.parseInt(process.env.AUXINUX_DESKTOP_DEVICE_IDLE_DAYS ?? "14", 10) || 14);
 const PAIRING_TTL_MS = Math.max(60_000, Number.parseInt(process.env.AUXINUX_DESKTOP_PAIRING_TTL_MS ?? "600000", 10) || 600_000);
 const TOKEN_SECRET_KEY = "desktop.tokenSecret";
+/**
+ * A rotated refresh token stays usable this long by the installation it was
+ * issued to: when the answer carrying the new pair is lost (Wi-Fi roaming,
+ * laptop suspend), the client retries with the token it still has instead of
+ * being signed out forever.
+ */
+const REFRESH_ROTATION_GRACE_MS = 60_000;
 
 interface VdmUserRow {
   id: number;
@@ -100,7 +112,24 @@ interface DeviceRow {
   created_at: string;
   last_seen_at: string | null;
 }
-interface RefreshRow { id: string; device_id: string; expires_at: string; revoked: number }
+interface RefreshRow { id: string; device_id: string; expires_at: string; revoked: number; rotated_at: string | null }
+
+/**
+ * Sign every Desktop client of an account out. rotated_at is cleared so that a
+ * token rotated seconds ago cannot come back through the rotation grace.
+ */
+export function revokeUserDesktopDevices(db: Database.Database, userId: number): number {
+  return db.transaction(() => {
+    db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE device_id IN (SELECT id FROM vdm_desktop_devices WHERE user_id = ?)").run(userId);
+    return db.prepare("UPDATE vdm_desktop_devices SET revoked = 1, revoked_at = COALESCE(revoked_at, datetime('now')) WHERE user_id = ? AND revoked = 0").run(userId).changes;
+  })();
+}
+
+/** Refresh tokens nobody can use any more: every refresh leaves one behind. */
+export function purgeDesktopRefreshTokens(db: Database.Database, now = Date.now()): number {
+  return db.prepare("DELETE FROM vdm_desktop_refresh_tokens WHERE expires_at < ? OR (revoked = 1 AND (rotated_at IS NULL OR rotated_at < ?))")
+    .run(new Date(now).toISOString(), new Date(now - REFRESH_ROTATION_GRACE_MS).toISOString()).changes;
+}
 interface AuthContext { userId: number; role: Role; username: string; displayName: string | null; deviceId: string }
 
 interface ResourceRow {
@@ -108,6 +137,8 @@ interface ResourceRow {
   node: string;
   /** VM/LXC: name. Docker: container id (its stable key). */
   name: string;
+  /** The node does not answer: this is the last known row, its state is not. */
+  stale?: boolean;
   displayName?: string;
   state: string;
   cpuPercent?: number;
@@ -200,8 +231,10 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
   }
 
   function revokeDevice(deviceId: string): void {
-    db.prepare("UPDATE vdm_desktop_devices SET revoked = 1, revoked_at = COALESCE(revoked_at, datetime('now')) WHERE id = ?").run(deviceId);
-    db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1 WHERE device_id = ?").run(deviceId);
+    db.transaction(() => {
+      db.prepare("UPDATE vdm_desktop_devices SET revoked = 1, revoked_at = COALESCE(revoked_at, datetime('now')) WHERE id = ?").run(deviceId);
+      db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE device_id = ?").run(deviceId);
+    })();
   }
 
   function isDeviceExpired(device: DeviceRow): boolean {
@@ -223,7 +256,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         const wasInactive = !!existing.revoked || isDeviceExpired(existing);
         db.prepare("UPDATE vdm_desktop_devices SET name = ?, fingerprint = COALESCE(?, fingerprint), revoked = 0, revoked_at = NULL, last_seen_at = datetime('now'), last_ip = ? WHERE id = ?")
           .run(name, fingerprint ?? null, ip, existing.id);
-        if (wasInactive) db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1 WHERE device_id = ?").run(existing.id);
+        if (wasInactive) db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE device_id = ?").run(existing.id);
         return { deviceId: existing.id, created: wasInactive };
       }
     }
@@ -319,28 +352,43 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
 
   // ── Inventory across every enabled node ───────────────────────────────────
   // A full sweep is 3 list calls plus one stats call per running resource, per
-  // node, over the network. The client polls every 3 s and several endpoints
-  // need the same snapshot, so share one for a moment and drop it as soon as
-  // something changes.
-  const INVENTORY_TTL_MS = 2_000;
-  let inventoryCache: { at: number; rows: ResourceRow[] } | null = null;
+  // node, and the client polls every 3 s. The node cache shares those reads
+  // between clients and with the web panel, and keeps a node that is down or
+  // slow from delaying the others.
+  const cache = deps.nodeCache ?? new NodeCache({ fetch: (node, path, timeoutMs) => deps.fetchNode(node, path, { timeoutMs }) });
+  const STATS_TTL_MS = 5_000;
   let inventoryInFlight: Promise<ResourceRow[]> | null = null;
 
-  function invalidateInventory(): void {
-    inventoryCache = null;
+  function invalidateInventory(nodeName: string): void {
+    cache.invalidate(nodeName);
+    inventoryInFlight = null; // a sweep already running has read the old state
+  }
+
+  async function readList(node: VdmNodeRow, path: string): Promise<NodeRead<Array<Record<string, unknown>>>> {
+    try {
+      const read = await cache.read<Array<Record<string, unknown>>>(node, path);
+      return Array.isArray(read.data) ? read : { ...read, data: [] };
+    } catch {
+      return { data: [], stale: true, at: 0 };
+    }
+  }
+
+  /** Live figures are a bonus: without them the resource is still listed. */
+  async function readStats<T extends object>(node: VdmNodeRow, path: string): Promise<Partial<T>> {
+    try {
+      const read = await cache.read<T>(node, path, { ttlMs: STATS_TTL_MS, timeoutMs: 6_000 });
+      return read.stale || !read.data ? {} : read.data;
+    } catch {
+      return {};
+    }
   }
 
   async function listResources(): Promise<ResourceRow[]> {
-    if (inventoryCache && Date.now() - inventoryCache.at < INVENTORY_TTL_MS) return inventoryCache.rows;
     // Concurrent callers join the sweep already running instead of starting one.
     if (inventoryInFlight) return inventoryInFlight;
-    inventoryInFlight = collectResources()
-      .then((rows) => {
-        inventoryCache = { at: Date.now(), rows };
-        return rows;
-      })
-      .finally(() => { inventoryInFlight = null; });
-    return inventoryInFlight;
+    const sweep: Promise<ResourceRow[]> = collectResources().finally(() => { if (inventoryInFlight === sweep) inventoryInFlight = null; });
+    inventoryInFlight = sweep;
+    return sweep;
   }
 
   async function collectResources(): Promise<ResourceRow[]> {
@@ -349,17 +397,19 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
 
     await Promise.all(deps.enabledNodes().map(async (node) => {
       const [vms, lxc, docker] = await Promise.all([
-        deps.tryFetchNode<Array<Record<string, unknown>>>(node, "/api/internal/vms", []),
-        deps.tryFetchNode<Array<Record<string, unknown>>>(node, "/api/internal/lxc", []),
-        deps.tryFetchNode<Array<Record<string, unknown>>>(node, "/api/internal/docker/containers", []),
+        readList(node, "/api/internal/vms"),
+        readList(node, "/api/internal/lxc"),
+        readList(node, "/api/internal/docker/containers"),
       ]);
+      // The last known state of a machine on a silent node is a guess.
+      const stateOf = (list: NodeRead<unknown>, state: unknown) => list.stale ? "unknown" : String(state ?? "unknown");
 
-      for (const vm of vms) {
+      for (const vm of vms.data) {
         const name = String(vm.name);
-        const state = String(vm.state ?? "unknown");
+        const state = stateOf(vms, vm.state);
         const agentEnabled = vm.qemuAgentEnabled === true;
         const row: ResourceRow = {
-          type: "vm", node: node.name, name, state,
+          type: "vm", node: node.name, name, state, stale: vms.stale || undefined,
           displayName: typeof vm.displayName === "string" ? vm.displayName : undefined,
           cpuCores: typeof vm.vcpus === "number" ? vm.vcpus : undefined,
           memoryMib: typeof vm.memoryMb === "number" ? vm.memoryMb : undefined,
@@ -375,7 +425,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
               guestAgentEnabled?: boolean; guestAgentRunning?: boolean;
               guestAgentStatus?: ResourceRow["qemuGuestAgentStatus"]; ipAddresses?: string[];
             };
-            const stats = await deps.tryFetchNode<VmStats>(node, `/api/internal/vms/${encodeURIComponent(name)}/stats`, {});
+            const stats = await readStats<VmStats>(node, `/api/internal/vms/${encodeURIComponent(name)}/stats`);
             if (typeof stats.cpuPercent === "number") row.cpuPercent = Math.round(stats.cpuPercent * 10) / 10;
             if (typeof stats.memPercent === "number") row.memoryPercent = stats.memPercent;
             if (typeof stats.uptimeSeconds === "number") row.uptimeSeconds = stats.uptimeSeconds;
@@ -390,11 +440,11 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         }
       }
 
-      for (const container of lxc) {
+      for (const container of lxc.data) {
         const name = String(container.name);
         const ip = typeof container.ipAddress === "string" ? container.ipAddress.split("/")[0] : undefined;
         const row: ResourceRow = {
-          type: "lxc", node: node.name, name, state: String(container.state ?? "unknown"),
+          type: "lxc", node: node.name, name, state: stateOf(lxc, container.state), stale: lxc.stale || undefined,
           displayName: typeof container.displayName === "string" ? container.displayName : undefined,
           ipAddress: ip || undefined,
           ipAddresses: ip ? [ip] : undefined,
@@ -405,8 +455,8 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         out.push(row);
         if (row.state === "running") {
           enrich.push((async () => {
-            const stats = await deps.tryFetchNode<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number; uptimeSeconds?: number }>(
-              node, `/api/internal/lxc/${encodeURIComponent(name)}/stats`, {},
+            const stats = await readStats<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number; uptimeSeconds?: number }>(
+              node, `/api/internal/lxc/${encodeURIComponent(name)}/stats`,
             );
             if (typeof stats.cpuPercent === "number") row.cpuPercent = Math.round(stats.cpuPercent * 10) / 10;
             if (stats.memTotalBytes && stats.memUsedBytes !== undefined) {
@@ -417,20 +467,21 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         }
       }
 
-      for (const container of docker) {
+      for (const container of docker.data) {
         const id = String(container.id);
         const row: ResourceRow = {
           type: "docker", node: node.name, name: id,
           displayName: String(container.name ?? id),
-          state: String(container.state ?? "unknown"),
+          state: stateOf(docker, container.state),
+          stale: docker.stale || undefined,
           image: typeof container.image === "string" ? container.image : undefined,
           uptimeSeconds: parseDockerUptimeSeconds(typeof container.status === "string" ? container.status : undefined),
         };
         out.push(row);
         if (row.state === "running") {
           enrich.push((async () => {
-            const stats = await deps.tryFetchNode<{ cpuPercent?: number; memPercent?: number; uptimeSeconds?: number }>(
-              node, `/api/internal/docker/containers/${encodeURIComponent(id)}/stats`, {},
+            const stats = await readStats<{ cpuPercent?: number; memPercent?: number; uptimeSeconds?: number }>(
+              node, `/api/internal/docker/containers/${encodeURIComponent(id)}/stats`,
             );
             if (typeof stats.cpuPercent === "number") row.cpuPercent = Math.round(stats.cpuPercent * 10) / 10;
             if (typeof stats.memPercent === "number") row.memoryPercent = stats.memPercent;
@@ -464,6 +515,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
       displayName: row.displayName ?? row.name,
       state: row.state,
       node: row.node,
+      ...(row.stale ? { stale: true } : {}),
       cpuPercent: row.cpuPercent,
       memoryPercent: row.memoryPercent,
       cpuCores: row.cpuCores,
@@ -560,17 +612,20 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
   }
 
   // ── Node relays for the lifecycle verbs ───────────────────────────────────
+  // A guest gets 30 to 60 s to shut down before the node answers: the default
+  // 15 s reported a failure for a stop that was going well.
+  const POWER_TIMEOUT_MS = 120_000;
   const VM_ACTIONS = { start: "start", stop: "shutdown", restart: "reboot" } as const;
 
   async function runAction(type: DesktopResourceType, nodeName: string, name: string, action: "start" | "stop" | "restart") {
     const node = deps.getEnabledNode(nodeName);
     if (type === "vm") {
-      return deps.fetchNode(node, `/api/internal/vms/${encodeURIComponent(name)}/${VM_ACTIONS[action]}`, { method: "POST" });
+      return deps.fetchNode(node, `/api/internal/vms/${encodeURIComponent(name)}/${VM_ACTIONS[action]}`, { method: "POST", timeoutMs: POWER_TIMEOUT_MS });
     }
     if (type === "lxc") {
-      return deps.fetchNode(node, `/api/internal/lxc/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+      return deps.fetchNode(node, `/api/internal/lxc/${encodeURIComponent(name)}/${action}`, { method: "POST", timeoutMs: POWER_TIMEOUT_MS });
     }
-    return deps.fetchNode(node, `/api/internal/docker/containers/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+    return deps.fetchNode(node, `/api/internal/docker/containers/${encodeURIComponent(name)}/${action}`, { method: "POST", timeoutMs: POWER_TIMEOUT_MS });
   }
 
   /**
@@ -692,24 +747,46 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
   app.post("/api/desktop/auth/refresh", { config: { rateLimit: { max: 60, timeWindow: 60_000 } } }, handle(async (req, reply) => {
     const parsed = DesktopRefreshSchema.safeParse(req.body);
     if (!parsed.success) fail(400, "Invalid request");
-    const row = db.prepare("SELECT id, device_id, expires_at, revoked FROM vdm_desktop_refresh_tokens WHERE token_hash = ?")
-      .get(hashRefreshToken(parsed.data.refreshToken)) as RefreshRow | undefined;
-    if (!row || row.revoked || new Date(row.expires_at).getTime() < Date.now()) fail(401, "Invalid refresh token");
-    const device = getDevice.get(row.device_id) as DeviceRow | undefined;
-    if (!device || device.revoked) fail(401, "Device revoked");
-    if (parsed.data.installationId && device.installation_id && parsed.data.installationId !== device.installation_id) {
-      fail(401, "Installation mismatch");
-    }
-    if (isDeviceExpired(device)) {
-      revokeDevice(device.id);
-      fail(401, "Device expired");
-    }
-    const user = getUserById.get(device.user_id) as VdmUserRow | undefined;
-    if (!user) fail(401, "Account unavailable");
-    if (user.must_change_password) fail(403, "Change this account's password in the VDM web panel first");
-    // Rotate: the presented token dies, a fresh pair is minted.
-    db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1 WHERE id = ?").run(row.id);
-    return reply.send(issueTokensForDevice(device.id, user, deps.getClientIp(req)));
+    const { refreshToken, installationId } = parsed.data;
+    const ip = deps.getClientIp(req);
+    // Checks, rotation and insertion are one transaction: a crash or a busy
+    // database can never burn the old token without storing the new one. A
+    // refusal is returned, not thrown, so what it writes is kept.
+    type Outcome = { tokens: ReturnType<typeof issueTokensForDevice> } | { status: number; error: string };
+    const outcome = db.transaction((): Outcome => {
+      const row = db.prepare("SELECT id, device_id, expires_at, revoked, rotated_at FROM vdm_desktop_refresh_tokens WHERE token_hash = ?")
+        .get(hashRefreshToken(refreshToken)) as RefreshRow | undefined;
+      const now = Date.now();
+      if (!row || new Date(row.expires_at).getTime() < now) return { status: 401, error: "Invalid refresh token" };
+      const device = getDevice.get(row.device_id) as DeviceRow | undefined;
+      if (row.revoked) {
+        // Only a token replaced moments ago, presented by the installation it
+        // belongs to, may be used again. Logout, revocation and password
+        // changes clear rotated_at. The grace is counted from the first
+        // rotation: using it does not extend it.
+        const rotatedFor = row.rotated_at ? now - Date.parse(row.rotated_at) : Number.NaN;
+        const inGrace = rotatedFor >= 0 && rotatedFor < REFRESH_ROTATION_GRACE_MS
+          && !!installationId && !!device?.installation_id && installationId === device.installation_id;
+        if (!inGrace) return { status: 401, error: "Invalid refresh token" };
+      }
+      if (!device || device.revoked) return { status: 401, error: "Device revoked" };
+      if (installationId && device.installation_id && installationId !== device.installation_id) {
+        return { status: 401, error: "Installation mismatch" };
+      }
+      if (isDeviceExpired(device)) {
+        revokeDevice(device.id);
+        return { status: 401, error: "Device expired" };
+      }
+      const user = getUserById.get(device.user_id) as VdmUserRow | undefined;
+      if (!user) return { status: 401, error: "Account unavailable" };
+      if (user.must_change_password) return { status: 403, error: "Change this account's password in the VDM web panel first" };
+      if (!row.revoked) {
+        db.prepare("UPDATE vdm_desktop_refresh_tokens SET revoked = 1, rotated_at = ? WHERE id = ?").run(new Date(now).toISOString(), row.id);
+      }
+      return { tokens: issueTokensForDevice(device.id, user, ip) };
+    }).immediate();
+    if ("error" in outcome) fail(outcome.status, outcome.error);
+    return reply.send(outcome.tokens);
   }));
 
   app.post("/api/desktop/auth/logout", handle(async (req, reply) => {
@@ -865,7 +942,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         // The VM exists by now, so a NIC-model mismatch must not fail creation.
         await applyVmNetwork(node, input.name, undefined, input.networkModel).catch(() => undefined);
       }
-      invalidateInventory();
+      invalidateInventory(node.name);
       const id = handleFor("vm", node.name, input.name);
       deps.log("info", `Desktop created VM ${input.name} on ${node.name} (${ctx.username})`);
       return reply.send({ ok: true, resource: { id, type: "vm", name: input.name, displayName: input.name, node: node.name, state: "unknown", permissions: permissionsForRole(ctx.role) } });
@@ -888,7 +965,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         ...(input.nesting !== undefined ? { nesting: input.nesting } : {}),
       };
       await deps.fetchNode(node, "/api/internal/lxc", { method: "POST", timeoutMs: 15 * 60_000, body: JSON.stringify(payload) });
-      invalidateInventory();
+      invalidateInventory(node.name);
       const id = handleFor("lxc", node.name, input.name);
       deps.log("info", `Desktop created LXC ${input.name} on ${node.name} (${ctx.username})`);
       return reply.send({ ok: true, resource: { id, type: "lxc", name: input.name, displayName: input.name, node: node.name, state: "unknown", permissions: permissionsForRole(ctx.role) } });
@@ -917,7 +994,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     const created = await deps.fetchNode<{ id: string }>(node, "/api/internal/docker/containers", {
       method: "POST", timeoutMs: 15 * 60_000, body: JSON.stringify(payload),
     });
-    invalidateInventory();
+    invalidateInventory(node.name);
     const id = handleFor("docker", node.name, created.id);
     deps.log("info", `Desktop created Docker ${input.name} on ${node.name} (${ctx.username})`);
     return reply.send({ ok: true, resource: { id, type: "docker", name: created.id, displayName: input.name, node: node.name, state: "unknown", permissions: permissionsForRole(ctx.role) } });
@@ -933,6 +1010,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     if (patch.name !== undefined && patch.name !== res.name) {
       fail(400, "Renaming from the Desktop client is not supported through a manager");
     }
+    deps.assertNotBusy?.(res.type, res.node, res.name);
     const node = deps.getEnabledNode(res.node);
     const config: Record<string, unknown> = {};
     if (res.type === "vm") {
@@ -966,7 +1044,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
         await deps.fetchNode(node, `/api/internal/docker/containers/${encodeURIComponent(res.name)}/config`, { method: "PUT", body: JSON.stringify(config) });
       }
     }
-    invalidateInventory();
+    invalidateInventory(res.node);
     const rows = await listResources();
     const live = rows.find((row) => row.type === res.type && row.node === res.node && row.name === res.name);
     const row: ResourceRow = live ?? { type: res.type, node: res.node, name: res.name, state: "unknown" };
@@ -976,6 +1054,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
   app.delete("/api/desktop/resources/:id", lifecycleRateLimit, handle(async (req, reply) => {
     const ctx = authDesktop(req);
     const res = requireResource(ctx, (req.params as { id: string }).id, "canDelete");
+    deps.assertNotBusy?.(res.type, res.node, res.name);
     const node = deps.getEnabledNode(res.node);
     if (res.type === "vm") {
       await deps.fetchNode(node, `/api/internal/vms/${encodeURIComponent(res.name)}?deleteDisks=true`, { method: "DELETE", timeoutMs: 10 * 60_000 });
@@ -986,7 +1065,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     }
     db.prepare("DELETE FROM vdm_desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?")
       .run(res.type, res.node, res.name);
-    invalidateInventory();
+    invalidateInventory(res.node);
     deps.log("info", `Desktop deleted ${res.type} ${res.name} on ${res.node} (${ctx.username})`);
     return reply.send({ ok: true });
   }));
@@ -995,8 +1074,9 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
   const powerAction = (action: "start" | "stop" | "restart") => handle(async (req, reply) => {
     const ctx = authDesktop(req);
     const res = requireResource(ctx, (req.params as { id: string }).id, "canPower");
+    deps.assertNotBusy?.(res.type, res.node, res.name);
     const result = await runAction(res.type, res.node, res.name, action);
-    invalidateInventory();
+    invalidateInventory(res.node);
     return reply.send({ ok: true, result });
   });
   app.post("/api/desktop/resources/:id/actions/start", powerAction("start"));
@@ -1008,6 +1088,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     const res = requireResource(ctx, (req.params as { id: string }).id, "canSnapshot");
     const parsed = DesktopSnapshotSchema.safeParse(req.body);
     if (!parsed.success) fail(400, "Invalid snapshot request");
+    deps.assertNotBusy?.(res.type, res.node, res.name);
     const result = await createSnapshot(res.type, res.node, res.name, parsed.data);
     deps.log("info", `Desktop snapshot "${parsed.data.name}" of ${res.type} ${res.name} on ${res.node} (${ctx.username})`);
     return reply.send({ ok: true, result });

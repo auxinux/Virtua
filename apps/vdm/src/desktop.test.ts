@@ -9,7 +9,9 @@ import {
   formatUptime,
   parseDockerUptimeSeconds,
   permissionsForRole,
+  purgeDesktopRefreshTokens,
   registerVdmDesktopApi,
+  revokeUserDesktopDevices,
   taskStatusForDesktop,
   vdmRoleToDesktopRole,
 } from "./desktop.js";
@@ -91,6 +93,8 @@ describe("desktop API served by the VDM", () => {
   let failNextNodeCall: NodeRequestError | null = null;
   /** Counts full inventory sweeps, to prove the shared snapshot works. */
   let inventorySweeps = 0;
+  let nodeDown = false;
+  let busyResource = "";
 
   beforeAll(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "vdm-desktop-"));
@@ -122,12 +126,15 @@ describe("desktop API served by the VDM", () => {
           failNextNodeCall = null;
           throw error;
         }
-        nodeCalls.push({ path: pathname, method: (init?.method ?? "GET").toUpperCase() });
+        const method = (init?.method ?? "GET").toUpperCase();
+        nodeCalls.push({ path: pathname, method });
+        if (nodeDown) throw new NodeRequestError("Node request timed out", "node-a", "timeout");
+        if (method === "GET" && pathname === "/api/internal/vms") inventorySweeps += 1;
         return (nodeResponses[pathname] ?? { ok: true }) as T;
       },
-      tryFetchNode: async <T>(_node: VdmNodeRow, pathname: string, fallback: T) => {
-        if (pathname === "/api/internal/vms") inventorySweeps += 1;
-        return (nodeResponses[pathname] ?? fallback) as T;
+      tryFetchNode: async <T>(_node: VdmNodeRow, pathname: string, fallback: T) => (nodeResponses[pathname] ?? fallback) as T,
+      assertNotBusy: (_type, _node, name) => {
+        if (name === busyResource) throw Object.assign(new Error("Resource busy: migrate"), { statusCode: 409 });
       },
       relayConsoleTicket: async (_node, internalPath, kind) => {
         nodeCalls.push({ path: internalPath, method: "POST" });
@@ -321,6 +328,111 @@ describe("desktop API served by the VDM", () => {
       payload: { refreshToken: first.refreshToken },
     });
     expect(replay.statusCode).toBe(401);
+  });
+
+  describe("rotation grace (the answer to a refresh got lost)", () => {
+    const refresh = (refreshToken: string, installationId?: string) => app.inject({
+      method: "POST", url: "/api/desktop/auth/refresh", payload: { refreshToken, ...(installationId ? { installationId } : {}) },
+    });
+    const age = (ms: number) => db.prepare("UPDATE vdm_desktop_refresh_tokens SET rotated_at = ? WHERE rotated_at IS NOT NULL").run(new Date(Date.now() - ms).toISOString());
+
+    it("accepts the replaced token again for the same installation, with a fresh working pair", async () => {
+      const first = (await login("admin", "correct-horse")).json();
+      expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(200);
+      const retry = await refresh(first.refreshToken, "install-admin");
+      expect(retry.statusCode).toBe(200);
+      expect((await app.inject({ method: "GET", url: "/api/desktop/me", headers: { authorization: `Bearer ${retry.json().accessToken}` } })).statusCode).toBe(200);
+      expect((await refresh(retry.json().refreshToken, "install-admin")).statusCode).toBe(200);
+    });
+
+    it("refuses it without the installation id, with another one, and after a minute", async () => {
+      const first = (await login("admin", "correct-horse")).json();
+      expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(200);
+      expect((await refresh(first.refreshToken)).statusCode).toBe(401);
+      expect((await refresh(first.refreshToken, "install-thief")).statusCode).toBe(401);
+      age(59_000);
+      expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(200);
+      // Used at 59 s: the minute still counts from the first rotation.
+      age(61_000);
+      expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(401);
+    });
+
+    it("never revives a token of a device that has no installation id", async () => {
+      const anonymous = (await app.inject({ method: "POST", url: "/api/desktop/auth/login", payload: { username: "admin", password: "correct-horse", deviceName: "Old client" } })).json();
+      expect((await refresh(anonymous.refreshToken)).statusCode).toBe(200);
+      expect((await refresh(anonymous.refreshToken, "install-admin")).statusCode).toBe(401);
+    });
+
+    it("gives no grace after a logout, a revocation or a password change, even once signed in again", async () => {
+      const kill: Array<(current: { refreshToken: string; device: { id: string } }) => Promise<unknown>> = [
+        (current) => app.inject({ method: "POST", url: "/api/desktop/auth/logout", payload: { refreshToken: current.refreshToken } }),
+        (current) => app.inject({ method: "DELETE", url: `/api/desktop/my-devices/${current.device.id}` }),
+        async () => revokeUserDesktopDevices(db, 1),
+      ];
+      for (const revoke of kill) {
+        const first = (await login("admin", "correct-horse")).json();
+        const second = (await refresh(first.refreshToken, "install-admin")).json();
+        await revoke(second);
+        expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(401);
+        expect((await refresh(second.refreshToken, "install-admin")).statusCode).toBe(401);
+        expect((await login("admin", "correct-horse")).statusCode).toBe(200); // the device is active again
+        expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(401);
+        expect((await refresh(second.refreshToken, "install-admin")).statusCode).toBe(401);
+      }
+    });
+
+    it("answers a temporary failure with a 5xx and keeps the token usable", async () => {
+      const first = (await login("admin", "correct-horse")).json();
+      db.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON vdm_desktop_refresh_tokens BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+      const failed = await refresh(first.refreshToken, "install-admin");
+      db.exec("DROP TRIGGER fail_insert");
+      expect(failed.statusCode).toBe(500);
+      // Rolled back: not even marked as rotated.
+      expect((await refresh(first.refreshToken)).statusCode).toBe(200);
+    });
+
+    it("purges spent tokens but not those still in the grace", async () => {
+      const first = (await login("admin", "correct-horse")).json();
+      const second = (await refresh(first.refreshToken, "install-admin")).json();
+      purgeDesktopRefreshTokens(db);
+      expect((await refresh(first.refreshToken, "install-admin")).statusCode).toBe(200);
+      age(61_000);
+      expect(purgeDesktopRefreshTokens(db)).toBeGreaterThan(0);
+      expect((db.prepare("SELECT COUNT(*) AS n FROM vdm_desktop_refresh_tokens WHERE revoked = 1").get() as { n: number }).n).toBe(0);
+      expect((await refresh(second.refreshToken, "install-admin")).statusCode).toBe(200);
+    });
+  });
+
+  it("refuses to touch a machine a task is working on", async () => {
+    const token = (await login("admin", "correct-horse")).json().accessToken;
+    const headers = { authorization: `Bearer ${token}` };
+    const resources = (await app.inject({ method: "GET", url: "/api/desktop/resources", headers })).json() as Array<{ id: string; name: string }>;
+    const id = resources.find((r) => r.name === "web-01")!.id;
+    busyResource = "web-01";
+    nodeCalls.length = 0;
+    try {
+      expect((await app.inject({ method: "POST", url: `/api/desktop/resources/${id}/actions/start`, headers })).statusCode).toBe(409);
+      expect((await app.inject({ method: "POST", url: `/api/desktop/resources/${id}/actions/snapshot`, headers, payload: { name: "snap" } })).statusCode).toBe(409);
+      expect((await app.inject({ method: "PATCH", url: `/api/desktop/resources/${id}`, headers, payload: { cpu: 1 } })).statusCode).toBe(409);
+      expect((await app.inject({ method: "DELETE", url: `/api/desktop/resources/${id}`, headers })).statusCode).toBe(409);
+      expect(nodeCalls).toEqual([]);
+    } finally { busyResource = ""; }
+  });
+
+  it("keeps showing the machines of a node that stopped answering, state unknown", async () => {
+    const token = (await login("admin", "correct-horse")).json().accessToken;
+    const headers = { authorization: `Bearer ${token}` };
+    const before = (await app.inject({ method: "GET", url: "/api/desktop/resources", headers })).json() as Array<{ id: string }>;
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+    nodeDown = true;
+    try {
+      const during = (await app.inject({ method: "GET", url: "/api/desktop/resources", headers })).json() as Array<{ id: string; state: string; stale?: boolean }>;
+      expect(during.map((r) => r.id).sort()).toEqual(before.map((r) => r.id).sort());
+      expect(during.every((r) => r.state === "unknown" && r.stale === true)).toBe(true);
+    } finally { nodeDown = false; }
+    // An action that goes through proves the node is back.
+    const vm = before[0];
+    await app.inject({ method: "POST", url: `/api/desktop/resources/${vm.id}/actions/start`, headers });
   });
 
   it("cuts a device off as soon as it is revoked", async () => {
