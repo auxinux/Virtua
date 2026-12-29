@@ -65,7 +65,7 @@ fi
 # Les textes de licence de tiers sont repris tels quels.
 own_files=()
 for file in "${text_files[@]}"; do
-    [[ "${file##*/}" == COPYRIGHT.* ]] || own_files+=("$file")
+    [[ "${file##*/}" == COPYRIGHT.* || "$file" == apps/ui/src/fonts/LICENSE.* ]] || own_files+=("$file")
 done
 if (( ${#own_files[@]} > 0 )) && printf '%s\0' "${own_files[@]}" | search_files '[[:blank:]]+$'; then
     echo "ERREUR: espaces superflus en fin de ligne." >&2

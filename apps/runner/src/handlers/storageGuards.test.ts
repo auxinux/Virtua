@@ -104,7 +104,7 @@ describe("RAID", () => {
   const DETAIL = `/dev/md0:
         Raid Level : raid5
         Array Size : 1000 (1.0 MiB)
-             State : clean 
+             State : clean${" "}
 
     Number   Major   Minor   RaidDevice State
        0       8        1        0      active sync   /dev/sda1
