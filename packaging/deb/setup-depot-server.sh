@@ -101,8 +101,14 @@ else
   warn "Project scripts/ directory not found; ${DEPOT_ROOT}/scripts will be empty"
 fi
 
+VHOST="/etc/nginx/sites-available/${DEPOT_DOMAIN}"
+if grep -qs '^[[:space:]]*ssl_certificate[[:space:]]' "${VHOST}"; then
+  # certbot added HTTPS to this file: rewriting it on a second run would leave
+  # the repository on plain HTTP and every https:// client without updates.
+  info "Keeping the existing nginx virtual host (HTTPS configured): ${VHOST}"
+else
 info "Configuring nginx virtual host ${DEPOT_DOMAIN}"
-cat > "/etc/nginx/sites-available/${DEPOT_DOMAIN}" <<EOF
+cat > "${VHOST}" <<EOF
 server {
     listen 80;
     listen [::]:80;
@@ -136,6 +142,7 @@ server {
     }
 }
 EOF
+fi
 
 ln -sf "/etc/nginx/sites-available/${DEPOT_DOMAIN}" "/etc/nginx/sites-enabled/${DEPOT_DOMAIN}"
 rm -f /etc/nginx/sites-enabled/default
