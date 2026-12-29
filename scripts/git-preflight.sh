@@ -38,6 +38,16 @@ while IFS= read -r -d '' file; do
     esac
 done < "$candidate_list"
 
+# grep, pas rg : sans ripgrep installé, "rg: command not found" valait
+# « aucun secret trouvé » et la vérification réussissait. Succès si au moins un
+# fichier correspond (xargs peut lancer grep plusieurs fois).
+search_files() {
+    local found
+    found="$(LC_ALL=C xargs -0 grep -nHE -- "$1" || true)"
+    [[ -n "$found" ]] || return 1
+    printf '%s\n' "$found"
+}
+
 secret_pattern='AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}'
 text_files=()
 while IFS= read -r -d '' file; do
@@ -47,12 +57,12 @@ while IFS= read -r -d '' file; do
     fi
 done < "$candidate_list"
 
-if (( ${#text_files[@]} > 0 )) && rg -n "$secret_pattern" -- "${text_files[@]}"; then
+if (( ${#text_files[@]} > 0 )) && printf '%s\0' "${text_files[@]}" | search_files "$secret_pattern"; then
     echo "ERREUR: motif de secret potentiel détecté." >&2
     failed=1
 fi
 
-if (( ${#text_files[@]} > 0 )) && rg -n '[[:blank:]]+$' -- "${text_files[@]}"; then
+if (( ${#text_files[@]} > 0 )) && printf '%s\0' "${text_files[@]}" | search_files '[[:blank:]]+$'; then
     echo "ERREUR: espaces superflus en fin de ligne." >&2
     failed=1
 fi
