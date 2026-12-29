@@ -15,7 +15,7 @@ import * as http from "http";
 import * as https from "https";
 import { promises as dnsPromises } from "dns";
 import * as os from "os";
-import { createHash, createPrivateKey, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "crypto";
 import { pipeline } from "stream/promises";
 import { Duplex, Readable, Transform } from "stream";
 import { fileURLToPath } from "url";
@@ -57,6 +57,7 @@ import {
 } from "./security.js";
 import { deleteUserReassigning, wouldRemoveLastAdmin } from "./userAdmin.js";
 import {
+  assertUsableCertificate,
   loadTlsOptions,
   getSslStatus,
   provisionCertificate,
@@ -12397,8 +12398,7 @@ app.post("/api/ssl/import", async (req, reply) => {
     return reply.status(400).send({ error: "Invalid certificate PEM format" });
   }
   try {
-    new X509Certificate(certPem);
-    createPrivateKey(keyPem);
+    assertUsableCertificate(certPem, keyPem);
   } catch (error) {
     return reply.status(400).send({ error: error instanceof Error ? error.message : "Invalid certificate or private key" });
   }
@@ -13769,16 +13769,18 @@ console.log(`[api] AuxiNux API running on port ${PORT}${tlsOptions ? " (HTTPS)" 
 // handles both sockets by re-emitting requests into its underlying server.
 const HTTPS_PUBLIC_PORT = parseInt(process.env.AUXINUX_HTTPS_PORT ?? "443");
 let serving443 = false;
+let https443: import("https").Server | null = null;
 if (tlsOptions && PORT !== HTTPS_PUBLIC_PORT && process.env.AUXINUX_HTTPS_443 !== "0") {
   try {
     const https = await import("https");
     await app.ready();
-    const https443 = https.createServer(tlsOptions);
+    https443 = https.createServer(tlsOptions);
+    const server443 = https443;
     https443.on("request", (req, res) => app.server.emit("request", req, res));
     https443.on("upgrade", (req, socket, head) => handleWsUpgrade(req, socket, head));
     await new Promise<void>((resolve, reject) => {
-      https443.once("error", reject);
-      https443.listen(HTTPS_PUBLIC_PORT, "0.0.0.0", () => resolve());
+      server443.once("error", reject);
+      server443.listen(HTTPS_PUBLIC_PORT, "0.0.0.0", () => resolve());
     });
     serving443 = true;
     console.log(`[ssl] HTTPS also listening on port ${HTTPS_PUBLIC_PORT} (panel reachable at https://<domain>)`);
@@ -13816,8 +13818,30 @@ if (tlsOptions) {
   });
 }
 
+/**
+ * Serve a renewed certificate without a restart (open consoles stay up). The
+ * running process keeps the one it started with: an automatic renewal used to
+ * change only the file, and browsers met an expired certificate 30 days later.
+ */
+async function applyRenewedCertificate() {
+  const renewed = await loadTlsOptions();
+  if (!renewed) return;
+  if (!tlsOptions) {
+    // Started in HTTP because the previous certificate had expired.
+    scheduleApiRestartForTls();
+    return;
+  }
+  (app.server as unknown as import("https").Server).setSecureContext(renewed);
+  https443?.setSecureContext(renewed);
+  app.log.info("[ssl] renewed certificate now served");
+}
+
+async function autoRenewCertificate() {
+  if (await checkAndRenew()) await applyRenewedCertificate();
+}
+
 // SSL auto-renewal check (runs at startup + every 12 hours)
-void checkAndRenew().catch((err) => app.log.warn({ err }, "SSL startup renewal check failed"));
+void autoRenewCertificate().catch((err) => app.log.warn({ err }, "SSL startup renewal check failed"));
 setInterval(() => {
-  checkAndRenew().catch((err) => app.log.warn({ err }, "SSL auto-renewal failed"));
+  autoRenewCertificate().catch((err) => app.log.warn({ err }, "SSL auto-renewal failed"));
 }, 12 * 60 * 60 * 1000).unref();

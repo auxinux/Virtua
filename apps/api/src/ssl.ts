@@ -10,6 +10,7 @@ import * as http from "http";
 import * as net from "net";
 import * as path from "path";
 import * as crypto from "crypto";
+import * as tls from "tls";
 import { execFile } from "child_process";
 import { promisify } from "util";
 
@@ -132,6 +133,19 @@ export async function getSslStatus(): Promise<SslStatus> {
 }
 
 /**
+ * Throws when the certificate and the private key cannot serve HTTPS together
+ * (unreadable PEM, or a key from another certificate). Node refuses such a
+ * pair when the server is created: an API restarted on it would not come back,
+ * and the web interface of a remote server would be gone.
+ */
+export function assertUsableCertificate(cert: string | Buffer, key: string | Buffer): void {
+  if (!new crypto.X509Certificate(cert).checkPrivateKey(crypto.createPrivateKey(key))) {
+    throw new Error("The private key does not match the certificate");
+  }
+  tls.createSecureContext({ cert, key });
+}
+
+/**
  * Load TLS options from stored cert/key files for Fastify HTTPS.
  * Returns null if no valid cert exists.
  */
@@ -148,6 +162,7 @@ export async function loadTlsOptions(): Promise<{ key: Buffer; cert: Buffer } | 
       console.warn("[ssl] Certificate is expired, skipping HTTPS startup");
       return null;
     }
+    assertUsableCertificate(certBuf, keyBuf);
     return { key: keyBuf, cert: certBuf };
   } catch (err) {
     console.warn("[ssl] Failed to load TLS options:", err instanceof Error ? err.message : String(err));
@@ -292,16 +307,17 @@ export async function provisionCertificate(options: ProvisionOptions): Promise<v
 
 /**
  * Check if a certificate renewal is due (< 30 days to expiry) and renew automatically.
+ * Returns whether a new certificate is on disk (the caller loads it).
  */
-export async function checkAndRenew(): Promise<void> {
+export async function checkAndRenew(): Promise<boolean> {
   const status = await getSslStatus();
-  if (!status.certExists || !status.autoRenew) return;
-  if (status.daysUntilExpiry === undefined || status.daysUntilExpiry > 30) return;
+  if (!status.certExists || !status.autoRenew) return false;
+  if (status.daysUntilExpiry === undefined || status.daysUntilExpiry > 30) return false;
 
   const meta = await readCertMeta();
   if (!meta) {
     console.warn("[ssl] Auto-renew skipped: no certificate metadata");
-    return;
+    return false;
   }
 
   console.log(`[ssl] Auto-renewing certificate (expires in ${status.daysUntilExpiry} days)...`);
@@ -313,9 +329,11 @@ export async function checkAndRenew(): Promise<void> {
       staging: meta.staging ?? false,
       progressCallback: (step) => console.log(`[ssl:autorenew] ${step}`),
     });
-    console.log("[ssl] Certificate renewed. Restart the service to apply the new certificate.");
+    console.log("[ssl] Certificate renewed.");
+    return true;
   } catch (err) {
     console.error("[ssl] Auto-renewal failed:", err instanceof Error ? err.message : String(err));
+    return false;
   }
 }
 
