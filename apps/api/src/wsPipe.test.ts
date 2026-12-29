@@ -24,7 +24,7 @@ describe("createBackpressureForwarder", () => {
   it("pauses the source above the high-water mark and resumes below the low one", () => {
     const sink = fakeSink();
     const source = fakeSource();
-    const forward = createBackpressureForwarder(sink, source, 100, 40);
+    const forward = createBackpressureForwarder(sink, source, { high: 100, low: 40 });
     forward(Buffer.alloc(60));
     expect(source.paused).toBe(false);
     forward(Buffer.alloc(60));

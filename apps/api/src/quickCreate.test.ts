@@ -49,7 +49,7 @@ describe("POST /api/vms/quick-create", () => {
 
   function setup() {
     const db = new Database(":memory:");
-    db.exec("CREATE TABLE qemu_vms (vm_name TEXT PRIMARY KEY, user_id INTEGER, description TEXT, tags TEXT, node_name TEXT)");
+    db.exec("CREATE TABLE qemu_vms (vm_name TEXT PRIMARY KEY, user_id INTEGER, description TEXT, tags TEXT, node_name TEXT, disk_gb INTEGER)");
     const runnerCalls: Array<{ action: string; params: unknown }> = [];
     const netbootDir = fs.mkdtempSync(path.join(os.tmpdir(), "qc-netboot-"));
     let finished: Promise<void> = Promise.resolve();

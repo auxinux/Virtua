@@ -337,6 +337,7 @@ function migrate(db: Database.Database) {
       token_hash TEXT NOT NULL UNIQUE,
       expires_at TEXT NOT NULL,
       revoked INTEGER NOT NULL DEFAULT 0,
+      rotated_at TEXT,                          -- set by a rotation only: start of the reuse grace
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -502,6 +503,48 @@ function migrate(db: Database.Database) {
   if (!lxcColumnNames.has("display_name")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN display_name TEXT");
   }
+  // Backups are linked to a machine by name only. Once it is deleted, remember
+  // whose they were (-1: nobody's), or the next machine of that name gets them.
+  const backupColumns = db.prepare("PRAGMA table_info(backups)").all() as Array<{ name: string }>;
+  if (!backupColumns.some((column) => column.name === "former_owner_id")) {
+    db.exec("ALTER TABLE backups ADD COLUMN former_owner_id INTEGER");
+    for (const [type, table, column] of [["vm", "qemu_vms", "vm_name"], ["lxc", "lxc_containers", "container_name"]]) {
+      db.prepare(`
+        UPDATE backups SET former_owner_id = COALESCE(created_by, -1)
+        WHERE resource_type = ?
+          AND NOT EXISTS (SELECT 1 FROM ${table} g WHERE g.${column} = backups.resource_name)
+          AND NOT EXISTS (SELECT 1 FROM user_resource_acl a WHERE a.resource_type = backups.resource_type AND a.resource_name = backups.resource_name)
+      `).run(type);
+    }
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS backup_former_owner_vm AFTER DELETE ON qemu_vms BEGIN
+      UPDATE backups SET former_owner_id = COALESCE(OLD.user_id, -1)
+      WHERE resource_type = 'vm' AND resource_name = OLD.vm_name AND former_owner_id IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS backup_former_owner_lxc AFTER DELETE ON lxc_containers BEGIN
+      UPDATE backups SET former_owner_id = COALESCE(OLD.user_id, -1)
+      WHERE resource_type = 'lxc' AND resource_name = OLD.container_name AND former_owner_id IS NULL;
+    END;
+  `);
+  // Data of a deleted or renamed container stays in <pool>/docker/<name>: keep
+  // who it belonged to, so another user cannot take the free name and read it.
+  // Triggers, because containers leave this table from several places.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS docker_volume_owners (
+      segment TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TRIGGER IF NOT EXISTS docker_volume_owner_deleted AFTER DELETE ON docker_containers
+    WHEN OLD.user_id IS NOT NULL BEGIN
+      INSERT OR REPLACE INTO docker_volume_owners (segment, user_id) VALUES (rtrim(OLD.container_name, '-'), OLD.user_id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS docker_volume_owner_renamed AFTER UPDATE OF container_name ON docker_containers
+    WHEN OLD.user_id IS NOT NULL AND OLD.container_name <> NEW.container_name BEGIN
+      INSERT OR REPLACE INTO docker_volume_owners (segment, user_id) VALUES (rtrim(OLD.container_name, '-'), OLD.user_id);
+    END;
+  `);
   if (!lxcColumnNames.has("disk_gb")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN disk_gb INTEGER");
   }
@@ -609,6 +652,19 @@ function migrate(db: Database.Database) {
 
   // Index used by pruneAuditLogs() and the audit log query endpoint.
   db.exec("CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)");
+  // Polled lists, per-user quota sums and per-machine lookups scanned whole tables.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_task_history_updated ON task_history(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_task_history_owner ON task_history(owner_user_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_user_resource_acl_resource ON user_resource_acl(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_desktop_refresh_tokens_device ON desktop_refresh_tokens(device_id);
+    CREATE INDEX IF NOT EXISTS idx_snapshots_resource ON snapshots(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_backups_resource ON backups(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_qemu_vms_user ON qemu_vms(user_id);
+    CREATE INDEX IF NOT EXISTS idx_lxc_containers_user ON lxc_containers(user_id);
+    CREATE INDEX IF NOT EXISTS idx_docker_containers_user ON docker_containers(user_id);
+    CREATE INDEX IF NOT EXISTS idx_iso_files_owner ON iso_files(owner_id);
+  `);
 
   const datacenterNodeColumns = db.prepare("PRAGMA table_info(datacenter_nodes)").all() as Array<{ name: string }>;
   const datacenterNodeColumnNames = new Set(datacenterNodeColumns.map((column) => column.name));
@@ -631,6 +687,12 @@ function migrate(db: Database.Database) {
   // At most ONE device row per (user, installation). Partial so legacy rows
   // (installation_id IS NULL) are exempt and never collide.
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_desktop_devices_user_installation ON desktop_devices(user_id, installation_id) WHERE installation_id IS NOT NULL");
+
+  // When a refresh token was rotated (NULL = never, or killed on purpose).
+  const refreshTokenColumns = db.prepare("PRAGMA table_info(desktop_refresh_tokens)").all() as Array<{ name: string }>;
+  if (!refreshTokenColumns.some((column) => column.name === "rotated_at")) {
+    db.exec("ALTER TABLE desktop_refresh_tokens ADD COLUMN rotated_at TEXT");
+  }
 
   const firewallEnabled = db.prepare("SELECT value FROM settings WHERE key = 'firewall.enabled'").get() as { value?: string } | undefined;
   if (!firewallEnabled) {
@@ -701,7 +763,7 @@ function migrate(db: Database.Database) {
       } else {
         console.log(`[db] Default admin created: user "admin", random password in ${INITIAL_ADMIN_PASSWORD_FILE} (sudo cat it over SSH; change it at first login)`);
       }
-    });
+    }).catch((err) => console.error("[db] Default admin NOT created:", err));
   }
 
   // Create default storage pools dirs
@@ -768,7 +830,9 @@ export function getAuditRetentionDays(): number {
 
 export function pruneAuditLogs(db: Database.Database, retentionDays = getAuditRetentionDays()): number {
   if (retentionDays <= 0) return 0;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+  // created_at is SQLite's "YYYY-MM-DD HH:MM:SS": compared with an ISO date, the
+  // whole last day sorted before the cutoff.
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ");
   // Security events are immutable: never prune them, regardless of retention…
   const info = db.prepare("DELETE FROM audit_logs WHERE created_at < ? AND category != 'security'").run(cutoff);
   // …except anonymous failed sign-ins (no account behind them): anyone can

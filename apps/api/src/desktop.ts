@@ -136,6 +136,8 @@ export interface DesktopDeps {
   /** Failed password from this address (per-address lock, firewall web ban). */
   onLoginFailed?: (req: FastifyRequest, username: string) => void;
   onLoginSucceeded?: (req: FastifyRequest, username: string) => void;
+  /** Whether signing in to this account on the web asks for a second factor. */
+  requiresSecondFactor?: (userId: number) => boolean;
   /** RBAC — the SAME functions the web panel uses. */
   hasResourcePermission: (userId: number, role: string, type: DesktopResourceType, name: string, perm: DesktopPerm) => boolean;
   /** Whether this user may create a resource of `type` (quota + policy aware). */
@@ -180,11 +182,30 @@ const ACCESS_TTL_SEC = Math.max(60, parseInt(process.env.AUXINUX_DESKTOP_ACCESS_
 const REFRESH_TTL_DAYS = Math.max(1, parseInt(process.env.AUXINUX_DESKTOP_REFRESH_TTL_DAYS ?? "14", 10) || 14);
 // An active device with no activity for this long is auto-revoked.
 const DEVICE_IDLE_DAYS = Math.max(1, parseInt(process.env.AUXINUX_DESKTOP_DEVICE_IDLE_DAYS ?? "14", 10) || 14);
+/**
+ * A refresh rotates the token; if the answer never reaches the client (network
+ * cut, app closed) the client only holds the rotated one. It stays usable this
+ * long for the same installation, so a lost response does not sign it out.
+ */
+export const REFRESH_ROTATION_GRACE_MS = 60_000;
 const PAIRING_TTL_MS = Math.max(60_000, parseInt(process.env.AUXINUX_DESKTOP_PAIRING_TTL_MS ?? "600000", 10) || 600_000);
 
-interface UserRow { id: number; username: string; password_hash: string; role: Role; display_name: string | null; suspended: number; }
+interface UserRow { id: number; username: string; password_hash: string; role: Role; display_name: string | null; suspended: number; must_change_password: number; }
 interface DeviceRow { id: string; user_id: number; name: string; installation_id: string | null; revoked: number; revoked_at: string | null; created_at: string; last_seen_at: string | null; }
-interface RefreshRow { id: string; device_id: string; token_hash: string; expires_at: string; revoked: number; }
+interface RefreshRow { id: string; device_id: string; token_hash: string; expires_at: string; revoked: number; rotated_at: string | null; }
+
+interface DesktopTokens {
+  accessToken: string;
+  expiresIn: number;
+  refreshToken: string;
+  refreshExpiresIn: number;
+  device: { id: string; name: string; createdAt: string; lastSeenAt: string | null };
+}
+
+/** Result of a refresh attempt, decided inside one transaction. */
+type RefreshOutcome =
+  | { ok: true; tokens: DesktopTokens; user: UserRow; deviceId: string; graced: boolean }
+  | { ok: false; status: 401 | 403; message: string; userId?: number; audit?: { action: string; result: "success" | "error"; details: string } };
 
 interface DesktopAuthContext { userId: number; role: Role; username: string; displayName: string | null; deviceId: string; }
 
@@ -234,6 +255,24 @@ export function desktopVmCreateInput(input: DesktopCreateResourceInput, storageP
   return { ok: true, data: parsed.data };
 }
 
+/**
+ * Kill refresh tokens for good. `rotated_at` is what makes a token eligible for
+ * the rotation grace, so every revocation that is not a rotation clears it.
+ */
+const KILL_DEVICE_TOKENS_SQL = "UPDATE desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE device_id = ?";
+
+/**
+ * Sign every Virtua Desktop of an account out (password change/reset,
+ * suspension): devices revoked, refresh tokens dead, access tokens refused.
+ * Signing in again reactivates the device.
+ */
+export function revokeDesktopDevicesOfUser(db: Database.Database, userId: number): number {
+  return db.transaction(() => {
+    db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE device_id IN (SELECT id FROM desktop_devices WHERE user_id = ?)").run(userId);
+    return db.prepare("UPDATE desktop_devices SET revoked = 1, revoked_at = datetime('now') WHERE user_id = ? AND revoked = 0").run(userId).changes;
+  })();
+}
+
 /** Map a forbidden/unauthorized error without leaking internals. */
 function fail(status: number, message: string): never {
   throw Object.assign(new Error(message), { statusCode: status, desktopError: true });
@@ -243,8 +282,8 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   const { app, db } = deps;
 
   const DEVICE_COLS = "id, user_id, name, installation_id, revoked, revoked_at, created_at, last_seen_at";
-  const getUserById = db.prepare("SELECT id, username, password_hash, role, display_name, suspended FROM users WHERE id = ?");
-  const getUserByName = db.prepare("SELECT id, username, password_hash, role, display_name, suspended FROM users WHERE username = ?");
+  const getUserById = db.prepare("SELECT id, username, password_hash, role, display_name, suspended, must_change_password FROM users WHERE id = ?");
+  const getUserByName = db.prepare("SELECT id, username, password_hash, role, display_name, suspended, must_change_password FROM users WHERE username = ?");
   const getDevice = db.prepare(`SELECT ${DEVICE_COLS} FROM desktop_devices WHERE id = ?`);
   const getDeviceByInstallation = db.prepare(`SELECT ${DEVICE_COLS} FROM desktop_devices WHERE user_id = ? AND installation_id = ?`);
   const touchDevice = db.prepare("UPDATE desktop_devices SET last_seen_at = datetime('now'), last_ip = ? WHERE id = ?");
@@ -263,7 +302,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   /** Mark a device revoked (idempotent) and kill all its refresh tokens. */
   function revokeDevice(deviceId: string) {
     db.prepare("UPDATE desktop_devices SET revoked = 1, revoked_at = COALESCE(revoked_at, datetime('now')) WHERE id = ?").run(deviceId);
-    db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1 WHERE device_id = ?").run(deviceId);
+    db.prepare(KILL_DEVICE_TOKENS_SQL).run(deviceId);
   }
 
   /**
@@ -293,7 +332,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
         db.prepare("UPDATE desktop_devices SET name = ?, fingerprint = COALESCE(?, fingerprint), revoked = 0, revoked_at = NULL, last_seen_at = datetime('now'), last_ip = ? WHERE id = ?")
           .run(deviceName, fingerprint ?? null, ip, existing.id);
         // A reactivated device starts a clean token lineage.
-        if (wasInactive) db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1 WHERE device_id = ?").run(existing.id);
+        if (wasInactive) db.prepare(KILL_DEVICE_TOKENS_SQL).run(existing.id);
         return { deviceId: existing.id, created: wasInactive };
       }
     }
@@ -317,7 +356,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   });
 
   // ── Token + device helpers ──────────────────────────────────────────────────
-  function issueTokensForDevice(deviceId: string, user: UserRow, ip: string) {
+  function issueTokensForDevice(deviceId: string, user: UserRow, ip: string): DesktopTokens {
     const nowSec = Math.floor(Date.now() / 1000);
     const accessToken = signAccessToken(
       { v: 1, did: deviceId, uid: user.id, role: user.role, iat: nowSec, exp: nowSec + ACCESS_TTL_SEC },
@@ -338,6 +377,63 @@ export function registerDesktopApi(deps: DesktopDeps): void {
       device: { id: device.id, name: device.name, createdAt: device.created_at, lastSeenAt: device.last_seen_at },
     };
   }
+
+  /** Device + first token pair of a sign-in, all or nothing. */
+  const authorizeDevice = db.transaction((user: UserRow, installationId: string | undefined, deviceName: string, fingerprint: string | undefined, ip: string) => {
+    const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, fingerprint, ip);
+    return { deviceId, created, tokens: issueTokensForDevice(deviceId, user, ip) };
+  });
+
+  /**
+   * Check the presented refresh token, rotate it and mint its successor in one
+   * transaction: a failure leaves the presented token valid, and two concurrent
+   * refreshes cannot both take the normal path. Refusals are returned (not
+   * thrown) so the idle-device revocation below is committed; a database error
+   * is thrown and answered as a 5xx, never as a 401 (which signs clients out).
+   */
+  const refreshDevice = db.transaction((presented: string, installationId: string | undefined, ip: string): RefreshOutcome => {
+    const now = Date.now();
+    const deny = (message: string, extra: Partial<Extract<RefreshOutcome, { ok: false }>> = {}): RefreshOutcome =>
+      ({ ok: false, status: 401, message, ...extra });
+    const row = db.prepare("SELECT id, device_id, token_hash, expires_at, revoked, rotated_at FROM desktop_refresh_tokens WHERE token_hash = ?")
+      .get(hashRefreshToken(presented)) as RefreshRow | undefined;
+    if (!row || new Date(row.expires_at).getTime() < now) return deny("Invalid refresh token");
+    const device = getDevice.get(row.device_id) as DeviceRow | undefined;
+    if (row.revoked) {
+      // Killed by a logout, a device revocation or a password change.
+      if (!row.rotated_at) return deny("Invalid refresh token");
+      const age = Math.abs(now - Date.parse(row.rotated_at));
+      const sameInstallation = !!installationId && !!device?.installation_id && installationId === device.installation_id;
+      if (!(age < REFRESH_ROTATION_GRACE_MS) || !sameInstallation) {
+        return deny("Invalid refresh token", {
+          userId: device?.user_id,
+          audit: { action: "desktop.device.refresh", result: "error", details: `device=${row.device_id} reason=rotated-token-reuse` },
+        });
+      }
+    }
+    if (!device || device.revoked) return deny("Device revoked");
+    // If the client supplies an installationId, it must match the bound device.
+    if (installationId && device.installation_id && installationId !== device.installation_id) return deny("Installation mismatch");
+    // Idle beyond the window → auto-revoke and refuse.
+    if (isDeviceExpired(device)) {
+      revokeDevice(device.id);
+      return deny("Device expired", {
+        userId: device.user_id,
+        audit: { action: "desktop.device.revoked", result: "success", details: `device=${device.id} reason=idle-expired` },
+      });
+    }
+    const user = getUserById.get(device.user_id) as UserRow | undefined;
+    if (!user || user.suspended) return deny("Account unavailable");
+    if (!isDesktopEnabledForUser(user.id)) return { ok: false, status: 403, message: "Virtua Desktop is disabled for this account" };
+    // Rotate once: a graced token keeps its original rotation time, so replaying
+    // it never extends the window.
+    if (!row.revoked) {
+      db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1, rotated_at = ? WHERE id = ?").run(new Date(now).toISOString(), row.id);
+    }
+    // One row per refresh: drop this device's expired ones on the way.
+    db.prepare("DELETE FROM desktop_refresh_tokens WHERE device_id = ? AND expires_at < ?").run(device.id, new Date(now).toISOString());
+    return { ok: true, tokens: issueTokensForDevice(device.id, user, ip), user, deviceId: device.id, graced: !!row.revoked };
+  });
 
   /** Authenticate a request via the Bearer access token; enforce revocation. */
   function authDesktop(req: FastifyRequest): DesktopAuthContext {
@@ -361,12 +457,14 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   }
 
   // ── Resource handle (opaque UUID) helpers ──────────────────────────────────
+  // Prepared once: the polled inventory resolves one handle per resource.
+  const getHandle = db.prepare("SELECT id FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?");
   function handleFor(type: DesktopResourceType, node: string, name: string): string {
-    const existing = db.prepare("SELECT id FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").get(type, node, name) as { id: string } | undefined;
+    const existing = getHandle.get(type, node, name) as { id: string } | undefined;
     if (existing) return existing.id;
     const id = randomUUID();
     db.prepare("INSERT OR IGNORE INTO desktop_resource_handles (id, resource_type, node_name, resource_name) VALUES (?, ?, ?, ?)").run(id, type, node, name);
-    const row = db.prepare("SELECT id FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").get(type, node, name) as { id: string };
+    const row = getHandle.get(type, node, name) as { id: string };
     return row.id;
   }
   function resolveHandle(id: string): { type: DesktopResourceType; node: string; name: string } | null {
@@ -457,9 +555,19 @@ export function registerDesktopApi(deps: DesktopDeps): void {
       audit({ userId: user.id, username }, req, "desktop.login", { result: "error", details: "desktop disabled" });
       fail(403, "Virtua Desktop is disabled for this account");
     }
+    // A password alone must not open what the web panel guards with a second
+    // factor or a forced password change. A pairing code (minted from a fully
+    // signed-in web session) does.
+    if (user.must_change_password) {
+      audit({ userId: user.id, username }, req, "desktop.login", { result: "error", details: "password change required" });
+      fail(403, "Change this account's password in the web panel first");
+    }
+    if (deps.requiresSecondFactor?.(user.id)) {
+      audit({ userId: user.id, username }, req, "desktop.login", { result: "error", details: "second factor required" });
+      fail(403, "Two-factor sign-in is active on this account: use a pairing code from the web panel (Account > Virtua Desktop)");
+    }
     const ip = deps.getClientIp(req);
-    const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
-    const tokens = issueTokensForDevice(deviceId, user, ip);
+    const { deviceId, created, tokens } = authorizeDevice(user, installationId, deviceName, deviceFingerprint, ip);
     audit({ userId: user.id, username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId}${installationId ? " install=" + installationId : ""}` });
     deps.onLoginSucceeded?.(req, username);
     deps.onAuthenticated?.(req, user.role);
@@ -481,8 +589,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
     if (!isDesktopEnabledForUser(user.id)) fail(403, "Virtua Desktop is disabled for this account");
     db.prepare("UPDATE desktop_pairing_codes SET used_at = datetime('now') WHERE id = ?").run(row.id);
     const ip = deps.getClientIp(req);
-    const { deviceId, created } = resolveDeviceForAuth(user.id, installationId, deviceName, deviceFingerprint, ip);
-    const tokens = issueTokensForDevice(deviceId, user, ip);
+    const { deviceId, created, tokens } = authorizeDevice(user, installationId, deviceName, deviceFingerprint, ip);
     audit({ userId: user.id, username: user.username }, req, created ? "desktop.device.created" : "desktop.device.reused", { details: `device=${deviceId} via=pair${installationId ? " install=" + installationId : ""}` });
     deps.onAuthenticated?.(req, user.role);
     return reply.send(tokens);
@@ -491,30 +598,14 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   app.post("/api/desktop/auth/refresh", { config: { rateLimit: { max: 60, timeWindow: 60_000 } } }, handle(async (req, reply) => {
     const parsed = DesktopRefreshSchema.safeParse(req.body);
     if (!parsed.success) fail(400, "Invalid request");
-    const tokenHash = hashRefreshToken(parsed.data.refreshToken);
-    const row = db.prepare("SELECT id, device_id, token_hash, expires_at, revoked FROM desktop_refresh_tokens WHERE token_hash = ?").get(tokenHash) as RefreshRow | undefined;
-    if (!row || row.revoked || new Date(row.expires_at).getTime() < Date.now()) fail(401, "Invalid refresh token");
-    const device = getDevice.get(row.device_id) as DeviceRow | undefined;
-    if (!device || device.revoked) fail(401, "Device revoked");
-    // If the client supplies an installationId, it must match the bound device.
-    if (parsed.data.installationId && device.installation_id && parsed.data.installationId !== device.installation_id) {
-      fail(401, "Installation mismatch");
+    // Refresh TTL rolls to 14 days from now; last_seen_at is renewed.
+    const outcome = refreshDevice.immediate(parsed.data.refreshToken, parsed.data.installationId, deps.getClientIp(req));
+    if (!outcome.ok) {
+      if (outcome.audit) audit({ userId: outcome.userId }, req, outcome.audit.action, { result: outcome.audit.result, details: outcome.audit.details });
+      fail(outcome.status, outcome.message);
     }
-    // Idle beyond the window → auto-revoke and refuse.
-    if (isDeviceExpired(device)) {
-      revokeDevice(device.id);
-      audit({ userId: device.user_id }, req, "desktop.device.revoked", { details: `device=${device.id} reason=idle-expired` });
-      fail(401, "Device expired");
-    }
-    const user = getUserById.get(device.user_id) as UserRow | undefined;
-    if (!user || user.suspended) fail(401, "Account unavailable");
-    if (!isDesktopEnabledForUser(user.id)) fail(403, "Virtua Desktop is disabled for this account");
-    // Rotate: revoke the presented token, mint a fresh pair (refresh TTL rolls to
-    // 14 days from now) and renew last_seen_at (issueTokensForDevice touches it).
-    db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1 WHERE id = ?").run(row.id);
-    const tokens = issueTokensForDevice(device.id, user, deps.getClientIp(req));
-    audit({ userId: user.id, username: user.username }, req, "desktop.device.refreshed", { details: `device=${device.id}` });
-    return reply.send(tokens);
+    audit({ userId: outcome.user.id, username: outcome.user.username }, req, "desktop.device.refreshed", { details: `device=${outcome.deviceId}${outcome.graced ? " rotation-grace" : ""}` });
+    return reply.send(outcome.tokens);
   }));
 
   app.post("/api/desktop/auth/logout", handle(async (req, reply) => {
@@ -536,7 +627,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
       // Logout = disconnect THIS device: revoke the device + all its refresh tokens.
       if (device && parsed.data.installationId && device.installation_id && parsed.data.installationId !== device.installation_id) {
         // Token/installation mismatch → don't revoke; just drop the presented token.
-        if (row) db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1 WHERE id = ?").run(row.id);
+        if (row) db.prepare("UPDATE desktop_refresh_tokens SET revoked = 1, rotated_at = NULL WHERE id = ?").run(row.id);
       } else {
         revokeDevice(deviceId);
         audit(device ? { userId: device.user_id } : null, req, "desktop.device.revoked", { details: `device=${deviceId} reason=logout` });
@@ -549,6 +640,7 @@ export function registerDesktopApi(deps: DesktopDeps): void {
   app.post("/api/desktop/pairing-codes", { config: { rateLimit: { max: 20, timeWindow: 60_000 } } }, handle(async (req, reply) => {
     const sessionUser = deps.getWebSessionUser(req);
     if (!sessionUser) fail(401, "Authentication required");
+    db.prepare("DELETE FROM desktop_pairing_codes WHERE expires_at < ? OR used_at IS NOT NULL").run(new Date().toISOString());
     const code = generatePairingCode();
     const id = randomUUID();
     const expiresAt = new Date(Date.now() + PAIRING_TTL_MS).toISOString();

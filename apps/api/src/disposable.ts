@@ -62,6 +62,8 @@ export interface DisposableRouteDeps {
   hasVmPermission: (actor: ApiActor, name: string, permission: "view" | "power" | "modify" | "delete") => boolean;
   /** VM quota + `allow_vm_create`. */
   checkVmCreateAllowed: (actor: ApiActor) => { ok: boolean; reason?: string };
+  /** Throws (statusCode 409) when another node of the datacenter has this VM. */
+  assertVmNameFree?: (name: string) => Promise<void>;
   checkPermission: (actor: ApiActor, action: "allow_vm_delete" | "allow_vm_modify") => { ok: boolean; reason?: string };
   /** Pool name → path, only when the pool may hold VM disks. */
   resolveVmDiskPool: (name: string) => { path: string } | undefined;
@@ -219,6 +221,16 @@ export function registerDisposableRoutes(app: FastifyInstance, deps: DisposableR
   });
 }
 
+/** Turn a statusCode-tagged refusal of the server into the ApiError both callers (web, desktop) relay. */
+export async function callAsApiError(fn: () => Promise<void> | undefined): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    const statusCode = (error as { statusCode?: number }).statusCode;
+    throw statusCode ? new ApiError(statusCode, (error as Error).message) : error;
+  }
+}
+
 /** Run a service call and answer it; an ApiError becomes `{ error }` with its status. */
 export async function sendServiceResult(reply: FastifyReply, fn: () => Promise<ServiceResult>) {
   try {
@@ -251,6 +263,7 @@ export function createDisposableService(deps: Omit<DisposableRouteDeps, "require
       if (!allowed.ok) throw new ApiError(403, allowed.reason ?? "Forbidden");
       const pool = deps.resolveVmDiskPool(parsed.data.storagePool);
       if (!pool) throw new ApiError(400, "Storage pool not found or not allowed to hold VM disks");
+      if (parsed.data.name) await callAsApiError(() => deps.assertVmNameFree?.(parsed.data.name!));
       const task = deps.createTask(actor, { kind: "create", action: "vm.disposable.launch", label: `Launch disposable VM from ${parsed.data.baseId}`, resourceType: "vm", resourceName: parsed.data.name, message: parsed.data.strict ? "Strict sandbox" : "Disposable VM" });
       const result = await deps.runInstantTask(task, actor.ip, async () => {
         const launched = await callRunner<{ ok: boolean; name: string; baseId: string }>("qemu_disposable_launch", { ...parsed.data, storagePool: pool.path }, 5 * 60_000);

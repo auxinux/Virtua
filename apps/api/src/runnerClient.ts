@@ -1,5 +1,6 @@
 import * as net from "net";
 import { randomUUID } from "crypto";
+import { createCachedRunner } from "./runnerReadCache.js";
 
 /**
  * Client IPC de l'API vers le runner privilégié.
@@ -35,7 +36,7 @@ export interface RunnerProgress {
  * @param timeoutMs Durée maximale, opérations longues incluses.
  * @param onProgress Récepteur optionnel des événements intermédiaires.
  */
-export async function callRunner<T = unknown>(
+async function sendToRunner<T = unknown>(
   action: string,
   params?: unknown,
   timeoutMs = DEFAULT_TIMEOUT,
@@ -44,6 +45,8 @@ export async function callRunner<T = unknown>(
   return new Promise<T>((resolve, reject) => {
     const id = randomUUID();
     const socket = net.createConnection(SOCK_PATH);
+    // Decoded as a stream: a character split between two chunks stays whole.
+    socket.setEncoding("utf8");
     let buffer = "";
     let settled = false;
 
@@ -60,8 +63,10 @@ export async function callRunner<T = unknown>(
       socket.write(request);
     });
 
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString();
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      // A big answer arrives in many chunks: only look at it once it is complete.
+      if (!chunk.includes("\n")) return;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
 
@@ -113,3 +118,11 @@ export async function callRunner<T = unknown>(
     });
   });
 }
+
+const cached = createCachedRunner(sendToRunner);
+
+/** Call the runner; polled listings and stats are shared for a moment (see runnerReadCache). */
+export const callRunner = cached.call;
+
+/** Same, never answered from a shared listing: for decisions that delete or attach something. */
+export const callRunnerFresh = cached.fresh;

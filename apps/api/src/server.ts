@@ -15,7 +15,7 @@ import * as http from "http";
 import * as https from "https";
 import { promises as dnsPromises } from "dns";
 import * as os from "os";
-import { createHash, createPrivateKey, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "crypto";
 import { pipeline } from "stream/promises";
 import { Duplex, Readable, Transform } from "stream";
 import { fileURLToPath } from "url";
@@ -30,9 +30,15 @@ import {
   removeInitialAdminPasswordFile,
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
-import { callRunner, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
+import { mapLimit } from "./concurrency.js";
+import { registerStaticAssets } from "./staticAssets.js";
+import { nodeTimeoutMs, requestNode } from "./nodeRequest.js";
+import { failInterruptedTasks, mergeTask, PROGRESS_PERSIST_MS, pruneTaskHistory } from "./taskHistory.js";
+import { consoleStillAllowed, shellEnv } from "./consoleAccess.js";
+import { dockerVolumeViolation } from "./dockerVolumes.js";
+import { callRunner, callRunnerFresh, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
-import { desktopVmCreateInput, registerDesktopApi, type DesktopResourceRow } from "./desktop.js";
+import { desktopVmCreateInput, registerDesktopApi, revokeDesktopDevicesOfUser, type DesktopResourceRow } from "./desktop.js";
 import { registerVirtuaOsApi } from "./virtuaos.js";
 import { ApiError, createDisposableService, registerDisposableRoutes, type ApiActor, type DisposableRouteDeps } from "./disposable.js";
 import { createQuickCreateService, nodeQemuArch, registerQuickCreateRoutes, type QuickCreateDeps } from "./quickCreate.js";
@@ -41,11 +47,14 @@ import {
   generateNumericCode, maskPhone, maskEmail, isLikelyPhone, isLikelyEmail, normalizePhone,
   sendSms, sendEmail, type TwilioConfig, type SmtpConfig,
 } from "./mfa.js";
+import { existingDiskViolation, libraryDeleteViolation, libraryWriteViolation, type LibraryFileRow } from "./library.js";
 import { checkQuota, checkPermission, checkStorageQuota, replyQuotaError, storageRemainingBytes } from "./quota.js";
 import {
+  isPathInside,
   curlResolveArg,
   dockerIdSqlMatch,
   dockerIdSqlParams,
+  dockerIdsMatch,
   dockerSpecViolation,
   isSafeSnapshotRef,
   lockTargetFromRoute,
@@ -57,6 +66,7 @@ import {
 } from "./security.js";
 import { deleteUserReassigning, wouldRemoveLastAdmin } from "./userAdmin.js";
 import {
+  assertUsableCertificate,
   loadTlsOptions,
   getSslStatus,
   provisionCertificate,
@@ -425,8 +435,8 @@ function recordNodeError(level: "warn" | "error", category: string, message: str
   try {
     db.prepare("INSERT INTO node_error_log (ts, level, category, message) VALUES (?, ?, ?, ?)")
       .run(new Date().toISOString(), level, category, message.slice(0, 2000));
-    // Cap the table: keep only the most recent 5000 entries.
-    db.prepare("DELETE FROM node_error_log WHERE id NOT IN (SELECT id FROM node_error_log ORDER BY id DESC LIMIT 5000)").run();
+    // Cap the table: keep only the most recent 5000 entries (ids only grow).
+    db.prepare("DELETE FROM node_error_log WHERE id <= (SELECT MAX(id) FROM node_error_log) - 5000").run();
   } catch {
     // Logging must never crash an operation.
   }
@@ -441,6 +451,15 @@ function classifyNodeCategory(url: string): string {
   return "system";
 }
 startAuditLogPruner(db);
+failInterruptedTasks(db);
+pruneTaskHistory(db);
+setInterval(() => {
+  try {
+    pruneTaskHistory(db);
+    // Used or expired codes: only their recent attempt counters matter.
+    db.prepare("DELETE FROM mfa_codes WHERE expires_at < ?").run(new Date(Date.now() - 86_400_000).toISOString());
+  } catch (error) { console.error("[tasks] prune failed:", error); }
+}, 6 * 60 * 60 * 1000).unref();
 // Surveillance des pannes VM/LXC : détecte les arrêts qu'aucune commande
 // Virtua n'a demandés, les journalise avec leur cause et redémarre l'invité
 // quand sa politique l'autorise.
@@ -630,6 +649,16 @@ function ensureLocalDatacenterNode() {
   const localNodeName = getLocalNodeName();
   const config = getDatacenterConfig();
   const localRole: DatacenterNode["role"] = config.mode === "datacenter" && config.primaryNodeName !== localNodeName ? "secondary" : "primary";
+  // Runs for every request that looks a node up: write only what changed, and
+  // the "last seen" date once a minute.
+  const upToDate = db.prepare(`
+    SELECT 1 FROM datacenter_nodes
+    WHERE name = @name AND is_local = 1 AND enabled = 1 AND role = @role
+      AND auth_token IS COALESCE((SELECT value FROM settings WHERE key = 'datacenter.nodeAuthToken'), auth_token)
+      AND last_seen_at > datetime('now', '-60 seconds')
+      AND NOT EXISTS (SELECT 1 FROM datacenter_nodes o WHERE o.name != @name AND (o.is_local = 1 OR ((o.api_url IS NULL OR o.api_url = '') AND o.notes = 'Local Virtua node')))
+  `).get({ name: localNodeName, role: localRole });
+  if (upToDate && !(config.mode === "standalone" && (config.primaryNodeName !== localNodeName || !config.name))) return;
   db.prepare(`
     INSERT INTO datacenter_nodes (name, display_name, role, api_url, auth_token, enabled, is_local, notes, last_seen_at)
     VALUES (?, ?, ?, NULL, COALESCE((SELECT value FROM settings WHERE key = 'datacenter.nodeAuthToken'), NULL), 1, 1, 'Local Virtua node', datetime('now'))
@@ -733,7 +762,8 @@ function getResourceNodeName(resourceType: "vm" | "lxc" | "docker", resourceName
 
 function getResourceNode(resourceType: "vm" | "lxc" | "docker", resourceName: string) {
   const nodeName = getResourceNodeName(resourceType, resourceName);
-  return listDatacenterNodes().find((node) => node.name === nodeName) ?? listDatacenterNodes().find((node) => node.isLocal);
+  const nodes = listDatacenterNodes();
+  return nodes.find((node) => node.name === nodeName) ?? nodes.find((node) => node.isLocal);
 }
 
 function rememberDiscoveredResourceNode(resourceType: "vm" | "lxc" | "docker", resourceName: string, nodeName: string) {
@@ -900,6 +930,58 @@ async function assertDockerSpecAllowed(role: string | undefined, spec: { privile
   if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
 }
 
+/**
+ * 403 when a non-admin's new bind mounts reach another container's data (see
+ * dockerVolumes.ts). `current` is the container being recreated: what it
+ * already mounts stays allowed.
+ */
+async function assertDockerVolumesOwned(
+  actor: { userId: number; role: string },
+  volumes: Array<{ hostPath: string }>,
+  options: { local: boolean; current?: { id: string; name: string; sources: string[] } },
+) {
+  if (actor.role === "ADMIN") return;
+  const already = new Set(await Promise.all((options.current?.sources ?? []).map(realpathOfExistingPrefix)));
+  const hostPaths = (await Promise.all(volumes
+    .filter((volume) => path.isAbsolute(volume.hostPath.trim()))
+    .map((volume) => realpathOfExistingPrefix(volume.hostPath.trim()))))
+    .filter((hostPath) => !already.has(hostPath));
+  if (hostPaths.length === 0) return;
+
+  const others = (db.prepare("SELECT container_id FROM docker_containers WHERE user_id = ? AND (node_name IS NULL OR node_name = ?)")
+    .all(actor.userId, getLocalNodeName()) as Array<{ container_id: string }>)
+    .filter((row) => !options.current || !dockerIdsMatch(row.container_id, options.current.id));
+  const mounted = (await mapLimit(options.local ? others : [], 6, async (row) => {
+    const details = await callRunner<{ mounts?: Array<{ type?: string; source?: string }> }>("docker_inspect", { id: row.container_id }).catch(() => null);
+    return Promise.all((details?.mounts ?? []).filter((mount) => mount.type === "bind" && mount.source).map((mount) => realpathOfExistingPrefix(mount.source!)));
+  })).flat();
+
+  const ownSegment = options.current ? sanitizeDockerStoragePathSegment(options.current.name) : undefined;
+  const violation = dockerVolumeViolation({
+    userId: actor.userId,
+    hostPaths,
+    roots: await dockerBindRootsForUsers(),
+    ownerOf: (segment) => {
+      if (segment === ownSegment) return actor.userId;
+      // rtrim: sanitizeDockerStoragePathSegment() maps "web-" and "web" to the same directory.
+      const live = db.prepare("SELECT user_id FROM docker_containers WHERE rtrim(container_name, '-') = ?").all(segment) as Array<{ user_id: number | null }>;
+      if (live.length > 0) return live.every((row) => row.user_id === actor.userId) ? actor.userId : null;
+      return (db.prepare("SELECT user_id FROM docker_volume_owners WHERE segment = ?").get(segment) as { user_id: number } | undefined)?.user_id;
+    },
+    // On another node only the recorded owner is known.
+    hasData: (volumeRoot, segment) => {
+      if (!options.local) return false;
+      try {
+        return fs.readdirSync(path.join(volumeRoot, segment)).length > 0;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ENOENT";
+      }
+    },
+    mounted: [...mounted, ...already],
+  });
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
+}
+
 /** ?deleteDisks= from a query string: only an explicit false/0/no keeps the disks (default: delete). */
 function parseDeleteDisksQuery(value: unknown): boolean {
   if (value === undefined || value === null || value === "") return true;
@@ -1055,41 +1137,84 @@ function enabledResourceNodes(): DatacenterNode[] {
   return out;
 }
 
-function requireInternalNodeToken(req: FastifyRequest) {
+function hasValidNodeToken(req: FastifyRequest): boolean {
   const token = `${req.headers["x-auxinux-node-token"] ?? ""}`.trim();
+  if (!token) return false;
   const expected = getLocalNodeAuthToken();
-  if (!token || !expected) {
-    throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
-  }
+  if (!expected) return false;
   // Use timing-safe comparison to prevent timing-based token leakage
   const tokenBuf = Buffer.from(token);
   const expectedBuf = Buffer.from(expected);
-  const valid = tokenBuf.length === expectedBuf.length &&
-    timingSafeEqual(tokenBuf, expectedBuf);
-  if (!valid) {
-    throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
-  }
+  return tokenBuf.length === expectedBuf.length && timingSafeEqual(tokenBuf, expectedBuf);
 }
 
-async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init?: RequestInit): Promise<T> {
+function requireInternalNodeToken(req: FastifyRequest) {
+  if (!hasValidNodeToken(req)) throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
+}
+
+async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init: { method?: string; body?: string } = {}): Promise<T> {
   if (!node.apiUrl || !node.authToken) {
     throw new Error(`Node ${node.name} is missing API URL or auth token`);
   }
-  const base = node.apiUrl.replace(/\/+$/, "");
-  const headers = new Headers(init?.headers ?? {});
-  headers.set("x-auxinux-node-token", node.authToken);
-  if (init?.body !== undefined && !headers.has("content-type")) {
-    headers.set("content-type", "application/json");
-  }
-  const res = await fetch(`${base}${pathName}`, {
-    ...init,
-    headers,
+  const method = init.method ?? "GET";
+  const res = await requestNode(`${node.apiUrl.replace(/\/+$/, "")}${pathName}`, {
+    method,
+    headers: {
+      "x-auxinux-node-token": node.authToken,
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: init.body,
+    timeoutMs: nodeTimeoutMs(method, pathName, BACKUP_TIMEOUT_MS),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string };
-    throw new Error(err.error ?? `Remote node HTTP ${res.status}`);
+  if (res.status < 200 || res.status >= 300) {
+    let message = "";
+    try { message = (JSON.parse(res.text) as { error?: string }).error ?? ""; } catch { /* not ours: a proxy page */ }
+    // The other node's refusals (name taken, locked, not found) are answers for
+    // the user; its 401/403 is about our token, not about them.
+    const refusal = message && [400, 404, 409, 413, 422, 423].includes(res.status);
+    throw Object.assign(new Error(message || `Remote node HTTP ${res.status} ${res.statusText}`.trim()), refusal ? { statusCode: res.status } : {});
   }
-  return res.json() as Promise<T>;
+  return JSON.parse(res.text) as T;
+}
+
+/**
+ * VM/LXC names are the key of the owner, the ACL and the node of a machine,
+ * across the whole datacenter. Creating a name used on another node would take
+ * that row over: the other machine would change owner and be managed here.
+ */
+async function assertGuestNameFree(type: "vm" | "lxc", name: string, nodeName: string) {
+  const [table, column] = type === "vm" ? ["qemu_vms", "vm_name"] : ["lxc_containers", "container_name"];
+  const row = db.prepare(`SELECT node_name FROM ${table} WHERE ${column} = ?`).get(name) as { node_name: string | null } | undefined;
+  const other = row?.node_name && row.node_name !== nodeName ? listDatacenterNodes().find((node) => node.name === row.node_name) : undefined;
+  if (!other) return;
+  const machines = await (other.isLocal
+    ? callRunnerFresh<Array<{ name: string }>>(type === "vm" ? "qemu_vms" : "lxc_containers")
+    : fetchRemoteNode<Array<{ name: string }>>(other, `/api/internal/${type === "vm" ? "vms" : "lxc"}`)
+  ).catch(() => null);
+  if (!machines || machines.some((machine) => machine.name === name)) {
+    throw Object.assign(new Error(`${name} already exists on node ${other.name}`), { statusCode: 409 });
+  }
+  // The machine is gone from that node: its old rights must not pass to the new one.
+  db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(name);
+  db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, name);
+}
+
+/**
+ * Owner of a machine just created by a clone or a restore. A row may already be
+ * there (left by a former machine, or added by a poll while the restore ran):
+ * for a regular user it must become theirs, without the former one's ACL.
+ */
+function claimNewGuest(type: "vm" | "lxc", name: string, owner: { userId: number | null; role?: string }, diskGb: number | null = null) {
+  const [table, column] = type === "vm" ? ["qemu_vms", "vm_name"] : ["lxc_containers", "container_name"];
+  const takeOver = owner.userId !== null && owner.role !== "ADMIN";
+  db.transaction(() => {
+    if (takeOver) db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, name);
+    db.prepare(`
+      INSERT INTO ${table} (${column}, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?)
+      ON CONFLICT(${column}) DO UPDATE SET user_id = ${takeOver ? "excluded.user_id" : "COALESCE(user_id, excluded.user_id)"},
+        node_name = excluded.node_name, disk_gb = COALESCE(excluded.disk_gb, disk_gb)
+    `).run(name, owner.userId, getLocalNodeName(), diskGb);
+  })();
 }
 
 async function findResourceNodeName(resourceType: "vm" | "lxc" | "docker", resourceName: string): Promise<string> {
@@ -1127,7 +1252,8 @@ async function findResourceNodeName(resourceType: "vm" | "lxc" | "docker", resou
 
 async function getResourceNodeAsync(resourceType: "vm" | "lxc" | "docker", resourceName: string) {
   const nodeName = await findResourceNodeName(resourceType, resourceName);
-  return listDatacenterNodes().find((node) => node.name === nodeName) ?? listDatacenterNodes().find((node) => node.isLocal);
+  const nodes = listDatacenterNodes();
+  return nodes.find((node) => node.name === nodeName) ?? nodes.find((node) => node.isLocal);
 }
 
 app.setErrorHandler((error, req, reply) => {
@@ -1141,7 +1267,8 @@ app.setErrorHandler((error, req, reply) => {
   // session — VDM must see the REAL failure reason (rclone log tail, mount
   // error…) to log it and heal, otherwise every 5xx surfaces as a masked
   // "Internal error (ID: …)" in the VDM logs and the root cause is invisible.
-  const isInternalNodeCall = `${req.headers["x-auxinux-node-token"] ?? ""}`.trim().length > 0;
+  // The token is checked: anyone can send the header.
+  const isInternalNodeCall = hasValidNodeToken(req);
 
   // 4xx errors carry intentional user-facing feedback (validation, auth,
   // permission denied) — pass them through verbatim. Only 5xx errors are
@@ -1199,13 +1326,17 @@ app.addHook("onSend", async (req, reply, payload) => {
   return payload;
 });
 
-await app.register(fastifyMultipart, { limits: { fileSize: 8 * 1024 * 1024 * 1024 } });
+/** Largest upload of an ISO, disk image or backup, in GiB. */
+const UPLOAD_MAX_GIB = Number(process.env.AUXINUX_MAX_UPLOAD_GB) || 8;
+await app.register(fastifyMultipart, { limits: { fileSize: Math.floor(UPLOAD_MAX_GIB * 1024 ** 3) } });
 await app.register(fastifyRateLimit, { max: 1200, timeWindow: 60_000 });
 await app.register(fastifyStatic, {
   root: UI_DIST_DIR,
   prefix: "/",
   wildcard: false,
+  globIgnore: ["assets/**"], // served by registerStaticAssets()
 });
+registerStaticAssets(app, path.join(UI_DIST_DIR, "assets"));
 
 // ── Auth helpers ───────────────────────────────────────────────────────────
 // Endpoints that a user with `must_change_password=1` is allowed to hit
@@ -1243,8 +1374,12 @@ function resolveSessionUser(req: FastifyRequest): { id: number; username: string
   return { id: row.id, username: row.username, role: row.role };
 }
 
-/** Invalidate every existing session of a user (suspension, password reset). */
+/**
+ * Invalidate every existing session of a user (suspension, password change or
+ * reset), web and Virtua Desktop: whoever held the old password is out.
+ */
 function revokeUserSessions(userId: number): number {
+  revokeDesktopDevicesOfUser(db, userId);
   db.prepare("UPDATE users SET session_version = session_version + 1 WHERE id = ?").run(userId);
   return (db.prepare("SELECT session_version FROM users WHERE id = ?").get(userId) as { session_version: number } | undefined)?.session_version ?? 0;
 }
@@ -1408,23 +1543,24 @@ function hasResourcePermission(userId: number, role: string, resourceType: Resou
   const ownerMeta = getResourceOwnerMeta(resourceType, resourceName);
   if (ownerMeta.ownerUserId !== null && ownerMeta.ownerUserId === userId) return true;
   const acl = getResourceAclRow(userId, resourceType, resourceName);
-  if (permission === "view" && ownerMeta.ownerUserId === null) {
-    return resourceAclAllows(acl, "view");
-  }
   return resourceAclAllows(acl, permission);
 }
 
 function getResourcePermissionState(userId: number, role: string, resourceType: ResourceAclType, resourceName: string): ResourcePermissionState {
+  // Same rules as hasResourcePermission(), with one lookup for the nine answers.
+  const all = role === "ADMIN" || getResourceOwnerMeta(resourceType, resourceName).ownerUserId === userId;
+  const acl = all ? undefined : getResourceAclRow(userId, resourceType, resourceName);
+  const allows = (permission: ResourceAclPermission) => all || resourceAclAllows(acl, permission);
   return {
-    canView: hasResourcePermission(userId, role, resourceType, resourceName, "view"),
-    canConsole: hasResourcePermission(userId, role, resourceType, resourceName, "console"),
-    canPower: hasResourcePermission(userId, role, resourceType, resourceName, "power"),
-    canMedia: hasResourcePermission(userId, role, resourceType, resourceName, "media"),
-    canModify: hasResourcePermission(userId, role, resourceType, resourceName, "modify"),
-    canDelete: hasResourcePermission(userId, role, resourceType, resourceName, "delete"),
-    canBackup: hasResourcePermission(userId, role, resourceType, resourceName, "backup"),
-    canSnapshot: hasResourcePermission(userId, role, resourceType, resourceName, "snapshot"),
-    canAdmin: hasResourcePermission(userId, role, resourceType, resourceName, "admin"),
+    canView: allows("view"),
+    canConsole: allows("console"),
+    canPower: allows("power"),
+    canMedia: allows("media"),
+    canModify: allows("modify"),
+    canDelete: allows("delete"),
+    canBackup: allows("backup"),
+    canSnapshot: allows("snapshot"),
+    canAdmin: allows("admin"),
   };
 }
 
@@ -1532,58 +1668,112 @@ function listResourceCatalog() {
   ];
 }
 
+/**
+ * Machines whose key (VM/LXC name, container id) is being changed right now:
+ * between the runner's change and the database's, the listing does not have the
+ * key that the database still has, and reconciling would delete the owner, ACL
+ * and firewall rules.
+ */
+const guestsBeingRekeyed = new Set<string>();
+
+async function whileRekeying<T>(type: "vm" | "lxc" | "docker", key: string, fn: () => Promise<T>): Promise<T> {
+  const id = `${type}:${key}`;
+  guestsBeingRekeyed.add(id);
+  try {
+    return await fn();
+  } finally {
+    guestsBeingRekeyed.delete(id);
+  }
+}
+
+const RECONCILE_INTERVAL_MS = 10_000;
+let reconcileRunning: Promise<void> | null = null;
+let reconciledAt = 0;
+
+/** Called by every polled listing: one pass at a time, and at most one every 10 s. */
 async function reconcileResourceMetadata() {
+  if (reconcileRunning) return reconcileRunning;
+  if (Date.now() - reconciledAt < RECONCILE_INTERVAL_MS) return;
+  reconcileRunning = reconcileResourceMetadataNow().finally(() => {
+    reconciledAt = Date.now();
+    reconcileRunning = null;
+  });
+  return reconcileRunning;
+}
+
+async function reconcileResourceMetadataNow() {
+  // Only rows of THIS node: the local runner cannot see other nodes' machines.
+  // Read BEFORE the listing: a machine created meanwhile is in the database but
+  // not in a listing that started earlier, and lost its owner.
+  const localNode = getLocalNodeName();
+  const known = {
+    vm: db.prepare("SELECT vm_name AS key FROM qemu_vms WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+    lxc: db.prepare("SELECT container_name AS key FROM lxc_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+    docker: db.prepare("SELECT container_id AS key FROM docker_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ key: string }>,
+  };
+  const rekeyed = [...guestsBeingRekeyed];
+  const isRekeyed = (type: string, key: string) => [...rekeyed, ...guestsBeingRekeyed].some((entry) =>
+    entry === `${type}:${key}` || (type === "docker" && entry.startsWith("docker:") && dockerIdsMatch(entry.slice(7), key)));
+
   // A failed listing (runner restarting, libvirtd/docker down…) is NOT "no
   // machines": treating it as empty wiped owners, ACLs and firewall rules of
   // every machine. Skip a type whose listing failed or does not look sane.
-  const list = <T,>(action: string) => callRunner<T[]>(action).then((rows) => (Array.isArray(rows) ? rows : null)).catch(() => null);
+  const list = <T,>(action: string) => callRunnerFresh<T[]>(action).then((rows) => (Array.isArray(rows) ? rows : null)).catch(() => null);
   const [systemVms, systemLxc, systemDocker] = await Promise.all([
     list<{ name: string }>("qemu_vms"),
     list<{ name: string }>("lxc_containers"),
     list<{ id: string }>("docker_containers"),
   ]);
+  const present = {
+    vm: systemVms && new Set(systemVms.map((vm) => vm.name)),
+    lxc: systemLxc && new Set(systemLxc.map((ct) => ct.name)),
+    docker: systemDocker && new Set(systemDocker.map((ct) => ct.id)),
+  };
 
-  const vmNames = new Set((systemVms ?? []).map((vm) => vm.name));
-  const lxcNames = new Set((systemLxc ?? []).map((ct) => ct.name));
-  const dockerIds = new Set((systemDocker ?? []).map((ct) => ct.id));
-
-  // Only rows of THIS node: the local runner cannot see other nodes' machines.
-  const localNode = getLocalNodeName();
-  const dbVmNames = systemVms ? db.prepare("SELECT vm_name FROM qemu_vms WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ vm_name: string }> : [];
-  const dbLxcNames = systemLxc ? db.prepare("SELECT container_name FROM lxc_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_name: string }> : [];
-  const dbDockerIds = systemDocker ? db.prepare("SELECT container_id FROM docker_containers WHERE node_name IS NULL OR node_name = ?").all(localNode) as Array<{ container_id: string }> : [];
-
+  const deletions = {
+    vm: "DELETE FROM qemu_vms WHERE vm_name = ?",
+    lxc: "DELETE FROM lxc_containers WHERE container_name = ?",
+    docker: "DELETE FROM docker_containers WHERE container_id = ?",
+  };
   let changed = false;
+  db.transaction(() => {
+    for (const type of ["vm", "lxc", "docker"] as const) {
+      for (const { key } of known[type]) {
+        if (!present[type] || present[type].has(key)) continue;
+        if (isRekeyed(type, key)) continue;
+        db.prepare(deletions[type]).run(key);
+        db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM user_resource_acl WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM guest_crash_policy WHERE resource_type = ? AND resource_name = ?").run(type, key);
+        db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = ? AND linked_resource_name = ?").run(type, key);
+        changed = true;
+      }
+    }
+  })();
 
-  for (const { vm_name } of dbVmNames) {
-    if (vmNames.has(vm_name)) continue;
-    db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(vm_name);
-    db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ?").run(vm_name);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'vm' AND resource_name = ?").run(vm_name);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'vm' AND linked_resource_name = ?").run(vm_name);
-    changed = true;
-  }
+  if (changed) await syncFirewallState();
+}
 
-  for (const { container_name } of dbLxcNames) {
-    if (lxcNames.has(container_name)) continue;
-    db.prepare("DELETE FROM lxc_containers WHERE container_name = ?").run(container_name);
-    db.prepare("DELETE FROM snapshots WHERE resource_type = 'lxc' AND resource_name = ?").run(container_name);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'lxc' AND resource_name = ?").run(container_name);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'lxc' AND linked_resource_name = ?").run(container_name);
-    changed = true;
-  }
-
-  for (const { container_id } of dbDockerIds) {
-    if (dockerIds.has(container_id)) continue;
-    db.prepare("DELETE FROM docker_containers WHERE container_id = ?").run(container_id);
-    db.prepare("DELETE FROM user_resource_acl WHERE resource_type = 'docker' AND resource_name = ?").run(container_id);
-    db.prepare("DELETE FROM firewall_rules WHERE linked_resource_type = 'docker' AND linked_resource_name = ?").run(container_id);
-    changed = true;
-  }
-
-  if (changed) {
-    await syncFirewallState();
-  }
+/**
+ * Editing a container recreates it under a new id, and the id is the key of its
+ * owner, ACL, firewall rules, lock and desktop handle. Left on the old one they
+ * were deleted at the next reconcile: the user who had just edited their own
+ * container could no longer see it.
+ */
+function moveDockerMetadata(oldId: string, created: { id?: string; name?: string } | null | undefined, image: string | undefined, nodeName: string) {
+  const newId = created?.id;
+  if (!newId || dockerIdsMatch(oldId, newId)) return;
+  const old = dockerIdSqlParams(oldId);
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE docker_containers SET container_id = @newId, container_name = COALESCE(@name, container_name), image = COALESCE(@image, image)
+      WHERE ${dockerIdSqlMatch("container_id")}
+    `).run({ ...old, newId, name: created?.name ?? null, image: image ?? null });
+    db.prepare(`UPDATE OR REPLACE user_resource_acl SET resource_name = @newId WHERE resource_type = 'docker' AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE OR REPLACE resource_locks SET resource_name = @newId WHERE resource_type = 'docker' AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE firewall_rules SET linked_resource_name = @newId WHERE linked_resource_type = 'docker' AND ${dockerIdSqlMatch("linked_resource_name")}`).run({ ...old, newId });
+    db.prepare(`UPDATE OR REPLACE desktop_resource_handles SET resource_name = @newId WHERE resource_type = 'docker' AND node_name = @nodeName AND ${dockerIdSqlMatch("resource_name")}`).run({ ...old, newId, nodeName });
+  })();
 }
 
 function getAccessibleResources(userId: number, role: string) {
@@ -1702,6 +1892,8 @@ function requireUiSection(req: FastifyRequest, section: UiSection) {
     must_change_password: number;
   } | undefined;
   if (!user) throw Object.assign(new Error("Unauthorized"), { statusCode: 401 });
+  // Every section is open to an administrator; the rest needs the rights on each machine.
+  if (user.role === "ADMIN") return;
   const capabilities = buildAuthCapabilities(user);
   if (!capabilities.sections[section]) {
     throw Object.assign(new Error("You do not have the required rights to access this section"), { statusCode: 403 });
@@ -1961,6 +2153,13 @@ async function buildDatacenterSummary(): Promise<DatacenterSummary> {
     resources,
     storages,
   };
+}
+
+/** Content-Disposition for any file name: a header with "é" or a line break in it made the download fail. */
+function attachmentHeader(filename: string): string {
+  const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const suffix = ascii === filename ? "" : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
+  return `attachment; filename="${ascii}"${suffix}`;
 }
 
 function getClientIp(req: FastifyRequest): string {
@@ -2272,30 +2471,24 @@ function createTask(
   return task;
 }
 
+/** When each running task was last written to the database. */
+const taskPersistedAt = new Map<string, number>();
+
 function updateTask(taskId: string, patch: Partial<BackgroundTask>) {
   const current = getTaskRecord(taskId);
-  if (!current) return;
-  const nextLog = [...(current.activityLog ?? [])];
-  const nextEntrySource = patch.error ?? patch.detail ?? patch.message;
-  if (nextEntrySource) {
-    const entry = `${new Date().toLocaleTimeString("en-CA", { hour12: false })} · ${nextEntrySource}`;
-    // Dedupe on the message TEXT (ignoring the timestamp prefix) so repeated
-    // progress ticks with the same message don't flood the activity log.
-    const lastText = nextLog[nextLog.length - 1]?.split(" · ").slice(1).join(" · ");
-    if (lastText !== nextEntrySource) {
-      nextLog.push(entry);
-    }
-  }
-  const updated: BackgroundTask = {
-    ...current,
-    ...patch,
-    activityLog: nextLog,
-    updatedAt: new Date().toISOString(),
-  };
-  if (updated.status === "completed" || updated.status === "failed") {
-    backgroundTasks.delete(taskId);
+  const updated = current && mergeTask(current, patch, new Date());
+  if (!updated) return;
+  const finished = updated.status === "completed" || updated.status === "failed";
+  if (finished) backgroundTasks.delete(taskId);
+  else backgroundTasks.set(taskId, updated);
+  // A progress tick may wait: readers take running tasks from memory.
+  const persistedAt = taskPersistedAt.get(taskId) ?? 0;
+  if (!finished && updated.status === current.status && Date.now() - persistedAt < PROGRESS_PERSIST_MS) return;
+  if (finished) {
+    taskPersistedAt.delete(taskId);
+    tasksWithRealProgress.delete(taskId);
   } else {
-    backgroundTasks.set(taskId, updated);
+    taskPersistedAt.set(taskId, Date.now());
   }
   persistTask(updated);
 }
@@ -2308,12 +2501,13 @@ function sanitizeTask(task: BackgroundTask) {
 function loadRecentTasks(userId: number, role: string, limit = 50, since?: string, mine?: boolean) {
   const sinceClause = since ? " AND created_at >= ?" : "";
   const sinceParam = since ? [since] : [];
+  const latest = (row: Parameters<typeof mapTaskRow>[0]) => sanitizeTask(backgroundTasks.get(row.id) ?? mapTaskRow(row));
   if (role === "ADMIN" && !mine) {
     const rows = db.prepare(`SELECT * FROM task_history WHERE 1=1${sinceClause} ORDER BY updated_at DESC LIMIT ?`).all(...sinceParam, limit) as Array<Parameters<typeof mapTaskRow>[0]>;
-    return rows.map((row) => sanitizeTask(mapTaskRow(row)));
+    return rows.map(latest);
   }
   const rows = db.prepare(`SELECT * FROM task_history WHERE owner_user_id = ?${sinceClause} ORDER BY updated_at DESC LIMIT ?`).all(userId, ...sinceParam, limit) as Array<Parameters<typeof mapTaskRow>[0]>;
-  return rows.map((row) => sanitizeTask(mapTaskRow(row)));
+  return rows.map(latest);
 }
 
 function taskAuditDetails(task: BackgroundTask) {
@@ -2791,19 +2985,114 @@ function managedFileAbsolutePath(entry: { filename: string; type: ManagedFileTyp
   return baseDir ? path.join(baseDir, entry.filename) : undefined;
 }
 
-async function listAttachedVmDiskSources() {
-  const attached = new Set<string>();
-  const vms = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vms) {
-    const info = await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean }> }>("qemu_info", { name: vm.name }).catch(() => null);
-    for (const disk of info?.disks ?? []) {
-      if (!disk.source || disk.readonly) continue;
+interface VmDiskSource { device?: string; source?: string; readonly?: boolean; deviceType?: string }
+
+/**
+ * Real path of every file used by a VM -> VM name. Deleting, overwriting or
+ * attaching a disk twice destroys data, so a runner failure is an error here,
+ * never "no disk attached". A VM deleted meanwhile is simply skipped.
+ */
+async function vmDiskSourceMap(options: { writableOnly?: boolean } = {}): Promise<Map<string, string>> {
+  const vms = await callRunnerFresh<Array<{ name: string }>>("qemu_vms");
+  const lists = await mapLimit(vms, 6, async (vm) => {
+    try {
+      return { name: vm.name, disks: (await callRunner<{ disks?: VmDiskSource[] }>("qemu_info", { name: vm.name }))?.disks ?? [] };
+    } catch (error) {
+      const still = await callRunnerFresh<Array<{ name: string }>>("qemu_vms");
+      if (still.some((entry) => entry.name === vm.name)) throw error;
+      return { name: vm.name, disks: [] as VmDiskSource[] };
+    }
+  });
+  const sources = new Map<string, string>();
+  for (const { name, disks } of lists) {
+    for (const disk of disks) {
+      if (!disk.source || (options.writableOnly && disk.readonly)) continue;
       const source = disk.source;
-      const resolved = await fs.promises.realpath(source).catch(() => source);
-      attached.add(resolved);
+      sources.set(await fs.promises.realpath(source).catch(() => source), name);
     }
   }
-  return attached;
+  return sources;
+}
+
+async function listAttachedVmDiskSources() {
+  return new Set((await vmDiskSourceMap({ writableOnly: true })).keys());
+}
+
+/** Library entry of this exact file (the same name may exist in several pools). */
+async function vmDiskLibraryRow(diskPath: string): Promise<LibraryFileRow | undefined> {
+  const filename = path.basename(diskPath);
+  const row = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ? AND type = 'vm_disk'").get(filename) as LibraryFileRow | undefined;
+  const dir = row && (row.storage_pool ? resolveManagedStoragePool(row.storage_pool)?.path : getManagedStorageDir("vm_disk"));
+  if (!row || !dir) return undefined;
+  const realDir = await fs.promises.realpath(dir).catch(() => dir);
+  return [dir, realDir].some((base) => path.join(base, filename) === diskPath) ? row : undefined;
+}
+
+/** 403 when a non-admin names a disk that is not theirs to attach. */
+async function assertExistingDiskUsable(actor: { userId: number; role: string }, rawPath: string) {
+  if (actor.role === "ADMIN") return;
+  const normalized = path.normalize(rawPath.trim());
+  const real = await fs.promises.realpath(normalized).catch(() => normalized);
+  const violation = existingDiskViolation(actor.userId, await vmDiskLibraryRow(real));
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
+}
+
+/** Writable disk files of a local VM (empty when it has none or cannot be read). */
+async function writableVmDisks(name: string): Promise<Array<{ device: string; source: string }>> {
+  const info = await callRunner<{ disks?: VmDiskSource[] }>("qemu_info", { name }).catch(() => null);
+  return (info?.disks ?? [])
+    .filter((disk) => disk.source && !disk.readonly && disk.deviceType !== "cdrom")
+    .map((disk) => ({ device: disk.device ?? "", source: disk.source! }));
+}
+
+/**
+ * A disk that leaves its machine but stays on the storage enters the library
+ * under the machine's owner: otherwise nobody but an administrator could attach
+ * it again. Returns the size of the file.
+ */
+async function registerReleasedVmDisk(source: string, ownerId: number): Promise<number> {
+  const real = await fs.promises.realpath(source).catch(() => source);
+  const stat = await fs.promises.stat(real).catch(() => null);
+  const filename = path.basename(real);
+  if (!stat?.isFile() || !isAllowedManagedFile(filename, "vm_disk")) return 0;
+  const dir = path.dirname(real);
+  let storagePool: string | null | undefined;
+  if (await fs.promises.realpath(getManagedStorageDir("vm_disk")).catch(() => "") === dir) storagePool = null;
+  for (const pool of db.prepare("SELECT name, path FROM storage_pools WHERE enabled = 1").all() as Array<{ name: string; path: string }>) {
+    if (storagePool !== undefined) break;
+    if (await fs.promises.realpath(pool.path).catch(() => pool.path) === dir) storagePool = pool.name;
+  }
+  if (storagePool === undefined) return 0;
+  const inserted = db.prepare("INSERT OR IGNORE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'vm_disk', ?, ?, 0, ?)")
+    .run(filename, filename, stat.size, ownerId, storagePool).changes;
+  return inserted ? stat.size : 0;
+}
+
+/** After a VM is deleted: register the disks that were kept, forget the entries of those that are gone. */
+async function settleDeletedVmDisks(disks: Array<{ source: string }>, ownerId: number) {
+  for (const { source } of disks) {
+    const gone = await fs.promises.stat(source).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+    if (!gone) await registerReleasedVmDisk(source, ownerId);
+    else if (await vmDiskLibraryRow(source)) db.prepare("DELETE FROM iso_files WHERE filename = ? AND type = 'vm_disk'").run(path.basename(source));
+  }
+}
+
+/** Throws when `destination` may not be written by this actor (see library.ts), or is a disk in use. */
+async function assertLibraryWritable(actor: { userId: number; admin: boolean }, filename: string, type: ManagedFileType, storagePool: string | undefined, destination: string) {
+  const row = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ?").get(filename) as LibraryFileRow | undefined;
+  const rowDir = row && (row.storage_pool ? resolveManagedStoragePool(row.storage_pool)?.path : getManagedStorageDir(row.type as ManagedFileType));
+  const exists = (file: string) => fs.promises.lstat(file).then(() => true, () => false);
+  const destinationExists = await exists(destination);
+  const violation = libraryWriteViolation({
+    ...actor, filename, type, storagePool: storagePool ?? null, row, destinationExists,
+    rowFileExists: rowDir ? await exists(path.join(rowDir, filename)) : false,
+  });
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 409 });
+  if (destinationExists && isAllowedManagedFile(filename, "vm_disk")) {
+    const real = await fs.promises.realpath(destination).catch(() => destination);
+    const vm = await isManagedVmDiskAttached(real);
+    if (vm) throw Object.assign(new Error(`This file is used by VM ${vm}`), { statusCode: 409 });
+  }
 }
 
 async function repairVmIsoSourcesBeforeStart(name: string) {
@@ -3000,7 +3289,7 @@ app.get("/api/templates/:id/download", async (req, reply) => {
     const filename = path.basename(row.filename).replace(/"/g, "");
     reply.header("Content-Type", "application/octet-stream");
     reply.header("Content-Length", String(stat.size));
-    reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+    reply.header("Content-Disposition", attachmentHeader(filename));
     return reply.send(fs.createReadStream(filePath));
   }
 
@@ -3024,7 +3313,7 @@ app.get("/api/templates/:id/download", async (req, reply) => {
   });
 
   reply.header("Content-Type", "application/gzip");
-  reply.header("Content-Disposition", `attachment; filename="${bundleName}"`);
+  reply.header("Content-Disposition", attachmentHeader(bundleName));
   return reply.send(tar.stdout);
 });
 
@@ -3379,7 +3668,7 @@ app.post("/api/templates/depot/import", async (req, reply) => {
  * where the cloud layer already authorized the user). Throws statusCode-tagged
  * errors the caller maps to HTTP responses.
  */
-function provisionResourceTask(
+async function provisionResourceTask(
   input: import("@auxinux/shared").CreateResourceInput,
   actor: { userId: number; username: string; role: string; ip: string },
   enforce: boolean,
@@ -3402,6 +3691,14 @@ function provisionResourceTask(
     isoTemplate = getTemplateRow(input.isoId);
     if (isoTemplate && isoTemplate.type !== "iso") throw Object.assign(new Error("isoId does not reference an ISO template"), { statusCode: 400 });
     if (enforce && isoTemplate && !canUseTemplate(isoTemplate, actor.userId, actor.role)) throw Object.assign(new Error("Not allowed to use this ISO"), { statusCode: 403 });
+    // Otherwise isoId is a library file name: same rule as POST /api/vms.
+    if (enforce && !isoTemplate) assertLibraryMediaUsable(actor, input.isoId, "iso");
+  }
+  // A VM template brings its own disk: only its size on record is known.
+  const diskGb = template?.type === "vm" ? template.disk_gb : input.disk ?? template?.disk_gb ?? 40;
+  if (enforce && diskGb) {
+    const storageCheck = checkStorageQuota(db, actor.userId, actor.role, diskGb * 1024 ** 3);
+    if (!storageCheck.ok) throw Object.assign(new Error(storageCheck.reason), { statusCode: 403 });
   }
 
   const targetNode = listDatacenterNodes().find((n) => n.name === getLocalNodeName());
@@ -3412,6 +3709,7 @@ function provisionResourceTask(
   const storagePoolName = input.storagePool ?? "local";
   const pool = resolveManagedStoragePool(storagePoolName);
   if (!pool) throw Object.assign(new Error("Storage pool not found"), { statusCode: 404 });
+  await assertGuestNameFree("vm", input.name, targetNode.name);
 
   const task = createTask(actor.userId, actor.username, {
     kind: "create", action: "vm.create", label: `Create VM ${input.name}`,
@@ -3443,7 +3741,7 @@ function provisionResourceTask(
         name: input.name,
         vcpus: input.cpu ?? template?.cpu ?? 2,
         memoryMb: input.memory ?? template?.memory_mb ?? 2048,
-        diskGb: input.disk ?? template?.disk_gb ?? 40,
+        diskGb: diskGb ?? 40,
         storagePool: storagePoolName,
         os: "generic",
         isoFile: isoFilename,
@@ -3452,13 +3750,14 @@ function provisionResourceTask(
         machine: arch === "arm64" ? "virt" : "q35",
         bootDevice: isoFilename ? "cdrom" : "hd",
         videoModel: input.gpuModel ?? "vga",
+        ...(input.networkModel ? { networkModel: input.networkModel } : {}),
         description: input.description,
         tags: input.tags,
       }));
       await callRunner("qemu_create", vmPayload, LONG_RUNNER_TIMEOUT_MS);
     }
-    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
-      .run(input.name, userId > 0 ? userId : null, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name);
+    db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name, disk_gb) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+      .run(input.name, userId > 0 ? userId : null, input.description ?? null, JSON.stringify(input.tags ?? []), targetNode.name, diskGb);
     return { name: input.name, node: targetNode.name };
   });
 
@@ -3471,7 +3770,7 @@ app.post("/api/resources", async (req, reply) => {
   const parsed = CreateResourceSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   try {
-    const task = provisionResourceTask(parsed.data, {
+    const task = await provisionResourceTask(parsed.data, {
       userId: req.session.userId!, username: req.session.username ?? "unknown", role: req.session.role!, ip: getClientIp(req),
     }, true);
     return reply.status(202).send(task);
@@ -3508,7 +3807,7 @@ app.post("/api/internal/resources", async (req, reply) => {
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   try {
     const actorName = `${(req.headers["x-auxinux-actor"] ?? "vdm")}`;
-    const task = provisionResourceTask(parsed.data, { userId: 0, username: actorName, role: "ADMIN", ip: getClientIp(req) }, false);
+    const task = await provisionResourceTask(parsed.data, { userId: 0, username: actorName, role: "ADMIN", ip: getClientIp(req) }, false);
     return reply.status(202).send(task);
   } catch (err) {
     const code = (err as { statusCode?: number }).statusCode ?? 500;
@@ -3570,6 +3869,7 @@ function lockBlocksMutation(method: string, rest: string[]): boolean {
     if (!sub) return false;
     if (LOCK_BLOCKED_POST.has(sub)) return true;
     if (sub === "snapshot" && rest[2] === "rollback") return true; // /snapshot/:snap/rollback
+    if (sub === "disposable") return rest[1] !== "keep"; // discard deletes the VM, reset its disk, convert turns it into a base
     return false;                                              // action/power, snapshot create, clone, backup, console…
   }
   return false;
@@ -3620,7 +3920,9 @@ app.addHook("preHandler", async (req, reply) => {
 app.get("/api/locks", async (req, reply) => {
   requireAuth(req, reply);
   const rows = db.prepare("SELECT * FROM resource_locks ORDER BY created_at DESC").all() as ResourceLockRow[];
-  return rows.map(mapLockRow);
+  return rows
+    .filter((row) => hasResourcePermission(req.session.userId!, req.session.role!, row.resource_type as ResourceAclType, row.resource_name, "view"))
+    .map(mapLockRow);
 });
 
 app.post("/api/locks/:type/:name", async (req, reply) => {
@@ -3660,6 +3962,16 @@ interface BackupRow {
   format: string;
   created_by: number | null;
   created_at: string;
+  /** Set once the machine was deleted: its owner then, -1 when it had none. */
+  former_owner_id: number | null;
+}
+
+/**
+ * Backups are found by machine name, and a deleted machine frees its name: a
+ * user creating a machine under it must not receive the former one's backups.
+ */
+function backupBelongsToFormerMachine(row: BackupRow, req: FastifyRequest): boolean {
+  return req.session.role !== "ADMIN" && row.former_owner_id !== null && row.former_owner_id !== req.session.userId;
 }
 
 interface BackupApiEntry {
@@ -3896,13 +4208,19 @@ function loadManualFirewallRules(filters?: { linkedResourceType?: string; linked
   return rows.map(mapManualFirewallRule);
 }
 
+interface PublishedContainer {
+  id: string;
+  name: string;
+  state?: string;
+  ports?: Array<{ hostPort: number; containerPort: number; protocol: FirewallProtocol; hostIp?: string }>;
+}
+let lastPublishedContainers: PublishedContainer[] = [];
+
 async function loadAutomaticDockerFirewallRules() {
-  const containers = await callRunner<Array<{
-    id: string;
-    name: string;
-    state?: string;
-    ports?: Array<{ hostPort: number; containerPort: number; protocol: FirewallProtocol; hostIp?: string }>;
-  }>>("docker_containers").catch(() => []);
+  // Docker not answering for a moment must not close the ports its containers
+  // publish: keep the last known list.
+  const containers = await callRunnerFresh<PublishedContainer[]>("docker_containers").catch(() => lastPublishedContainers);
+  lastPublishedContainers = containers;
 
   const rules: EffectiveFirewallRule[] = [];
   for (const container of containers) {
@@ -4254,19 +4572,7 @@ async function ensureVmRdpFirewallRule(vmName: string, port: number, userId: num
 }
 
 async function isManagedVmDiskAttached(realDiskPath: string) {
-  const vms = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vms) {
-    const info = await callRunner<{ disks?: Array<{ source?: string }> }>("qemu_info", { name: vm.name }).catch(() => null);
-    const disks = info?.disks ?? [];
-    for (const disk of disks) {
-      if (!disk.source) continue;
-      const realSource = await fs.promises.realpath(disk.source).catch(() => disk.source);
-      if (realSource === realDiskPath) {
-        return vm.name;
-      }
-    }
-  }
-  return null;
+  return (await vmDiskSourceMap()).get(realDiskPath) ?? null;
 }
 
 interface StoragePoolContentItem {
@@ -4287,7 +4593,7 @@ async function getQemuBackingReference(filePath: string) {
   const ext = path.extname(filePath).toLowerCase();
   if (![".qcow2", ".img"].includes(ext)) return null;
   try {
-    const { stdout } = await execFileAsync("qemu-img", ["info", "--output=json", filePath]);
+    const { stdout } = await execFileAsync("qemu-img", ["info", "-U", "--output=json", filePath], { timeout: 20_000 });
     const parsed = JSON.parse(stdout) as {
       "backing-filename"?: string;
       "full-backing-filename"?: string;
@@ -4307,6 +4613,11 @@ function normalizeSnapshotDate(value?: string | null) {
 }
 
 async function syncSnapshotsForResource(resourceType: "vm" | "lxc", resourceName: string) {
+  const action = resourceType === "vm" ? "qemu_snapshot_list" : "lxc_snapshot_list";
+  // No answer is not "no snapshots": the rows (author, description) stay.
+  const runtimeSnapshots = await callRunner<Array<{ name: string; description?: string; createdAt?: string }>>(action, { name: resourceName }).catch(() => null);
+  if (!Array.isArray(runtimeSnapshots)) return;
+
   const existingRows = db.prepare(
     "SELECT snapshot_name, description, created_by, created_at FROM snapshots WHERE resource_type = ? AND resource_name = ?"
   ).all(resourceType, resourceName) as Array<{
@@ -4317,40 +4628,35 @@ async function syncSnapshotsForResource(resourceType: "vm" | "lxc", resourceName
   }>;
   const existingMap = new Map(existingRows.map((row) => [row.snapshot_name, row]));
 
-  const action = resourceType === "vm" ? "qemu_snapshot_list" : "lxc_snapshot_list";
-  const runtimeSnapshots = await callRunner<Array<{ name: string; description?: string; createdAt?: string }>>(action, { name: resourceName }).catch(() => []);
-
-  db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(resourceType, resourceName);
   const insert = db.prepare(`
     INSERT INTO snapshots (resource_type, resource_name, snapshot_name, description, created_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
-  for (const snapshot of runtimeSnapshots) {
-    const existing = existingMap.get(snapshot.name);
-    insert.run(
-      resourceType,
-      resourceName,
-      snapshot.name,
-      snapshot.description ?? existing?.description ?? null,
-      existing?.created_by ?? null,
-      normalizeSnapshotDate(snapshot.createdAt) || normalizeSnapshotDate(existing?.created_at) || new Date().toISOString(),
-    );
-  }
+  db.transaction(() => {
+    db.prepare("DELETE FROM snapshots WHERE resource_type = ? AND resource_name = ?").run(resourceType, resourceName);
+    for (const snapshot of runtimeSnapshots) {
+      const existing = existingMap.get(snapshot.name);
+      insert.run(
+        resourceType,
+        resourceName,
+        snapshot.name,
+        snapshot.description ?? existing?.description ?? null,
+        existing?.created_by ?? null,
+        normalizeSnapshotDate(snapshot.createdAt) || normalizeSnapshotDate(existing?.created_at) || new Date().toISOString(),
+      );
+    }
+  })();
 }
 
 async function reconcileSnapshotMetadata() {
-  const [vmRows, lxcRows] = await Promise.all([
-    Promise.resolve(db.prepare("SELECT vm_name FROM qemu_vms ORDER BY vm_name").all() as Array<{ vm_name: string }>),
-    Promise.resolve(db.prepare("SELECT container_name FROM lxc_containers ORDER BY container_name").all() as Array<{ container_name: string }>),
-  ]);
-
-  for (const row of vmRows) {
-    await syncSnapshotsForResource("vm", row.vm_name);
-  }
-  for (const row of lxcRows) {
-    await syncSnapshotsForResource("lxc", row.container_name);
-  }
+  // The local runner knows nothing of the machines of other nodes.
+  const localNode = getLocalNodeName();
+  const guests = [
+    ...(db.prepare("SELECT vm_name AS name FROM qemu_vms WHERE node_name IS NULL OR node_name = ? ORDER BY vm_name").all(localNode) as Array<{ name: string }>).map((row) => ["vm", row.name] as const),
+    ...(db.prepare("SELECT container_name AS name FROM lxc_containers WHERE node_name IS NULL OR node_name = ? ORDER BY container_name").all(localNode) as Array<{ name: string }>).map((row) => ["lxc", row.name] as const),
+  ];
+  await mapLimit(guests, 6, ([type, name]) => syncSnapshotsForResource(type, name));
 }
 
 async function listPoolContent(poolName: string, poolPath: string): Promise<StoragePoolContentItem[]> {
@@ -4384,8 +4690,11 @@ async function listPoolContent(poolName: string, poolPath: string): Promise<Stor
 
   const vmDiskMap = new Map<string, { vmName: string; relation: string }>();
   const vmList = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vmList) {
-    const info = await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean; deviceType?: string }> }>("qemu_info", { name: vm.name }).catch(() => null);
+  const vmInfos = await mapLimit(vmList, 6, async (vm) => ({
+    vm,
+    info: await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean; deviceType?: string }> }>("qemu_info", { name: vm.name }).catch(() => null),
+  }));
+  for (const { vm, info } of vmInfos) {
     for (const disk of info?.disks ?? []) {
       if (!disk.source) continue;
       const normalized = await fs.promises.realpath(disk.source).catch(() => disk.source!);
@@ -4398,8 +4707,10 @@ async function listPoolContent(poolName: string, poolPath: string): Promise<Stor
 
   const files = await walkFiles(poolPath);
   const backingReferenceMap = new Map<string, string[]>();
-  for (const filePath of files) {
-    const backingPath = await getQemuBackingReference(filePath);
+  // One qemu-img per disk image: a few at a time instead of one after the other.
+  const backingPaths = await mapLimit(files, 4, (filePath) => getQemuBackingReference(filePath));
+  for (const [index, filePath] of files.entries()) {
+    const backingPath = backingPaths[index];
     if (!backingPath) continue;
     const normalizedFilePath = await fs.promises.realpath(filePath).catch(() => filePath);
     const normalizedBacking = await fs.promises.realpath(backingPath).catch(() => backingPath);
@@ -4857,7 +5168,24 @@ async function downloadUrlToFileWithProgress(
   });
 }
 
-async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string, maxBytes?: number) {
+/**
+ * Move a finished transfer over its final name. The checks run again: a large
+ * transfer lasts long enough for the name, the quota or the disk's use to have
+ * changed since it started.
+ */
+async function publishLibraryFile(actor: { userId: number; admin: boolean }, temporary: string, destination: string, filename: string, type: ManagedFileType, storagePool: string | undefined) {
+  await assertLibraryWritable(actor, filename, type, storagePool, destination);
+  if (!actor.admin) {
+    const replaced = (db.prepare("SELECT size_bytes FROM iso_files WHERE filename = ? AND owner_id = ?").get(filename, actor.userId) as { size_bytes: number | null } | undefined)?.size_bytes ?? 0;
+    const { size } = await fs.promises.stat(temporary);
+    const quota = checkStorageQuota(db, actor.userId, "USER", Math.max(0, size - replaced));
+    if (!quota.ok) throw Object.assign(new Error(quota.reason), { statusCode: 403 });
+  }
+  await fs.promises.rename(temporary, destination);
+  await ensureLibvirtManagedFileAccess(destination, type);
+}
+
+async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string, maxBytes?: number, actor: { userId: number; admin: boolean } = { userId: 0, admin: true }) {
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
@@ -4901,7 +5229,9 @@ async function saveManagedDownloadWithProgress(taskId: string, url: string, file
   }
   await fs.promises.mkdir(targetDir, { recursive: true });
   const destination = path.join(targetDir, filename);
-  const temporary = `${destination}.part`;
+  await assertLibraryWritable(actor, filename, fileType, storagePool, destination);
+  // Unique: two downloads of the same file must not write into each other.
+  const temporary = `${destination}.part-${randomUUID()}`;
 
   try {
     await withUrlDownloadSlot(taskId, async () => {
@@ -4910,8 +5240,7 @@ async function saveManagedDownloadWithProgress(taskId: string, url: string, file
       await downloadUrlToFileWithProgress(taskId, url, temporary, { pinned, maxBytes: fileType === "floppy" ? Math.min(maxBytes ?? Infinity, FLOPPY_MAX_BYTES) : maxBytes });
     });
     if (fileType === "floppy") await assertFloppyImageFile(temporary);
-    await fs.promises.rename(temporary, destination);
-    await ensureLibvirtManagedFileAccess(destination, fileType);
+    await publishLibraryFile(actor, temporary, destination, filename, fileType, storagePool);
   } catch (error) {
     await fs.promises.unlink(temporary).catch(() => {});
     throw error;
@@ -5084,7 +5413,9 @@ app.post("/api/auth/login", {
     return reply.status(423).send({ error: "Too many failed attempts from your address. Try again later.", retryAfterSec });
   }
 
-  if (!user || !await argon2.verify(user.password_hash, password)) {
+  // Always one argon2 pass: an instant refusal told which usernames exist.
+  const passwordOk = user ? await argon2.verify(user.password_hash, password) : await argon2.hash(password).then(() => false);
+  if (!user || !passwordOk) {
     recordLoginFailure(req, username);
     logFailedAuth(req, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Invalid credentials" });
     return reply.status(401).send({ error: "Invalid credentials" });
@@ -5098,8 +5429,9 @@ app.post("/api/auth/login", {
   // hold the session in a "pending" state and send a one-time code. The session
   // is NOT authenticated until POST /api/auth/mfa/verify succeeds.
   const mfaUser = getMfaUser(user.id);
-  const smsActive = !!mfaUser?.mfa_sms_enabled && !!mfaUser?.phone_verified && mfaSmsGloballyEnabled() && !!getSetting("mfa.twilio.accountSid");
-  const emailActive = !!mfaUser?.mfa_email_enabled && !!mfaUser?.email_verified && mfaEmailGloballyEnabled() && !!getSetting("mfa.smtp.host");
+  const mfaMethods = activeMfaMethods(user.id);
+  const smsActive = mfaMethods.includes("sms");
+  const emailActive = mfaMethods.includes("email");
   if (smsActive || emailActive) {
     const method: "sms" | "email" = smsActive ? "sms" : "email";
     const destination = method === "sms" ? (mfaUser!.phone_number ?? "") : (mfaUser!.email ?? "");
@@ -5259,6 +5591,15 @@ interface MfaUserRow {
 }
 function getMfaUser(userId: number): MfaUserRow | undefined {
   return db.prepare("SELECT id, username, email, phone_number, phone_verified, email_verified, mfa_sms_enabled, mfa_email_enabled FROM users WHERE id = ?").get(userId) as MfaUserRow | undefined;
+}
+
+/** Second-factor channels a web sign-in to this account must go through. */
+function activeMfaMethods(userId: number): Array<"sms" | "email"> {
+  const u = getMfaUser(userId);
+  const methods: Array<"sms" | "email"> = [];
+  if (u?.mfa_sms_enabled && u.phone_verified && mfaSmsGloballyEnabled() && getSetting("mfa.twilio.accountSid")) methods.push("sms");
+  if (u?.mfa_email_enabled && u.email_verified && mfaEmailGloballyEnabled() && getSetting("mfa.smtp.host")) methods.push("email");
+  return methods;
 }
 
 /** Generate a code, store its hash, and deliver it over the requested channel. */
@@ -5512,7 +5853,7 @@ app.get("/api/settings/ssh/key/download", async (req, reply) => {
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "settings.ssh.key.download", result: "success" });
   return reply
     .header("Content-Type", "application/octet-stream")
-    .header("Content-Disposition", `attachment; filename="${key.filename}"`)
+    .header("Content-Disposition", attachmentHeader(key.filename))
     .send(key.privateKey);
 });
 
@@ -5697,7 +6038,7 @@ app.get("/api/internal/storage/pools/:name/content/download", async (req, reply)
   const stat = await fs.promises.stat(item.path);
   reply.header("Content-Type", "application/octet-stream");
   reply.header("Content-Length", stat.size);
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(item.path)}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(item.path)));
   return reply.send(fs.createReadStream(item.path));
 });
 
@@ -5761,7 +6102,8 @@ app.get("/api/internal/storage/isos", async (req, reply) => {
   requireInternalNodeToken(req);
   // Return ALL managed files (ISO, LXC templates, docker images, VM disks) so
   // VDM can manage them uniformly. The `type` field lets the UI group/filter.
-  return listManagedFiles();
+  const admins = adminUserIds();
+  return (await listManagedFiles()).map((entry) => (entry.ownerId ? { ...entry, ownerIsAdmin: admins.has(entry.ownerId) } : entry));
 });
 
 // Stream a managed ISO file (cross-node copy / VDM download).
@@ -5773,7 +6115,7 @@ app.get("/api/internal/storage/isos/:filename/download", async (req, reply) => {
   const stat = await fs.promises.stat(resolvedPath);
   reply.header("Content-Type", "application/octet-stream");
   reply.header("Content-Length", stat.size);
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(resolvedPath)}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(resolvedPath)));
   return reply.send(fs.createReadStream(resolvedPath));
 });
 
@@ -5831,7 +6173,7 @@ app.delete("/api/internal/storage/isos/:filename", async (req, reply) => {
   }
   const fullPath = path.join(managedDir, safeName);
   const realPath = await fs.promises.realpath(fullPath).catch(() => null);
-  if (!realPath || !realPath.startsWith(managedDir)) return reply.status(400).send({ error: "Invalid path" });
+  if (!realPath || !isPathInside(realPath, await fs.promises.realpath(managedDir).catch(() => managedDir))) return reply.status(400).send({ error: "Invalid path" });
   if (fileType === "vm_disk") {
     const attachedVm = await isManagedVmDiskAttached(realPath);
     if (attachedVm) return reply.status(409).send({ error: `Disk image is attached to VM ${attachedVm}` });
@@ -5975,7 +6317,9 @@ app.post("/api/internal/vms", async (req, reply) => {
   const parsed = CreateVmSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const result = await callRunner("qemu_create", await prepareVmCreatePayload(parsed.data), LONG_RUNNER_TIMEOUT_MS);
-  db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, NULL, ?, ?, ?)")
+  // A row may be left from a former machine: failing here would report an
+  // error for a VM that exists.
+  db.prepare("INSERT INTO qemu_vms (vm_name, user_id, description, tags, node_name) VALUES (?, NULL, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = NULL, description = excluded.description, tags = excluded.tags, node_name = excluded.node_name")
     .run(parsed.data.name, parsed.data.description ?? null, JSON.stringify(parsed.data.tags ?? []), getLocalNodeName());
   return result;
 });
@@ -5985,7 +6329,7 @@ app.post("/api/internal/lxc", async (req, reply) => {
   const parsed = CreateLxcSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const result = await callRunner("lxc_create", await prepareLxcCreatePayload(lxcPayloadWithRepos(parsed.data)), LONG_RUNNER_TIMEOUT_MS);
-  db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, NULL, ?, ?)")
+  db.prepare("INSERT INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, NULL, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = NULL, description = excluded.description, node_name = excluded.node_name")
     .run(parsed.data.name, parsed.data.description ?? null, getLocalNodeName());
   return result;
 });
@@ -6683,7 +7027,11 @@ app.put("/api/internal/docker/containers/:id/recreate", async (req, reply) => {
   const { id } = req.params as { id: string };
   const parsed = RecreateDockerSchema.safeParse(req.body);
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
-  return callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
+  return whileRekeying("docker", id, async () => {
+    const result = await callRunner<{ id?: string; name?: string }>("docker_recreate", { id, ...parsed.data, trustedCaller: true }, LONG_RUNNER_TIMEOUT_MS);
+    moveDockerMetadata(id, result, parsed.data.image, getLocalNodeName());
+    return result;
+  });
 });
 
 app.get("/api/internal/docker/containers/:id/details", async (req, reply) => {
@@ -7001,7 +7349,7 @@ app.get("/api/nodes/:name/system/info", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/services", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7009,7 +7357,7 @@ app.get("/api/nodes/:name/system/services", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/lxc-rootfs-audit", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7019,7 +7367,7 @@ app.get("/api/nodes/:name/system/lxc-rootfs-audit", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/updates", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7073,6 +7421,13 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
+  // The create wizards of every user read this list; where a share is mounted
+  // from, and its options, are for those who manage storage.
+  const forUser = <T extends object>(pools: T[]): T[] => {
+    if (checkPermission(db, req.session.userId!, req.session.role!, "allow_storage_manage").ok) return pools;
+    return pools.map((pool) => Object.fromEntries(Object.entries(pool)
+      .filter(([key]) => !["mount_source", "mountSource", "mount_options", "mountOptions"].includes(key))) as T);
+  };
   if (node.isLocal) {
     ensureBuiltinStoragePools();
     const pools = db.prepare("SELECT * FROM storage_pools WHERE enabled = 1").all() as Array<{
@@ -7087,7 +7442,7 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
       fstype: string | null;
       mount_options: string | null;
     }>;
-    return Promise.all(pools.map(async (pool) => {
+    return forUser(await Promise.all(pools.map(async (pool) => {
       try {
         const df = await callRunner<{ totalBytes: number; usedBytes: number; freeBytes: number }>("storage_pool_df", { path: pool.path });
         return {
@@ -7110,9 +7465,9 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
           mountOptions: pool.mount_options ?? undefined,
         };
       }
-    }));
+    })));
   }
-  return fetchRemoteNode(node, "/api/internal/storage/pools");
+  return forUser(await fetchRemoteNode<object[]>(node, "/api/internal/storage/pools"));
 });
 
 app.get("/api/nodes/:name/storage/pools/:poolName", async (req, reply) => {
@@ -7170,7 +7525,7 @@ app.get("/api/nodes/:name/storage/pools/:poolName/content/download", async (req,
     const { item } = await resolvePoolContentItem(poolName, itemPath);
     if (item.synthetic) return reply.status(400).send({ error: "Synthetic entries cannot be downloaded" });
     reply.header("Content-Type", "application/octet-stream");
-    reply.header("Content-Disposition", `attachment; filename="${path.basename(item.name).replace(/"/g, "")}"`);
+    reply.header("Content-Disposition", attachmentHeader(path.basename(item.name)));
     return reply.send(fs.createReadStream(item.path));
   }
   return reply.status(501).send({ error: "Remote pool download is not available yet through the primary node" });
@@ -7192,6 +7547,35 @@ app.post("/api/nodes/:name/storage/pools/:poolName/content/delete", async (req, 
     body: JSON.stringify(req.body ?? {}),
   });
 });
+
+interface RemoteLibraryEntry {
+  filename: string;
+  displayName?: string;
+  type: string;
+  sizeBytes: number;
+  ownerId?: number;
+  ownerUsername?: string;
+  isPublic: boolean;
+  storagePool?: string;
+  createdAt?: string | null;
+  /** False for the upload of a regular user of that node; absent before 0.8.21. */
+  ownerIsAdmin?: boolean;
+}
+
+/** User ids of another node mean nothing here: only its own flag says that a file is somebody's private upload. */
+function isPrivateRemoteFile(entry: RemoteLibraryEntry): boolean {
+  return entry.ownerIsAdmin === false && !entry.isPublic;
+}
+
+/** assertLibraryMediaUsable() for a machine created on another node: the library is that node's. */
+async function assertRemoteMediaUsable(actor: { role: string }, node: DatacenterNode, files: Array<string | undefined>) {
+  const wanted = files.filter((file): file is string => !!file).map((file) => path.basename(file));
+  if (actor.role === "ADMIN" || node.isLocal || wanted.length === 0) return;
+  const library = await fetchRemoteNode<RemoteLibraryEntry[]>(node, "/api/internal/storage/isos");
+  if (library.some((entry) => wanted.includes(entry.filename) && isPrivateRemoteFile(entry))) {
+    throw Object.assign(new Error("This file is private to another user"), { statusCode: 403 });
+  }
+}
 
 app.get("/api/nodes/:name/storage/isos", async (req, reply) => {
   requireAuth(req, reply);
@@ -7233,16 +7617,15 @@ app.get("/api/nodes/:name/storage/isos", async (req, reply) => {
   const sharedPoolNames = new Set(listDatacenterStoragePoolRows().map((row) => row.name));
   // ISO + floppy install media (the create wizard filters by type).
   const isInstallMedia = (entry: { type?: string }) => entry.type === "iso" || entry.type === "floppy";
-  const localSharedIsos: ManagedIsoEntry[] = (await listManagedFiles())
+  // Same visibility as GET /api/storage/isos.
+  const localIsos = visibleManagedFiles(req.session.userId!, req.session.role!, await listManagedFiles())
     .filter(isInstallMedia)
-    .map((entry) => toManagedIsoEntry(entry))
-    .filter((entry) => !!entry.storagePool && sharedPoolNames.has(entry.storagePool));
-  if (node.isLocal) {
-    return (await listManagedFiles())
-      .filter(isInstallMedia)
-      .map((entry) => toManagedIsoEntry(entry));
-  }
-  const remote = (await fetchRemoteNode<ManagedIsoEntry[]>(node, "/api/internal/storage/isos")).filter(isInstallMedia);
+    .map((entry) => toManagedIsoEntry(entry));
+  if (node.isLocal) return localIsos;
+  const localSharedIsos = localIsos.filter((entry) => !!entry.storagePool && sharedPoolNames.has(entry.storagePool));
+  const remote = (await fetchRemoteNode<RemoteLibraryEntry[]>(node, "/api/internal/storage/isos"))
+    .filter((entry) => isInstallMedia(entry) && (req.session.role === "ADMIN" || !isPrivateRemoteFile(entry)))
+    .map(toManagedIsoEntry);
   const merged = new Map<string, ManagedIsoEntry>();
   for (const entry of [...remote, ...localSharedIsos]) {
     merged.set(`${entry.type}:${entry.storagePool ?? "local"}:${entry.filename}`, entry);
@@ -7273,7 +7656,7 @@ app.get("/api/nodes/:name/lxc/templates", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/docker/images", async (req, reply) => {
-  requireAuth(req, reply);
+  requireUiSection(req, "docker");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7456,21 +7839,24 @@ app.get("/api/system/guests-overview", async (req, reply) => {
     callRunner<Array<{ id: string; name: string; state: string }>>("docker_containers").catch(() => []),
   ]);
 
-  const vmOverview = await Promise.all(vms.filter((vm) => visibleVm(vm.name)).map(async (vm) => {
-    const stats = await callRunner<{ cpuPercent?: number; memPercent?: number }>("qemu_stats", { name: vm.name }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
+  // Only running guests have figures: asking for each stopped one cost a
+  // runner call per guest at every refresh of the dashboard.
+  const vmOverviewTask = mapLimit(vms.filter((vm) => visibleVm(vm.name)), 8, async (vm) => {
+    const stats: { cpuPercent?: number; memPercent?: number } = vm.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memPercent?: number }>("qemu_stats", { name: vm.name }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
     return { name: vm.name, state: vm.state, cpuPercent: stats.cpuPercent ?? 0, memPercent: stats.memPercent ?? 0, type: "qemu" };
-  }));
+  });
 
-  const lxcOverview = await Promise.all(lxc.filter((ct) => visibleLxc(ct.name)).map(async (ct) => {
-    const stats = await callRunner<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number }>("lxc_stats", { name: ct.name }).catch((): { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } => ({}));
+  const lxcOverviewTask = mapLimit(lxc.filter((ct) => visibleLxc(ct.name)), 8, async (ct) => {
+    const stats: { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } = ct.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number }>("lxc_stats", { name: ct.name }).catch((): { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } => ({}));
     const memPercent = stats.memTotalBytes ? Math.round(((stats.memUsedBytes ?? 0) / stats.memTotalBytes) * 100) : 0;
     return { name: ct.name, state: ct.state, cpuPercent: stats.cpuPercent ?? 0, memPercent, type: "lxc" };
-  }));
+  });
 
-  const dockerOverview = await Promise.all(docker.filter((ct) => visibleDocker(ct.id)).map(async (ct) => {
-    const stats = await callRunner<{ cpuPercent?: number; memPercent?: number }>("docker_stats", { id: ct.id }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
+  const dockerOverviewTask = mapLimit(docker.filter((ct) => visibleDocker(ct.id)), 8, async (ct) => {
+    const stats: { cpuPercent?: number; memPercent?: number } = ct.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memPercent?: number }>("docker_stats", { id: ct.id }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
     return { id: ct.id, name: ct.name, state: ct.state, cpuPercent: stats.cpuPercent ?? 0, memPercent: stats.memPercent ?? 0, type: "docker" };
-  }));
+  });
+  const [vmOverview, lxcOverview, dockerOverview] = await Promise.all([vmOverviewTask, lxcOverviewTask, dockerOverviewTask]);
 
   return { qemu: vmOverview, lxc: lxcOverview, docker: dockerOverview };
 });
@@ -7567,6 +7953,9 @@ app.post("/api/vms", async (req, reply) => {
   }
   if (parsed.data.isoFile) assertManagedFileUsable(req, parsed.data.isoFile, "iso");
   if (parsed.data.floppyFile) assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
+  if (parsed.data.existingPath) await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, parsed.data.existingPath);
+  await assertRemoteMediaUsable({ role: req.session.role! }, targetNode, [parsed.data.isoFile, parsed.data.floppyFile]);
+  await assertGuestNameFree("vm", parsed.data.name, targetNode.name);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.create", label: `Create VM ${parsed.data.name}`, resourceType: "vm", resourceName: parsed.data.name, message: "Creating virtual machine" });
@@ -7624,7 +8013,10 @@ app.delete("/api/vms/:name", async (req, reply) => {
     if (node && !node.isLocal) {
       await fetchRemoteNode(node, `/api/internal/vms/${encodeURIComponent(name)}?deleteDisks=${deleteDisks ? "true" : "false"}`, { method: "DELETE" });
     } else {
+      const disks = await writableVmDisks(name);
+      const ownerId = vmOwnerId(name) ?? req.session.userId!;
       await callRunner("qemu_delete", { name, deleteDisks });
+      await settleDeletedVmDisks(disks, ownerId);
     }
     db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(name);
     db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ?").run(name);
@@ -7792,6 +8184,26 @@ async function buildAttachDiskPayload(name: string, data: ReturnType<typeof Atta
   return { name, ...data, existingPath: realExistingPath, storagePool: storagePath };
 }
 
+function vmOwnerId(name: string): number | null {
+  return (db.prepare("SELECT user_id FROM qemu_vms WHERE vm_name = ?").get(name) as { user_id: number | null } | undefined)?.user_id ?? null;
+}
+
+/** Disk size a VM is charged for (storage quota of its owner). */
+function addVmDiskGb(name: string, deltaGb: number) {
+  db.prepare("UPDATE qemu_vms SET disk_gb = MAX(0, COALESCE(disk_gb, 0) + ?) WHERE vm_name = ?").run(Math.trunc(deltaGb), name);
+}
+
+/** Virtual size of a disk image in GiB, or null when it cannot be read from here. */
+async function diskVirtualSizeGb(source: string): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync("qemu-img", ["info", "-U", "--output=json", source], { timeout: 20_000 });
+    const size = Number((JSON.parse(stdout) as { "virtual-size"?: number })["virtual-size"]);
+    return size > 0 ? size / 1024 ** 3 : null;
+  } catch {
+    return null;
+  }
+}
+
 app.post("/api/vms/:name/disk/attach", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
@@ -7800,9 +8212,21 @@ app.post("/api/vms/:name/disk/attach", async (req, reply) => {
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  if (parsed.data.sizeGb && !parsed.data.existingPath) {
+    const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.sizeGb * 1024 ** 3);
+    if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.attach", label: `Attach disk to VM ${name}`, resourceType: "vm", resourceName: name, message: "Attaching disk" });
-  return runInstantTask(task, ip, async () => callRunner("qemu_attach_disk", await buildAttachDiskPayload(name, parsed.data)));
+  return runInstantTask(task, ip, async () => {
+    const payload = await buildAttachDiskPayload(name, parsed.data);
+    if (typeof payload.existingPath === "string") {
+      await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, payload.existingPath);
+    }
+    const result = await callRunner("qemu_attach_disk", payload);
+    if (!payload.existingPath && parsed.data.sizeGb) addVmDiskGb(name, parsed.data.sizeGb);
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/disk/detach", async (req, reply) => {
@@ -7816,7 +8240,15 @@ app.post("/api/vms/:name/disk/detach", async (req, reply) => {
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.detach", label: `Detach disk from VM ${name}`, resourceType: "vm", resourceName: name, message: `Detaching ${device}` });
-  return runInstantTask(task, ip, () => callRunner("qemu_detach_disk", { name, device }));
+  return runInstantTask(task, ip, async () => {
+    const source = (await writableVmDisks(name)).find((disk) => disk.device === device)?.source;
+    const result = await callRunner("qemu_detach_disk", { name, device });
+    if (source) {
+      const released = await registerReleasedVmDisk(source, vmOwnerId(name) ?? req.session.userId!);
+      if (released) addVmDiskGb(name, -Math.floor(released / 1024 ** 3));
+    }
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/disk/resize", async (req, reply) => {
@@ -7828,9 +8260,24 @@ app.post("/api/vms/:name/disk/resize", async (req, reply) => {
   const { device, sizeGb } = parsed.data;
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  const disks = await writableVmDisks(name);
+  const source = disks.find((disk) => disk.device === device)?.source;
+  const recordedGb = disks.length === 1 ? (db.prepare("SELECT disk_gb FROM qemu_vms WHERE vm_name = ?").get(name) as { disk_gb: number | null } | undefined)?.disk_gb ?? null : null;
+  const currentGb = (source ? await diskVirtualSizeGb(source) : null) ?? recordedGb;
+  // Cutting a disk cuts its last partition: never what a resize form means.
+  if (currentGb !== null && sizeGb < Math.floor(currentGb)) {
+    return reply.status(400).send({ error: `This disk is already ${Math.floor(currentGb)} GB: a disk can only be enlarged` });
+  }
+  const addedGb = Math.max(0, Math.ceil(sizeGb - (currentGb ?? 0)));
+  const storageCheck = addedGb > 0 ? checkStorageQuota(db, req.session.userId!, req.session.role!, addedGb * 1024 ** 3) : { ok: true };
+  if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.resize", label: `Resize disk ${device} on VM ${name}`, resourceType: "vm", resourceName: name, message: `Resize to ${sizeGb} GB` });
-  return runInstantTask(task, ip, () => callRunner("qemu_resize_disk", { name, device, sizeGb }));
+  return runInstantTask(task, ip, async () => {
+    const result = await callRunner("qemu_resize_disk", { name, device, sizeGb });
+    if (currentGb !== null) addVmDiskGb(name, addedGb);
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/network/attach", async (req, reply) => {
@@ -7989,6 +8436,8 @@ function checkVmCreateAllowed(actor: { userId: number; role: string }) {
   return checkPermission(db, actor.userId, actor.role, "allow_vm_create");
 }
 
+const assertVmNameFree = (name: string) => assertGuestNameFree("vm", name, getLocalNodeName());
+
 // Disposable VMs (beta): bases, launch, stop actions — see disposable.ts.
 const disposableDeps: DisposableRouteDeps = {
   db,
@@ -7998,6 +8447,7 @@ const disposableDeps: DisposableRouteDeps = {
   actorOf: sessionActor,
   hasVmPermission: (actor, name, permission) => hasResourcePermission(actor.userId, actor.role, "vm", name, permission),
   checkVmCreateAllowed,
+  assertVmNameFree,
   checkPermission: (actor, action) => checkPermission(db, actor.userId, actor.role, action),
   resolveVmDiskPool,
   isLocalVm: async (name) => {
@@ -8026,13 +8476,18 @@ const quickCreateDeps: QuickCreateDeps = {
   requireAuth,
   actorOf: sessionActor,
   checkVmCreateAllowed,
+  assertVmNameFree,
+  checkStorageAllowed: (actor, gb) => checkStorageQuota(db, actor.userId, actor.role, gb * 1024 ** 3),
   resolveVmDiskPool,
   localNodeName: getLocalNodeName,
   createTask: (actor, options) => createTask(actor.userId, actor.username, options),
   runTrackedTask: (task, ip, fn) => runTrackedTask(task as BackgroundTask, ip, ({ update }) => fn({ update: (patch) => update(patch as Partial<BackgroundTask>) })),
   publicTask: (task) => sanitizeTask(getTaskRecord(task.id) ?? (task as BackgroundTask)),
-  listLibraryIsos: async () => (await listManagedFiles())
+  // The ISO is picked by its name: one uploaded by another regular user, even
+  // public, must not become the installer of somebody else's machine.
+  listLibraryIsos: async (actor) => (await listManagedFiles())
     .filter((entry) => entry.type === "iso")
+    .filter((entry) => !entry.ownerId || entry.ownerId === actor.userId || adminUserIds().has(entry.ownerId))
     .map((entry) => ({ filename: entry.filename, sizeBytes: entry.sizeBytes, path: managedFileAbsolutePath(entry) ?? "" }))
     .filter((entry) => !!entry.path),
   downloadIso: async (taskId, url, filename, displayName) => {
@@ -8120,8 +8575,8 @@ app.post("/api/vms/:name/guest-tools", async (req, reply) => {
   });
   void saveManagedDownloadWithProgress(task.id, GUEST_TOOLS_ISO_URL, "iso", GUEST_TOOLS_ISO_FILENAME)
     .then(async (download) => {
-      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'iso', ?, ?, 1, NULL)")
-        .run(download.filename, "VirtIO guest tools (Windows)", download.sizeBytes, req.session.userId!);
+      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'iso', ?, NULL, 1, NULL)")
+        .run(download.filename, "VirtIO guest tools (Windows)", download.sizeBytes);
       const isoPath = await resolveManagedIsoPath(download.filename);
       await callRunner("qemu_attach_iso", { name, isoPath });
       updateTask(task.id, {
@@ -8351,11 +8806,12 @@ app.post("/api/vms/:name/clone", async (req, reply) => {
     const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, sourceDiskGb * 1024 ** 3);
     if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
   }
+  await assertGuestNameFree("vm", newName, getLocalNodeName());
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.clone", label: `Clone VM ${name} → ${newName}`, resourceType: "vm", resourceName: name, message: `Cloning to ${newName}` });
   return runInstantTask(task, ip, async () => {
     const result = await callRunner("qemu_clone", { name, newName }, LONG_RUNNER_TIMEOUT_MS);
-    db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?)").run(newName, req.session.userId!, getLocalNodeName(), sourceDiskGb);
+    claimNewGuest("vm", newName, { userId: req.session.userId!, role: req.session.role }, sourceDiskGb);
     return result;
   });
 });
@@ -8733,6 +9189,7 @@ app.post("/api/lxc", async (req, reply) => {
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.diskGb * 1024 ** 3);
   if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  await assertGuestNameFree("lxc", parsed.data.name, targetNode.name);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "lxc.create", label: `Create LXC ${parsed.data.name}`, resourceType: "lxc", resourceName: parsed.data.name, message: "Creating container" });
@@ -9250,7 +9707,8 @@ app.delete("/api/lxc/templates/cache", async (req, reply) => {
 });
 
 app.delete("/api/lxc/templates/cache/:dist/:release", async (req, reply) => {
-  requireUiSection(req, "isoLibrary");
+  // The cache is shared: same right as emptying it.
+  requireAdmin(req, reply);
   const { dist, release } = req.params as { dist: string; release: string };
   return callRunner("lxc_cache_delete_entry", { dist, release });
 });
@@ -9295,6 +9753,16 @@ app.post("/api/docker/containers", async (req, reply) => {
   // Non-admins: relative volumes confined to <pool>/docker/, then the final
   // (resolved) spec is checked before anything runs.
   const requested = req.session.role === "ADMIN" ? parsed.data : confineDockerVolumesForUser(parsed.data);
+  if (req.session.role !== "ADMIN") {
+    // Before prepareDockerRunPayload() creates the directories.
+    const poolPath = requested.storagePool?.trim() ? resolveManagedStoragePool(requested.storagePool.trim())?.path : undefined;
+    const planned = (requested.volumes ?? []).map((volume) => {
+      const hostPath = volume.hostPath.trim();
+      return { hostPath: poolPath && hostPath && !path.isAbsolute(hostPath) ? path.join(poolPath, hostPath) : hostPath };
+    });
+    await assertDockerSpecAllowed(req.session.role, { ...requested, volumes: planned });
+    await assertDockerVolumesOwned({ userId: req.session.userId!, role: req.session.role! }, planned, { local: !!targetNode.isLocal });
+  }
   const localPayload = targetNode.isLocal ? await prepareDockerRunPayload(requested) : undefined;
   await assertDockerSpecAllowed(req.session.role, localPayload ?? requested);
 
@@ -9387,29 +9855,32 @@ app.put("/api/docker/containers/:id/recreate", async (req, reply) => {
     // container (or one with host mounts) with a new image or command.
     const current = (node && !node.isLocal
       ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/details`)
-      : await callRunner("docker_inspect", { id })) as { privileged?: boolean; networks?: string[]; mounts?: Array<{ type?: string; source?: string }> };
+      : await callRunner("docker_inspect", { id })) as { name?: string; privileged?: boolean; networks?: string[]; mounts?: Array<{ type?: string; source?: string }> };
+    const sources = (current.mounts ?? []).filter((m) => m.type === "bind" && m.source).map((m) => m.source!);
     await assertDockerSpecAllowed(req.session.role, {
       privileged: parsed.data.privileged ?? current.privileged,
       network: parsed.data.network !== undefined ? parsed.data.network : current.networks?.[0],
-      volumes: parsed.data.volumes ?? (current.mounts ?? []).filter((m) => m.type === "bind" && m.source).map((m) => ({ hostPath: m.source! })),
+      volumes: parsed.data.volumes ?? sources.map((hostPath) => ({ hostPath })),
+    });
+    const recorded = db.prepare(`SELECT container_name FROM docker_containers WHERE ${dockerIdSqlMatch("container_id")} ORDER BY length(container_id) DESC LIMIT 1`).get(dockerIdSqlParams(id)) as { container_name: string } | undefined;
+    await assertDockerVolumesOwned({ userId: req.session.userId!, role: req.session.role! }, parsed.data.volumes ?? [], {
+      local: !node || !!node.isLocal,
+      current: { id, name: recorded?.container_name ?? id, sources },
     });
   }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "docker.recreate", label: `Edit container ${id.slice(0, 12)}`, resourceType: "docker", resourceName: id, message: "Recreating container" });
-  return runInstantTask(task, ip, async () => {
+  return runInstantTask(task, ip, () => whileRekeying("docker", id, async () => {
     const result = node && !node.isLocal
-      ? await fetchRemoteNode(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/recreate`, {
+      ? await fetchRemoteNode<{ id?: string; name?: string }>(node, `/api/internal/docker/containers/${encodeURIComponent(id)}/recreate`, {
           method: "PUT",
           body: JSON.stringify(parsed.data),
         })
-      : await callRunner("docker_recreate", { id, ...parsed.data, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS);
-    // If the container was renamed, keep the DB metadata in sync.
-    if (parsed.data.name && parsed.data.name !== id) {
-      db.prepare("UPDATE docker_containers SET container_name = ? WHERE container_id = ?").run(parsed.data.name, id);
-    }
+      : await callRunner<{ id?: string; name?: string }>("docker_recreate", { id, ...parsed.data, trustedCaller: req.session.role === "ADMIN" }, LONG_RUNNER_TIMEOUT_MS);
+    moveDockerMetadata(id, result, parsed.data.image, node?.name ?? getLocalNodeName());
     if (!node || node.isLocal) await syncFirewallState();
     return result;
-  });
+  }));
 });
 
 app.delete("/api/docker/containers/:id", async (req, reply) => {
@@ -9535,8 +10006,8 @@ app.get("/api/docker/images", async (req, reply) => {
 
 app.post("/api/docker/images/pull", async (req, reply) => {
   requireUiSection(req, "isoLibrary");
-  const { image } = req.body as { image: string };
-  if (!image) return reply.status(400).send({ error: "Image is required" });
+  const { image } = (req.body ?? {}) as { image?: unknown };
+  if (typeof image !== "string" || !image.trim() || image.length > 512) return reply.status(400).send({ error: "Image is required" });
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
     kind: "docker-pull",
     action: "docker.image.pull",
@@ -9958,7 +10429,7 @@ app.get("/api/storage/pools/:name/content/download", async (req, reply) => {
   if (item.synthetic) return reply.status(400).send({ error: "Synthetic entries cannot be downloaded" });
 
   reply.header("Content-Type", "application/octet-stream");
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(item.name).replace(/"/g, "")}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(item.name)));
   return reply.send(fs.createReadStream(item.path));
 });
 
@@ -10015,10 +10486,11 @@ app.get("/api/storage/vm-disks/available", async (req, reply) => {
   const visibleDisks = [];
   for (const entry of managedFiles) {
     if (entry.type !== "vm_disk") continue;
-    if (role !== "ADMIN" && entry.ownerId && entry.ownerId !== userId && !entry.isPublic) continue;
     const fullPath = managedFileAbsolutePath(entry);
     if (!fullPath) continue;
     const realPath = await fs.promises.realpath(fullPath).catch(() => fullPath);
+    // Same rule as the attach itself.
+    if (role !== "ADMIN" && existingDiskViolation(userId, await vmDiskLibraryRow(realPath))) continue;
     if (attachedSources.has(realPath)) continue;
     visibleDisks.push({ ...entry, path: realPath });
   }
@@ -10055,10 +10527,14 @@ function visibleManagedFiles<T extends { type: string; ownerId?: number; isPubli
 
 /** 403 when a non-admin references another (non-admin) user's private library file. */
 function assertManagedFileUsable(req: FastifyRequest, fileRef: string, type: ManagedFileType) {
-  if (req.session.role === "ADMIN") return;
+  assertLibraryMediaUsable({ userId: req.session.userId!, role: req.session.role! }, fileRef, type);
+}
+
+function assertLibraryMediaUsable(actor: { userId: number; role: string }, fileRef: string, type: ManagedFileType) {
+  if (actor.role === "ADMIN") return;
   const filename = path.basename(fileRef);
   const row = db.prepare("SELECT owner_id, is_public FROM iso_files WHERE filename = ? AND type = ?").get(filename, type) as { owner_id: number | null; is_public: number } | undefined;
-  if (!row || !row.owner_id || row.is_public || row.owner_id === req.session.userId || adminUserIds().has(row.owner_id)) return;
+  if (!row || !row.owner_id || row.is_public || row.owner_id === actor.userId || adminUserIds().has(row.owner_id)) return;
   throw Object.assign(new Error("This file is private to another user"), { statusCode: 403 });
 }
 
@@ -10087,12 +10563,6 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
   if (remainingBytes <= 0) {
     await data.file.resume();
     return reply.status(403).send({ error: "Storage quota exceeded" });
-  }
-  // A non-admin may not overwrite somebody else's library file of the same name.
-  const existingOwner = db.prepare("SELECT owner_id FROM iso_files WHERE filename = ? AND type = ?").get(filename, fileType) as { owner_id: number | null } | undefined;
-  if (req.session.role !== "ADMIN" && existingOwner && existingOwner.owner_id !== req.session.userId) {
-    await data.file.resume();
-    return reply.status(409).send({ error: "A file with this name already exists in the library" });
   }
 
   const ip = getClientIp(req);
@@ -10125,25 +10595,38 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
   }
   await fs.promises.mkdir(targetDir, { recursive: true });
   const destPath = path.join(targetDir, filename);
+  const actor = { userId: req.session.userId!, admin: req.session.role === "ADMIN" };
+  try {
+    await assertLibraryWritable(actor, filename, fileType, storagePool, destPath);
+  } catch (err) {
+    data.file.resume();
+    updateTask(task.id, { status: "failed", error: (err as Error).message, message: "Upload refused" });
+    throw err;
+  }
 
   return runInstantTask(task, ip, async () => {
-    // Stream directly to destination (local or NAS) — no local temp copy
-    const stream = fs.createWriteStream(destPath);
+    // Beside the destination (local or NAS), then renamed: a failed upload must
+    // not damage the file it was going to replace.
+    const tempPath = `${destPath}.part-${randomUUID()}`;
+    const stream = fs.createWriteStream(tempPath, { flags: "wx" });
     try {
       if (fileType === "floppy") {
         await pipeline(data.file, byteLimit(FLOPPY_MAX_BYTES, "Floppy image too large (maximum 2.88 MB = 2 949 120 bytes)"), stream);
-        await assertFloppyImageFile(destPath);
+        await assertFloppyImageFile(tempPath);
       } else if (Number.isFinite(remainingBytes)) {
         await pipeline(data.file, byteLimit(remainingBytes, "Storage quota exceeded"), stream);
       } else {
         await pipeline(data.file, stream);
       }
+      // Past the size limit the stream just ends: without this check a cut disk
+      // image or ISO was stored as if it were complete.
+      if (data.file.truncated) throw Object.assign(new Error(`File too large (max ${UPLOAD_MAX_GIB} GiB)`), { statusCode: 413 });
+      await publishLibraryFile(actor, tempPath, destPath, filename, fileType, storagePool);
     } catch (err) {
-      await fs.promises.unlink(destPath).catch(() => {});
+      await fs.promises.unlink(tempPath).catch(() => {});
       throw err;
     }
-    await ensureLibvirtManagedFileAccess(destPath, fileType);
-    const stat = fs.statSync(destPath);
+    const stat = await fs.promises.stat(destPath);
     db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
       filename,
       filename,
@@ -10177,7 +10660,7 @@ app.post("/api/storage/isos/from-url", async (req, reply) => {
     });
     const ip = getClientIp(req);
     const remainingBytes = storageRemainingBytes(db, req.session.userId!, req.session.role!);
-    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined, Number.isFinite(remainingBytes) ? remainingBytes : undefined)
+    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined, Number.isFinite(remainingBytes) ? remainingBytes : undefined, { userId: req.session.userId!, admin: req.session.role === "ADMIN" })
       .then((download) => {
         db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
           download.filename,
@@ -10250,7 +10733,15 @@ app.delete("/api/storage/isos/:filename", async (req, reply) => {
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_iso_delete");
   if (!permCheck.ok && req.session.role !== "ADMIN") return replyQuotaError(reply, permCheck);
   const safeName = sanitizeManagedFilename(filename);
-  const fileRow = db.prepare("SELECT storage_pool FROM iso_files WHERE filename = ? AND type = ?").get(safeName, fileType) as { storage_pool: string | null } | undefined;
+  const fileRow = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ? AND type = ?").get(safeName, fileType) as LibraryFileRow | undefined;
+  const violation = libraryDeleteViolation({
+    admin: req.session.role === "ADMIN",
+    storageManager: checkPermission(db, req.session.userId!, req.session.role!, "allow_storage_manage").ok,
+    userId: req.session.userId!,
+    type: fileType,
+    row: fileRow,
+  });
+  if (violation) return reply.status(403).send({ error: violation });
   let managedDir = getManagedStorageDir(fileType);
   if (fileRow?.storage_pool) {
     const pool = db.prepare("SELECT path FROM storage_pools WHERE name = ?").get(fileRow.storage_pool) as { path: string } | undefined;
@@ -10258,7 +10749,7 @@ app.delete("/api/storage/isos/:filename", async (req, reply) => {
   }
   const fullPath = path.join(managedDir, safeName);
   const realPath = await fs.promises.realpath(fullPath).catch(() => null);
-  if (!realPath || !realPath.startsWith(managedDir)) return reply.status(400).send({ error: "Invalid path" });
+  if (!realPath || !isPathInside(realPath, await fs.promises.realpath(managedDir).catch(() => managedDir))) return reply.status(400).send({ error: "Invalid path" });
   if (fileType === "vm_disk") {
     const attachedVm = await isManagedVmDiskAttached(realPath);
     if (attachedVm) {
@@ -11187,7 +11678,9 @@ app.get("/api/backups", async (req, reply) => {
   if (resourceType && resourceName && (resourceType === "vm" || resourceType === "lxc")) {
     requireResourcePermission(req, resourceType, resourceName, "view");
   }
-  const localRows = listLocalBackupRows(resourceType, resourceName).map((row) => mapBackupRow(row, getLocalNodeName()));
+  const localRows = listLocalBackupRows(resourceType, resourceName)
+    .filter((row) => !backupBelongsToFormerMachine(row, req))
+    .map((row) => mapBackupRow(row, getLocalNodeName()));
   const remoteRows = await Promise.all(
     listDatacenterNodes()
       .filter((node) => !node.isLocal && node.enabled)
@@ -11243,17 +11736,27 @@ app.post("/api/backups/upload", async (req, reply) => {
     detail: filename,
   });
 
-  fs.mkdirSync(backupDir, { recursive: true });
+  await fs.promises.mkdir(backupDir, { recursive: true });
   const destPath = path.join(backupDir, filename);
+  const tempPath = `${destPath}.part-${randomUUID()}`;
   const totalBytes = Number((data.fields.size as { value?: string } | undefined)?.value ?? 0) || undefined;
 
   try {
     updateTask(task.id, { status: "running", progressPercent: 5, bytesTotal: totalBytes });
-    // Stream directly to destination (local or NAS) — no local temp copy
-    const stream = fs.createWriteStream(destPath);
+    // Uploading "web.tar.gz" twice replaced the first backup, and a failed
+    // second upload deleted it.
+    const taken = await fs.promises.lstat(destPath).then(() => true, () => false);
+    if (taken) {
+      data.file.resume();
+      throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
+    }
+    const stream = fs.createWriteStream(tempPath, { flags: "wx" });
     let written = 0;
+    let reportedAt = 0;
     data.file.on("data", (chunk: Buffer) => {
       written += chunk.length;
+      if (Date.now() - reportedAt < 1000) return;
+      reportedAt = Date.now();
       const percent = totalBytes ? Math.min(95, Math.max(5, Math.round((written / totalBytes) * 100))) : 50;
       updateTask(task.id, {
         progressPercent: percent,
@@ -11262,13 +11765,14 @@ app.post("/api/backups/upload", async (req, reply) => {
         detail: filename,
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      data.file.pipe(stream);
-      stream.on("finish", resolve);
-      stream.on("error", reject);
-      data.file.on("error", reject);
+    await pipeline(data.file, stream);
+    if (data.file.truncated) throw Object.assign(new Error(`File too large (max ${UPLOAD_MAX_GIB} GiB)`), { statusCode: 413 });
+    // link() fails when the name was taken meanwhile; some shares have no hard links.
+    await fs.promises.link(tempPath, destPath).then(() => fs.promises.unlink(tempPath), async (error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
+      await fs.promises.rename(tempPath, destPath);
     });
-    const stat = fs.statSync(destPath);
+    const stat = await fs.promises.stat(destPath);
     const result = db.prepare(`
       INSERT INTO backups (resource_type, resource_name, filename, storage_pool, size_bytes, format, created_by)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -11285,7 +11789,7 @@ app.post("/api/backups/upload", async (req, reply) => {
     if (completed) writeTaskAudit(completed, ip);
     return { ...sanitizeTask(completed ?? task), backupId: result.lastInsertRowid, filename, sizeBytes: stat.size, format };
   } catch (error) {
-    await fs.promises.unlink(destPath).catch(() => {});
+    await fs.promises.unlink(tempPath).catch(() => {});
     const message = error instanceof Error ? error.message : "Backup upload failed";
     updateTask(task.id, {
       status: "failed",
@@ -11295,7 +11799,7 @@ app.post("/api/backups/upload", async (req, reply) => {
     });
     const failed = getTaskRecord(task.id);
     if (failed) writeTaskAudit(failed, ip);
-    return reply.status(500).send(sanitizeTask(failed ?? task));
+    return reply.status((error as { statusCode?: number }).statusCode ?? 500).send(sanitizeTask(failed ?? task));
   }
 });
 
@@ -11314,6 +11818,7 @@ app.delete("/api/backups/:id", async (req, reply) => {
   const backupName = "resource_name" in backupRecord ? backupRecord.resource_name : backupRecord.resourceName;
   const backupFilename = backupRecord.filename;
   requireResourcePermission(req, backupType as ResourceAclType, backupName, "backup");
+  if (node.isLocal && backupBelongsToFormerMachine(backup as BackupRow, req)) return reply.status(403).send({ error: "Forbidden" });
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
@@ -11377,6 +11882,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
   const backupFilename = backupRecord.filename;
   const backupStoragePool = "storage_pool" in backupRecord ? backupRecord.storage_pool : backupRecord.storagePool;
   requireResourcePermission(req, backupType as ResourceAclType, backupName, "backup");
+  if (node.isLocal && backupBelongsToFormerMachine(backup as BackupRow, req)) return reply.status(403).send({ error: "Forbidden" });
 
   const parsedBody = RestoreBackupSchema.safeParse(req.body ?? {});
   if (!parsedBody.success) return reply.status(400).send({ error: parsedBody.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
@@ -11393,6 +11899,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
     const name = String(payload.name ?? "").trim();
     const storagePool = String(payload.storagePool ?? backupStoragePool).trim();
     if (!name) return reply.status(400).send({ error: "VM name is required" });
+    if (node.isLocal) await assertGuestNameFree("vm", name, getLocalNodeName());
 
     const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
       kind: "vm-restore",
@@ -11429,7 +11936,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
         if (typeof payload.vcpus === "number") vmRestoreParams.vcpus = payload.vcpus;
         if (typeof payload.memoryMb === "number") vmRestoreParams.memoryMb = payload.memoryMb;
         result = await callRunner("qemu_restore_backup", vmRestoreParams, BACKUP_TIMEOUT_MS);
-        db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?)").run(name, req.session.userId!, getLocalNodeName());
+        claimNewGuest("vm", name, { userId: req.session.userId!, role: req.session.role });
       } else {
         result = await fetchRemoteNode(node, `/api/internal/backups/${ref.backupId}/restore`, {
           method: "POST",
@@ -11444,6 +11951,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
 
   const name = String(payload.name ?? "").trim();
   if (!name) return reply.status(400).send({ error: "Container name is required" });
+  if (node.isLocal) await assertGuestNameFree("lxc", name, getLocalNodeName());
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
     kind: "lxc-restore",
     action: "lxc.backup.restore",
@@ -11474,7 +11982,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
       if (typeof payload.cpuCores === "number") lxcRestoreParams.cpuCores = payload.cpuCores;
       if (typeof payload.memoryMb === "number") lxcRestoreParams.memoryMb = payload.memoryMb;
       result = await callRunner("lxc_restore_backup", lxcRestoreParams, BACKUP_TIMEOUT_MS);
-      db.prepare("INSERT OR IGNORE INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, ?, ?, ?)").run(name, req.session.userId!, null, getLocalNodeName());
+      claimNewGuest("lxc", name, { userId: req.session.userId!, role: req.session.role });
     } else {
       result = await fetchRemoteNode(node, `/api/internal/backups/${ref.backupId}/restore`, {
         method: "POST",
@@ -11755,11 +12263,7 @@ function startPbsRestore(
       BACKUP_TIMEOUT_MS,
       onBackupProgress(task.id),
     );
-    if (kind === "vm") {
-      db.prepare("INSERT OR IGNORE INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?)").run(name, ownerUserId, getLocalNodeName());
-    } else {
-      db.prepare("INSERT OR IGNORE INTO lxc_containers (container_name, user_id, description, node_name) VALUES (?, ?, ?, ?)").run(name, ownerUserId, null, getLocalNodeName());
-    }
+    claimNewGuest(kind, name, { userId: ownerUserId, role: "ADMIN" });
     // One activity-log line per caveat (TPM, passthrough, VLAN…) so they stay visible.
     for (const warning of result.warnings ?? []) update({ message: `Note: ${warning}` });
     update({ progressPercent: 100, message: kind === "vm" ? "VM restored from PBS" : "Container restored from PBS", detail: snapshot });
@@ -11773,6 +12277,7 @@ app.post("/api/pbs/remotes/:id/restore", async (req, reply) => {
   const remote = getPbsRemote((req.params as { id: string }).id);
   const plan = buildPbsRestorePlan(pbsConnectionFromRow(remote), (req.body as Record<string, unknown> | undefined) ?? {});
   const owner = { id: req.session.userId!, username: req.session.username ?? "unknown" };
+  await assertGuestNameFree(plan.kind, plan.name, getLocalNodeName());
   return sanitizeTask(startPbsRestore(plan, remote.name, owner, req.session.userId!, getClientIp(req)));
 });
 
@@ -12381,8 +12886,7 @@ app.post("/api/ssl/import", async (req, reply) => {
     return reply.status(400).send({ error: "Invalid certificate PEM format" });
   }
   try {
-    new X509Certificate(certPem);
-    createPrivateKey(keyPem);
+    assertUsableCertificate(certPem, keyPem);
   } catch (error) {
     return reply.status(400).send({ error: error instanceof Error ? error.message : "Invalid certificate or private key" });
   }
@@ -12572,6 +13076,7 @@ app.post("/api/vdm-manager/join", async (req, reply) => {
       apiUrl,
       authToken,
     }),
+    signal: AbortSignal.timeout(30_000),
   });
 
   if (!res.ok) {
@@ -12610,6 +13115,8 @@ vncWss.on("connection", async (rawWs: WebSocket) => {
         `/api/internal/vms/${encodeURIComponent(ticket.target)}/vnc-ticket`,
         { method: "POST" },
       );
+      // The browser left while we were asking: "close" was already emitted.
+      if (ws.readyState !== WebSocket.OPEN) return;
       const remoteWs = new WebSocket(remoteTicket.url);
       const forward = createBackpressureForwarder(ws, remoteWs);
       remoteWs.on("message", (data) => forward(rawDataToBuffer(data)));
@@ -12634,6 +13141,7 @@ vncWss.on("connection", async (rawWs: WebSocket) => {
     const port = info.vncPort;
     const host = info.vncHost ?? "127.0.0.1";
     if (!port || port === -1) { ws.close(1011, "VNC not available"); return; }
+    if (ws.readyState !== WebSocket.OPEN) return;
 
     const net = await import("net");
     const vncSocket = net.createConnection({ host, port });
@@ -12678,6 +13186,8 @@ spiceWss.on("connection", async (rawWs: WebSocket) => {
         `/api/internal/vms/${encodeURIComponent(ticket.target)}/spice-ticket`,
         { method: "POST" },
       );
+      // The browser left while we were asking: "close" was already emitted.
+      if (ws.readyState !== WebSocket.OPEN) return;
       const remoteWs = new WebSocket(remoteTicket.url);
       const forward = createBackpressureForwarder(ws, remoteWs);
       remoteWs.on("message", (data) => forward(toBuffer(data)));
@@ -12712,6 +13222,7 @@ spiceWss.on("connection", async (rawWs: WebSocket) => {
       return;
     }
 
+    if (ws.readyState !== WebSocket.OPEN) return;
     const spiceSocket = net.createConnection({ host, port });
     spiceSocket.setNoDelay(true);
     (ws as unknown as { _socket?: { setNoDelay?: (enabled: boolean) => void } })._socket?.setNoDelay?.(true);
@@ -12737,7 +13248,7 @@ termWss.on("connection", (rawWs: WebSocket) => {
   let ptyProcess: pty.IPty | null = null;
   let remoteWs: WebSocket | null = null;
 
-  const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color" };
+  const env = shellEnv(process.env);
   if (ticket?.kind === "host") {
     ptyProcess = pty.spawn(process.env.SHELL ?? "/bin/bash", ["-l"], { name: "xterm-256color", cols: 120, rows: 32, cwd: process.env.HOME ?? "/root", env });
   } else if (ticket?.kind === "lxc-console" && ticket.target) {
@@ -12835,7 +13346,10 @@ termWss.on("connection", (rawWs: WebSocket) => {
     }, 150);
   }
 
-  ptyProcess.onData((data) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "output", data })); });
+  const sendOutput = createBackpressureForwarder(ws, ptyProcess, { binary: false });
+  ptyProcess.onData((data) => sendOutput(Buffer.from(JSON.stringify({ type: "output", data }))));
+  // "exit" in the shell, or the machine stopped: the console says it is over.
+  ptyProcess.onExit(() => ws.close(1000, "Session ended"));
   ws.on("message", (msg) => {
     try {
       const m = JSON.parse(msg.toString()) as { type: string; data?: string; cols?: number; rows?: number };
@@ -12855,19 +13369,35 @@ termWss.on("connection", (rawWs: WebSocket) => {
  * userId 0 = issued through the node token (VDM / peer node), already trusted.
  */
 function wsTicketStillAuthorized(ticket: ConsoleTicket): boolean {
-  if (ticket.userId === 0) return true;
-  const user = db.prepare("SELECT role, suspended FROM users WHERE id = ?").get(ticket.userId) as { role: string; suspended: number } | undefined;
-  if (!user || user.suspended) return false;
-  if ((ticket.kind === "host" || ticket.kind === "remote-host") && user.role !== "ADMIN") return false;
-  return true;
+  return consoleStillAllowed(ticket, {
+    user: (userId) => db.prepare("SELECT role, suspended FROM users WHERE id = ?").get(userId) as { role: string; suspended: number } | undefined,
+    hasConsole: (userId, role, type, target) => hasResourcePermission(userId, role, type, target, "console"),
+    deviceRevoked: (deviceId) => (db.prepare("SELECT revoked FROM desktop_devices WHERE id = ?").get(deviceId) as { revoked: number } | undefined)?.revoked !== 0,
+  });
 }
 
-/** A browser console socket: a malformed frame must close it, never crash the API. */
-function guardBrowserWs(ws: WebSocket) {
+/** How often an open console checks that its user still has the right to it. */
+const CONSOLE_RECHECK_MS = 30_000;
+
+/**
+ * A browser console socket: a malformed frame must close it, never crash the
+ * API. TCP keepalive drops a peer that vanished (laptop closed, NAT timeout):
+ * without it the shell or the VNC connection behind it stayed open for good.
+ */
+function guardBrowserWs(ws: WebSocket, socket: Duplex, ticket: ConsoleTicket) {
   ws.on("error", (err) => {
     app.log.debug({ err }, "browser websocket error");
     try { ws.terminate(); } catch { /* already closed */ }
   });
+  (socket as net.Socket).setKeepAlive?.(true, 60_000);
+  const recheck = setInterval(() => {
+    let allowed = true;
+    // A busy database is not a lost right.
+    try { allowed = wsTicketStillAuthorized(ticket); } catch { /* next tick */ }
+    if (!allowed) ws.close(1008, "Access revoked");
+  }, CONSOLE_RECHECK_MS);
+  recheck.unref();
+  ws.on("close", () => clearInterval(recheck));
 }
 
 function handleWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
@@ -12890,7 +13420,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
 
   if (parsed.pathname === "/api/ws/vnc" && (ticket.kind === "vm-vnc" || ticket.kind === "remote-vm-vnc")) {
     vncWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       vncWss.emit("connection", ws, req);
     });
@@ -12899,7 +13429,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
 
   if (parsed.pathname === "/api/ws/spice" && (ticket.kind === "vm-spice" || ticket.kind === "remote-vm-spice")) {
     spiceWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       spiceWss.emit("connection", ws, req);
     });
@@ -12914,7 +13444,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
     ticket.kind !== "remote-vm-spice"
   ) {
     termWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       termWss.emit("connection", ws, req);
     });
@@ -12968,7 +13498,11 @@ function desktopErrFromRunner(err: unknown): never {
  * handle). For docker, the key (container id) is stable — only the container's
  * name/displayName changes. Returns the resource's canonical key after rename.
  */
-async function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
+function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
+  return whileRekeying(type, oldKey, () => renameResource(type, node, oldKey, newName));
+}
+
+async function renameResource(type: "vm" | "lxc" | "docker", node: string, oldKey: string, newName: string): Promise<string> {
   if (!isValidResourceName(type, newName)) desktopErr(`Invalid ${type} name`, 400);
   const dc = listDatacenterNodes().find((n) => n.name === node);
   if (dc && !dc.isLocal) desktopErr("Rename is only supported on the local node", 400);
@@ -12982,21 +13516,33 @@ async function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string
   }
 
   // vm / lxc: the name IS the key — perform a real domain/container rename.
+  if (newName === oldKey) return oldKey;
+  await assertDesktopRule(() => assertGuestNameFree(type, newName, getLocalNodeName()));
   try { await callRunner(type === "vm" ? "qemu_rename" : "lxc_rename", { name: oldKey, newName }); }
   catch (e) { desktopErrFromRunner(e); }
 
-  if (type === "vm") db.prepare("UPDATE qemu_vms SET vm_name = ? WHERE vm_name = ?").run(newName, oldKey);
-  else db.prepare("UPDATE lxc_containers SET container_name = ? WHERE container_name = ?").run(newName, oldKey);
+  // The machine already has its new name: all of this or none of it. The runner
+  // accepted the name, so any row under it is left over from a former machine
+  // (it made the UPDATE fail halfway, and would have lent its rights).
+  db.transaction(() => {
+    if (type === "vm") db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(newName);
+    else db.prepare("DELETE FROM lxc_containers WHERE container_name = ?").run(newName);
+    for (const table of ["guest_crash_policy", "user_resource_acl", "resource_locks", "snapshots"]) {
+      db.prepare(`DELETE FROM ${table} WHERE resource_type = ? AND resource_name = ?`).run(type, newName);
+    }
+    if (type === "vm") db.prepare("UPDATE qemu_vms SET vm_name = ? WHERE vm_name = ?").run(newName, oldKey);
+    else db.prepare("UPDATE lxc_containers SET container_name = ? WHERE container_name = ?").run(newName, oldKey);
 
-  db.prepare("UPDATE guest_crash_policy SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE guest_crash_events SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE snapshots SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE backups SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE user_resource_acl SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE firewall_rules SET linked_resource_name = ? WHERE linked_resource_type = ? AND linked_resource_name = ?").run(newName, type, oldKey);
-  // Keep the SAME opaque desktop handle valid: repoint it to the new name.
-  db.prepare("DELETE FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(type, node, newName);
-  db.prepare("UPDATE desktop_resource_handles SET resource_name = ? WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(newName, type, node, oldKey);
+    db.prepare("UPDATE guest_crash_policy SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE guest_crash_events SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE snapshots SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE backups SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE user_resource_acl SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE firewall_rules SET linked_resource_name = ? WHERE linked_resource_type = ? AND linked_resource_name = ?").run(newName, type, oldKey);
+    // Keep the SAME opaque desktop handle valid: repoint it to the new name.
+    db.prepare("DELETE FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(type, node, newName);
+    db.prepare("UPDATE desktop_resource_handles SET resource_name = ? WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(newName, type, node, oldKey);
+  })();
   return newName;
 }
 function defaultStoragePoolName(): string {
@@ -13017,6 +13563,14 @@ async function runServiceForDesktop<T>(fn: () => Promise<T>): Promise<T> {
     desktopErrFromRunner(error);
   }
 }
+/** Run a check shared with the web routes: its refusal keeps its status and message. */
+async function assertDesktopRule(check: () => void | Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    desktopErr((error as Error).message, (error as { statusCode?: number }).statusCode ?? 500);
+  }
+}
 /** Desktop quick create / disposables run on the node serving this API (like the web routes). */
 function requireLocalDesktopNode(node: string | undefined, what: string): string {
   const local = getLocalNodeName();
@@ -13026,17 +13580,6 @@ function requireLocalDesktopNode(node: string | undefined, what: string): string
 /** Library floppy images a desktop user may insert (same visibility as the web library). */
 async function desktopVisibleFloppies(userId: number, role: string) {
   return visibleManagedFiles(userId, role, await listManagedFiles()).filter((entry) => entry.type === "floppy");
-}
-function desktopUsernameById(id?: number | null): string | undefined {
-  if (!id) return undefined;
-  const r = db.prepare("SELECT username FROM users WHERE id = ?").get(id) as { username: string } | undefined;
-  return r?.username;
-}
-function desktopAssignedUsers(type: string, name: string): string[] {
-  const rows = db.prepare(
-    "SELECT u.username FROM user_resource_acl a JOIN users u ON u.id = a.user_id WHERE a.resource_type = ? AND a.resource_name = ? AND a.can_view = 1",
-  ).all(type, name) as Array<{ username: string }>;
-  return rows.map((r) => r.username);
 }
 function parseLxcImageRef(image?: string): { dist: string; release: string } {
   if (!image) return { dist: "debian", release: "13" };
@@ -13136,7 +13679,7 @@ async function buildDesktopCreateOptions(type: "vm" | "lxc" | "docker", ctx: { u
   if (type === "vm") {
     defaults = { cpu: 2, memory: 2048, disk: 20, network: "virbr0" };
     const managed = await listManagedFiles().catch(() => [] as Awaited<ReturnType<typeof listManagedFiles>>);
-    images = managed
+    images = visibleManagedFiles(ctx.userId, ctx.role, managed)
       .filter((f) => f.type === "iso")
       .map((f) => ({ id: f.filename, name: f.filename, label: f.displayName ?? f.filename, type: "iso", node: localNode }));
     const bridges = await callRunner<Array<{ name: string }>>("network_bridges_list").catch(() => []);
@@ -13213,16 +13756,33 @@ registerDesktopApi({
   hasResourcePermission: (userId, role, type, name, perm) => hasResourcePermission(userId, role, type, name, perm),
   userCanCreate: (userId, role, type) => userCanCreateResource(userId, role, type),
   getCreateOptions: (type, ctx) => buildDesktopCreateOptions(type, ctx),
-  getWebSessionUser: (req) =>
-    req.session?.userId
-      ? { userId: req.session.userId, role: (req.session.role as "ADMIN" | "USER") ?? "USER", username: req.session.username ?? "" }
-      : null,
+  // The same live check as every web route: a session killed by a suspension or
+  // a password reset must not mint a pairing code (a lasting desktop access).
+  getWebSessionUser: (req) => {
+    if (!req.session?.userId) return null;
+    try {
+      const user = resolveSessionUser(req);
+      if (req.session.mustChangePassword) return null;
+      return { userId: user.id, role: user.role as "ADMIN" | "USER", username: user.username };
+    } catch {
+      return null;
+    }
+  },
+  requiresSecondFactor: (userId) => activeMfaMethods(userId).length > 0,
 
   // Aggregate VM/LXC/Docker across all enabled nodes (deduplicated) with live
   // metrics (CPU%/RAM%), IP, uptime, image, owner and assigned users.
   listResourcesForDesktop: async (): Promise<DesktopResourceRow[]> => {
     const nodes = enabledResourceNodes();
-    const out: DesktopResourceRow[] = [];
+    const usernames = new Map((db.prepare("SELECT id, username FROM users").all() as Array<{ id: number; username: string }>).map((row) => [row.id, row.username]));
+    const usernameById = (id?: number) => (id ? usernames.get(id) : undefined);
+    const assigned = new Map<string, string[]>();
+    for (const row of db.prepare("SELECT resource_type, resource_name, user_id FROM user_resource_acl WHERE can_view = 1").all() as Array<{ resource_type: string; resource_name: string; user_id: number }>) {
+      const username = usernames.get(row.user_id);
+      const key = `${row.resource_type}:${row.resource_name}`;
+      if (username) assigned.set(key, [...(assigned.get(key) ?? []), username]);
+    }
+    const assignedUsers = (type: string, name: string) => assigned.get(`${type}:${name}`) ?? [];
     // Pre-load ownership + display-name maps once (cheap, avoids N queries).
     const vmOwners = new Map<string, number>();
     const vmDisplay = new Map<string, string>();
@@ -13234,10 +13794,11 @@ registerDesktopApi({
     const dockerDisplay = new Map<string, string>();
     for (const r of db.prepare("SELECT container_id, user_id, display_name FROM docker_containers").all() as Array<{ container_id: string; user_id: number | null; display_name: string | null }>) { if (r.user_id) dockerOwners.set(r.container_id, r.user_id); if (r.display_name) dockerDisplay.set(r.container_id, r.display_name); }
 
-    // Enrichment tasks run after assembling rows, bounded by try/catch each.
-    const enrich: Array<Promise<void>> = [];
-
-    for (const node of nodes) {
+    // Nodes answer independently: a slow one must not add its delay to the others'.
+    const perNode = await Promise.all(nodes.map(async (node) => {
+      const out: DesktopResourceRow[] = [];
+      // Enrichment tasks run after assembling rows, bounded by try/catch each.
+      const enrich: Array<Promise<void>> = [];
       try {
         const [vms, lxc, docker] = await Promise.all([
           (node.isLocal ? callRunner<unknown[]>("qemu_vms") : fetchRemoteNode<unknown[]>(node, "/api/internal/vms")).catch(() => []),
@@ -13252,7 +13813,7 @@ registerDesktopApi({
           const row: DesktopResourceRow = {
             type: "vm", node: node.name, name, state,
             displayName: vmDisplay.get(name),
-            owner: desktopUsernameById(vmOwners.get(name)), assignedUsers: desktopAssignedUsers("vm", name),
+            owner: usernameById(vmOwners.get(name)), assignedUsers: assignedUsers("vm", name),
             // Baseline from the (cheap) list XML; refined live by qemu_stats below.
             qemuGuestAgentEnabled: agentEnabled,
             qemuGuestAgentRunning: false,
@@ -13302,7 +13863,7 @@ registerDesktopApi({
             type: "lxc", node: node.name, name, state: String(c.state ?? "unknown"),
             displayName: lxcDisplay.get(name),
             ipAddress: rawIp || undefined, ipAddresses: rawIp ? [rawIp] : undefined,
-            owner: desktopUsernameById(lxcOwners.get(name)), assignedUsers: desktopAssignedUsers("lxc", name),
+            owner: usernameById(lxcOwners.get(name)), assignedUsers: assignedUsers("lxc", name),
             // Static allocated size (not live usage) — already on the list item.
             cpuCores: typeof c.cpus === "number" ? c.cpus : undefined,
             memoryMib: typeof c.memoryMb === "number" ? c.memoryMb : typeof c.memoryMiB === "number" ? c.memoryMiB : undefined,
@@ -13327,7 +13888,7 @@ registerDesktopApi({
             type: "docker", node: node.name, name: id, displayName: dockerDisplay.get(id) ?? String(d.name ?? id),
             state: String(d.state ?? "unknown"), image: typeof d.image === "string" ? d.image : undefined,
             uptimeSeconds: parseDockerUptimeSeconds(typeof d.status === "string" ? d.status : undefined),
-            owner: desktopUsernameById(dockerOwners.get(id)), assignedUsers: desktopAssignedUsers("docker", id),
+            owner: usernameById(dockerOwners.get(id)), assignedUsers: assignedUsers("docker", id),
           };
           out.push(row);
           if (row.state === "running") enrich.push((async () => {
@@ -13344,10 +13905,11 @@ registerDesktopApi({
       } catch {
         /* node unreachable → skip */
       }
-    }
-    await Promise.all(enrich);
+      await Promise.all(enrich);
+      return out;
+    }));
     // Drop anything a recent DELETE removed but the hypervisor list may still show.
-    return desktopTombstones.filter(out);
+    return desktopTombstones.filter(perNode.flat());
   },
 
   // Node-aware power action. Maps the desktop verbs onto each runtime.
@@ -13409,10 +13971,16 @@ registerDesktopApi({
       const parsedVm = desktopVmCreateInput(input, defaultStoragePoolName());
       if (!parsedVm.ok) desktopErr(parsedVm.error, 400);
       const payload = parsedVm.data;
+      // Same rules as POST /api/vms.
+      if (payload.isoFile) await assertDesktopRule(() => assertLibraryMediaUsable(ctx, payload.isoFile!, "iso"));
+      const storageCheck = checkStorageQuota(db, ctx.userId, ctx.role, (payload.diskGb ?? 0) * 1024 ** 3);
+      if (payload.diskGb && !storageCheck.ok) desktopErr(storageCheck.reason ?? "Storage quota exceeded", 403);
+      await assertDesktopRule(() => assertRemoteMediaUsable(ctx, targetNode, [payload.isoFile, payload.floppyFile]));
+      await assertDesktopRule(() => assertGuestNameFree("vm", payload.name, targetNode.name));
       if (targetNode.isLocal) await callRunner("qemu_create", await prepareVmCreatePayload(payload), LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/vms", { method: "POST", body: JSON.stringify(payload) });
-      db.prepare("INSERT INTO qemu_vms (vm_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
-        .run(payload.name, ctx.userId, targetNode.name);
+      db.prepare("INSERT INTO qemu_vms (vm_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?) ON CONFLICT(vm_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+        .run(payload.name, ctx.userId, targetNode.name, payload.diskGb ?? null);
       return { node: targetNode.name, name: payload.name };
     }
 
@@ -13429,11 +13997,14 @@ registerDesktopApi({
         ...(input.autostart !== undefined ? { autostart: input.autostart } : {}),
       });
       // nesting is an LXC-only runner extension (not part of CreateLxcSchema).
+      const storageCheck = checkStorageQuota(db, ctx.userId, ctx.role, payload.diskGb * 1024 ** 3);
+      if (!storageCheck.ok) desktopErr(storageCheck.reason ?? "Storage quota exceeded", 403);
+      await assertDesktopRule(() => assertGuestNameFree("lxc", payload.name, targetNode.name));
       const lxcPayload = { ...payload, ...(input.nesting !== undefined ? { nesting: input.nesting } : {}) };
       if (targetNode.isLocal) await callRunner("lxc_create", lxcPayload, LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/lxc", { method: "POST", body: JSON.stringify(lxcPayload) });
-      db.prepare("INSERT INTO lxc_containers (container_name, user_id, node_name) VALUES (?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name")
-        .run(payload.name, ctx.userId, targetNode.name);
+      db.prepare("INSERT INTO lxc_containers (container_name, user_id, node_name, disk_gb) VALUES (?, ?, ?, ?) ON CONFLICT(container_name) DO UPDATE SET user_id = excluded.user_id, node_name = excluded.node_name, disk_gb = excluded.disk_gb")
+        .run(payload.name, ctx.userId, targetNode.name, payload.diskGb);
       return { node: targetNode.name, name: payload.name };
     }
 
@@ -13608,7 +14179,9 @@ registerDesktopApi({
       .map(toDesktopTaskInfo);
   },
   getTask: (userId, role, taskId) => {
-    const t = backgroundTasks.get(taskId);
+    // Finished tasks are only in the database: the client polling one got
+    // "not found" instead of its result.
+    const t = getTaskRecord(taskId);
     if (!t) return null;
     if (role !== "ADMIN" && t.ownerUserId !== userId) return null; // not visible → treat as absent
     return toDesktopTaskInfo(t);
@@ -13640,6 +14213,7 @@ registerDesktopApi({
   },
   disposableAction: async (actor, res, action) => {
     requireLocalDesktopNode(res.node, "Disposable VMs");
+    if (action !== "keep" && isResourceLocked("vm", res.name)) desktopErr("Ressource verrouillée : déverrouillez-la avant de la modifier.", 423);
     const result = await runServiceForDesktop(() => disposableService.action(actor, res.name, action));
     if (action === "discard") {
       // Gone like a delete: drop the handle and mask it until the listing catches up.
@@ -13744,16 +14318,18 @@ console.log(`[api] AuxiNux API running on port ${PORT}${tlsOptions ? " (HTTPS)" 
 // handles both sockets by re-emitting requests into its underlying server.
 const HTTPS_PUBLIC_PORT = parseInt(process.env.AUXINUX_HTTPS_PORT ?? "443");
 let serving443 = false;
+let https443: import("https").Server | null = null;
 if (tlsOptions && PORT !== HTTPS_PUBLIC_PORT && process.env.AUXINUX_HTTPS_443 !== "0") {
   try {
     const https = await import("https");
     await app.ready();
-    const https443 = https.createServer(tlsOptions);
+    https443 = https.createServer(tlsOptions);
+    const server443 = https443;
     https443.on("request", (req, res) => app.server.emit("request", req, res));
     https443.on("upgrade", (req, socket, head) => handleWsUpgrade(req, socket, head));
     await new Promise<void>((resolve, reject) => {
-      https443.once("error", reject);
-      https443.listen(HTTPS_PUBLIC_PORT, "0.0.0.0", () => resolve());
+      server443.once("error", reject);
+      server443.listen(HTTPS_PUBLIC_PORT, "0.0.0.0", () => resolve());
     });
     serving443 = true;
     console.log(`[ssl] HTTPS also listening on port ${HTTPS_PUBLIC_PORT} (panel reachable at https://<domain>)`);
@@ -13791,8 +14367,30 @@ if (tlsOptions) {
   });
 }
 
+/**
+ * Serve a renewed certificate without a restart (open consoles stay up). The
+ * running process keeps the one it started with: an automatic renewal used to
+ * change only the file, and browsers met an expired certificate 30 days later.
+ */
+async function applyRenewedCertificate() {
+  const renewed = await loadTlsOptions();
+  if (!renewed) return;
+  if (!tlsOptions) {
+    // Started in HTTP because the previous certificate had expired.
+    scheduleApiRestartForTls();
+    return;
+  }
+  (app.server as unknown as import("https").Server).setSecureContext(renewed);
+  https443?.setSecureContext(renewed);
+  app.log.info("[ssl] renewed certificate now served");
+}
+
+async function autoRenewCertificate() {
+  if (await checkAndRenew()) await applyRenewedCertificate();
+}
+
 // SSL auto-renewal check (runs at startup + every 12 hours)
-void checkAndRenew().catch((err) => app.log.warn({ err }, "SSL startup renewal check failed"));
+void autoRenewCertificate().catch((err) => app.log.warn({ err }, "SSL startup renewal check failed"));
 setInterval(() => {
-  checkAndRenew().catch((err) => app.log.warn({ err }, "SSL auto-renewal failed"));
+  autoRenewCertificate().catch((err) => app.log.warn({ err }, "SSL auto-renewal failed"));
 }, 12 * 60 * 60 * 1000).unref();
