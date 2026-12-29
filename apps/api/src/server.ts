@@ -31,6 +31,8 @@ import {
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { mapLimit } from "./concurrency.js";
+import { registerStaticAssets } from "./staticAssets.js";
+import { nodeTimeoutMs, requestNode } from "./nodeRequest.js";
 import { failInterruptedTasks, mergeTask, PROGRESS_PERSIST_MS, pruneTaskHistory } from "./taskHistory.js";
 import { consoleStillAllowed, shellEnv } from "./consoleAccess.js";
 import { dockerVolumeViolation } from "./dockerVolumes.js";
@@ -452,7 +454,11 @@ startAuditLogPruner(db);
 failInterruptedTasks(db);
 pruneTaskHistory(db);
 setInterval(() => {
-  try { pruneTaskHistory(db); } catch (error) { console.error("[tasks] prune failed:", error); }
+  try {
+    pruneTaskHistory(db);
+    // Used or expired codes: only their recent attempt counters matter.
+    db.prepare("DELETE FROM mfa_codes WHERE expires_at < ?").run(new Date(Date.now() - 86_400_000).toISOString());
+  } catch (error) { console.error("[tasks] prune failed:", error); }
 }, 6 * 60 * 60 * 1000).unref();
 // Surveillance des pannes VM/LXC : détecte les arrêts qu'aucune commande
 // Virtua n'a demandés, les journalise avec leur cause et redémarre l'invité
@@ -1146,25 +1152,29 @@ function requireInternalNodeToken(req: FastifyRequest) {
   if (!hasValidNodeToken(req)) throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
 }
 
-async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init?: RequestInit): Promise<T> {
+async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init: { method?: string; body?: string } = {}): Promise<T> {
   if (!node.apiUrl || !node.authToken) {
     throw new Error(`Node ${node.name} is missing API URL or auth token`);
   }
-  const base = node.apiUrl.replace(/\/+$/, "");
-  const headers = new Headers(init?.headers ?? {});
-  headers.set("x-auxinux-node-token", node.authToken);
-  if (init?.body !== undefined && !headers.has("content-type")) {
-    headers.set("content-type", "application/json");
-  }
-  const res = await fetch(`${base}${pathName}`, {
-    ...init,
-    headers,
+  const method = init.method ?? "GET";
+  const res = await requestNode(`${node.apiUrl.replace(/\/+$/, "")}${pathName}`, {
+    method,
+    headers: {
+      "x-auxinux-node-token": node.authToken,
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: init.body,
+    timeoutMs: nodeTimeoutMs(method, pathName, BACKUP_TIMEOUT_MS),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string };
-    throw new Error(err.error ?? `Remote node HTTP ${res.status}`);
+  if (res.status < 200 || res.status >= 300) {
+    let message = "";
+    try { message = (JSON.parse(res.text) as { error?: string }).error ?? ""; } catch { /* not ours: a proxy page */ }
+    // The other node's refusals (name taken, locked, not found) are answers for
+    // the user; its 401/403 is about our token, not about them.
+    const refusal = message && [400, 404, 409, 413, 422, 423].includes(res.status);
+    throw Object.assign(new Error(message || `Remote node HTTP ${res.status} ${res.statusText}`.trim()), refusal ? { statusCode: res.status } : {});
   }
-  return res.json() as Promise<T>;
+  return JSON.parse(res.text) as T;
 }
 
 /**
@@ -1322,7 +1332,9 @@ await app.register(fastifyStatic, {
   root: UI_DIST_DIR,
   prefix: "/",
   wildcard: false,
+  globIgnore: ["assets/**"], // served by registerStaticAssets()
 });
+registerStaticAssets(app, path.join(UI_DIST_DIR, "assets"));
 
 // ── Auth helpers ───────────────────────────────────────────────────────────
 // Endpoints that a user with `must_change_password=1` is allowed to hit
@@ -7820,21 +7832,24 @@ app.get("/api/system/guests-overview", async (req, reply) => {
     callRunner<Array<{ id: string; name: string; state: string }>>("docker_containers").catch(() => []),
   ]);
 
-  const vmOverview = await Promise.all(vms.filter((vm) => visibleVm(vm.name)).map(async (vm) => {
-    const stats = await callRunner<{ cpuPercent?: number; memPercent?: number }>("qemu_stats", { name: vm.name }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
+  // Only running guests have figures: asking for each stopped one cost a
+  // runner call per guest at every refresh of the dashboard.
+  const vmOverviewTask = mapLimit(vms.filter((vm) => visibleVm(vm.name)), 8, async (vm) => {
+    const stats: { cpuPercent?: number; memPercent?: number } = vm.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memPercent?: number }>("qemu_stats", { name: vm.name }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
     return { name: vm.name, state: vm.state, cpuPercent: stats.cpuPercent ?? 0, memPercent: stats.memPercent ?? 0, type: "qemu" };
-  }));
+  });
 
-  const lxcOverview = await Promise.all(lxc.filter((ct) => visibleLxc(ct.name)).map(async (ct) => {
-    const stats = await callRunner<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number }>("lxc_stats", { name: ct.name }).catch((): { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } => ({}));
+  const lxcOverviewTask = mapLimit(lxc.filter((ct) => visibleLxc(ct.name)), 8, async (ct) => {
+    const stats: { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } = ct.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number }>("lxc_stats", { name: ct.name }).catch((): { cpuPercent?: number; memUsedBytes?: number; memTotalBytes?: number } => ({}));
     const memPercent = stats.memTotalBytes ? Math.round(((stats.memUsedBytes ?? 0) / stats.memTotalBytes) * 100) : 0;
     return { name: ct.name, state: ct.state, cpuPercent: stats.cpuPercent ?? 0, memPercent, type: "lxc" };
-  }));
+  });
 
-  const dockerOverview = await Promise.all(docker.filter((ct) => visibleDocker(ct.id)).map(async (ct) => {
-    const stats = await callRunner<{ cpuPercent?: number; memPercent?: number }>("docker_stats", { id: ct.id }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
+  const dockerOverviewTask = mapLimit(docker.filter((ct) => visibleDocker(ct.id)), 8, async (ct) => {
+    const stats: { cpuPercent?: number; memPercent?: number } = ct.state !== "running" ? {} : await callRunner<{ cpuPercent?: number; memPercent?: number }>("docker_stats", { id: ct.id }).catch((): { cpuPercent?: number; memPercent?: number } => ({}));
     return { id: ct.id, name: ct.name, state: ct.state, cpuPercent: stats.cpuPercent ?? 0, memPercent: stats.memPercent ?? 0, type: "docker" };
-  }));
+  });
+  const [vmOverview, lxcOverview, dockerOverview] = await Promise.all([vmOverviewTask, lxcOverviewTask, dockerOverviewTask]);
 
   return { qemu: vmOverview, lxc: lxcOverview, docker: dockerOverview };
 });
@@ -10596,6 +10611,9 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
       } else {
         await pipeline(data.file, stream);
       }
+      // Past the size limit the stream just ends: without this check a cut disk
+      // image or ISO was stored as if it were complete.
+      if (data.file.truncated) throw Object.assign(new Error("File too large"), { statusCode: 413 });
       await publishLibraryFile(actor, tempPath, destPath, filename, fileType, storagePool);
     } catch (err) {
       await fs.promises.unlink(tempPath).catch(() => {});
@@ -11741,6 +11759,7 @@ app.post("/api/backups/upload", async (req, reply) => {
       });
     });
     await pipeline(data.file, stream);
+    if (data.file.truncated) throw Object.assign(new Error("File too large"), { statusCode: 413 });
     // link() fails when the name was taken meanwhile; some shares have no hard links.
     await fs.promises.link(tempPath, destPath).then(() => fs.promises.unlink(tempPath), async (error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
@@ -13050,6 +13069,7 @@ app.post("/api/vdm-manager/join", async (req, reply) => {
       apiUrl,
       authToken,
     }),
+    signal: AbortSignal.timeout(30_000),
   });
 
   if (!res.ok) {
@@ -13554,17 +13574,6 @@ function requireLocalDesktopNode(node: string | undefined, what: string): string
 async function desktopVisibleFloppies(userId: number, role: string) {
   return visibleManagedFiles(userId, role, await listManagedFiles()).filter((entry) => entry.type === "floppy");
 }
-function desktopUsernameById(id?: number | null): string | undefined {
-  if (!id) return undefined;
-  const r = db.prepare("SELECT username FROM users WHERE id = ?").get(id) as { username: string } | undefined;
-  return r?.username;
-}
-function desktopAssignedUsers(type: string, name: string): string[] {
-  const rows = db.prepare(
-    "SELECT u.username FROM user_resource_acl a JOIN users u ON u.id = a.user_id WHERE a.resource_type = ? AND a.resource_name = ? AND a.can_view = 1",
-  ).all(type, name) as Array<{ username: string }>;
-  return rows.map((r) => r.username);
-}
 function parseLxcImageRef(image?: string): { dist: string; release: string } {
   if (!image) return { dist: "debian", release: "13" };
   const sep = image.includes("/") ? "/" : image.includes(":") ? ":" : "/";
@@ -13758,7 +13767,15 @@ registerDesktopApi({
   // metrics (CPU%/RAM%), IP, uptime, image, owner and assigned users.
   listResourcesForDesktop: async (): Promise<DesktopResourceRow[]> => {
     const nodes = enabledResourceNodes();
-    const out: DesktopResourceRow[] = [];
+    const usernames = new Map((db.prepare("SELECT id, username FROM users").all() as Array<{ id: number; username: string }>).map((row) => [row.id, row.username]));
+    const usernameById = (id?: number) => (id ? usernames.get(id) : undefined);
+    const assigned = new Map<string, string[]>();
+    for (const row of db.prepare("SELECT resource_type, resource_name, user_id FROM user_resource_acl WHERE can_view = 1").all() as Array<{ resource_type: string; resource_name: string; user_id: number }>) {
+      const username = usernames.get(row.user_id);
+      const key = `${row.resource_type}:${row.resource_name}`;
+      if (username) assigned.set(key, [...(assigned.get(key) ?? []), username]);
+    }
+    const assignedUsers = (type: string, name: string) => assigned.get(`${type}:${name}`) ?? [];
     // Pre-load ownership + display-name maps once (cheap, avoids N queries).
     const vmOwners = new Map<string, number>();
     const vmDisplay = new Map<string, string>();
@@ -13770,10 +13787,11 @@ registerDesktopApi({
     const dockerDisplay = new Map<string, string>();
     for (const r of db.prepare("SELECT container_id, user_id, display_name FROM docker_containers").all() as Array<{ container_id: string; user_id: number | null; display_name: string | null }>) { if (r.user_id) dockerOwners.set(r.container_id, r.user_id); if (r.display_name) dockerDisplay.set(r.container_id, r.display_name); }
 
-    // Enrichment tasks run after assembling rows, bounded by try/catch each.
-    const enrich: Array<Promise<void>> = [];
-
-    for (const node of nodes) {
+    // Nodes answer independently: a slow one must not add its delay to the others'.
+    const perNode = await Promise.all(nodes.map(async (node) => {
+      const out: DesktopResourceRow[] = [];
+      // Enrichment tasks run after assembling rows, bounded by try/catch each.
+      const enrich: Array<Promise<void>> = [];
       try {
         const [vms, lxc, docker] = await Promise.all([
           (node.isLocal ? callRunner<unknown[]>("qemu_vms") : fetchRemoteNode<unknown[]>(node, "/api/internal/vms")).catch(() => []),
@@ -13788,7 +13806,7 @@ registerDesktopApi({
           const row: DesktopResourceRow = {
             type: "vm", node: node.name, name, state,
             displayName: vmDisplay.get(name),
-            owner: desktopUsernameById(vmOwners.get(name)), assignedUsers: desktopAssignedUsers("vm", name),
+            owner: usernameById(vmOwners.get(name)), assignedUsers: assignedUsers("vm", name),
             // Baseline from the (cheap) list XML; refined live by qemu_stats below.
             qemuGuestAgentEnabled: agentEnabled,
             qemuGuestAgentRunning: false,
@@ -13838,7 +13856,7 @@ registerDesktopApi({
             type: "lxc", node: node.name, name, state: String(c.state ?? "unknown"),
             displayName: lxcDisplay.get(name),
             ipAddress: rawIp || undefined, ipAddresses: rawIp ? [rawIp] : undefined,
-            owner: desktopUsernameById(lxcOwners.get(name)), assignedUsers: desktopAssignedUsers("lxc", name),
+            owner: usernameById(lxcOwners.get(name)), assignedUsers: assignedUsers("lxc", name),
             // Static allocated size (not live usage) — already on the list item.
             cpuCores: typeof c.cpus === "number" ? c.cpus : undefined,
             memoryMib: typeof c.memoryMb === "number" ? c.memoryMb : typeof c.memoryMiB === "number" ? c.memoryMiB : undefined,
@@ -13863,7 +13881,7 @@ registerDesktopApi({
             type: "docker", node: node.name, name: id, displayName: dockerDisplay.get(id) ?? String(d.name ?? id),
             state: String(d.state ?? "unknown"), image: typeof d.image === "string" ? d.image : undefined,
             uptimeSeconds: parseDockerUptimeSeconds(typeof d.status === "string" ? d.status : undefined),
-            owner: desktopUsernameById(dockerOwners.get(id)), assignedUsers: desktopAssignedUsers("docker", id),
+            owner: usernameById(dockerOwners.get(id)), assignedUsers: assignedUsers("docker", id),
           };
           out.push(row);
           if (row.state === "running") enrich.push((async () => {
@@ -13880,10 +13898,11 @@ registerDesktopApi({
       } catch {
         /* node unreachable → skip */
       }
-    }
-    await Promise.all(enrich);
+      await Promise.all(enrich);
+      return out;
+    }));
     // Drop anything a recent DELETE removed but the hypervisor list may still show.
-    return desktopTombstones.filter(out);
+    return desktopTombstones.filter(perNode.flat());
   },
 
   // Node-aware power action. Maps the desktop verbs onto each runtime.

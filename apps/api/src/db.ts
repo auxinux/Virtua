@@ -652,6 +652,19 @@ function migrate(db: Database.Database) {
 
   // Index used by pruneAuditLogs() and the audit log query endpoint.
   db.exec("CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)");
+  // Polled lists, per-user quota sums and per-machine lookups scanned whole tables.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_task_history_updated ON task_history(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_task_history_owner ON task_history(owner_user_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_user_resource_acl_resource ON user_resource_acl(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_desktop_refresh_tokens_device ON desktop_refresh_tokens(device_id);
+    CREATE INDEX IF NOT EXISTS idx_snapshots_resource ON snapshots(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_backups_resource ON backups(resource_type, resource_name);
+    CREATE INDEX IF NOT EXISTS idx_qemu_vms_user ON qemu_vms(user_id);
+    CREATE INDEX IF NOT EXISTS idx_lxc_containers_user ON lxc_containers(user_id);
+    CREATE INDEX IF NOT EXISTS idx_docker_containers_user ON docker_containers(user_id);
+    CREATE INDEX IF NOT EXISTS idx_iso_files_owner ON iso_files(owner_id);
+  `);
 
   const datacenterNodeColumns = db.prepare("PRAGMA table_info(datacenter_nodes)").all() as Array<{ name: string }>;
   const datacenterNodeColumnNames = new Set(datacenterNodeColumns.map((column) => column.name));
@@ -750,7 +763,7 @@ function migrate(db: Database.Database) {
       } else {
         console.log(`[db] Default admin created: user "admin", random password in ${INITIAL_ADMIN_PASSWORD_FILE} (sudo cat it over SSH; change it at first login)`);
       }
-    });
+    }).catch((err) => console.error("[db] Default admin NOT created:", err));
   }
 
   // Create default storage pools dirs
@@ -817,7 +830,9 @@ export function getAuditRetentionDays(): number {
 
 export function pruneAuditLogs(db: Database.Database, retentionDays = getAuditRetentionDays()): number {
   if (retentionDays <= 0) return 0;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+  // created_at is SQLite's "YYYY-MM-DD HH:MM:SS": compared with an ISO date, the
+  // whole last day sorted before the cutoff.
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ");
   // Security events are immutable: never prune them, regardless of retention…
   const info = db.prepare("DELETE FROM audit_logs WHERE created_at < ? AND category != 'security'").run(cutoff);
   // …except anonymous failed sign-ins (no account behind them): anyone can
