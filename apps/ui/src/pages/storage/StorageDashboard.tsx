@@ -672,7 +672,7 @@ function CreatePoolModal({ open, onClose, onCreated }: {
                 <option value="">{blockDevices.length ? tr("Select a device…") : tr("No unmounted device available")}</option>
                 {blockDevices.map((device) => (
                   <option key={device.path} value={device.path}>
-                    {device.path} — {formatBytes(device.size)}{device.fstype ? ` · ${device.fstype}` : tr("· unformatted")}{device.label ? ` · ${device.label}` : ""}
+                    {device.path} — {formatBytes(device.size)}{device.fstype ? ` · ${device.fstype}` : ` ${tr("· unformatted")}`}{device.label ? ` · ${device.label}` : ""}
                   </option>
                 ))}
               </Select>

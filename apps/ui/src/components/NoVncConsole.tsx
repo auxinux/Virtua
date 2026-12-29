@@ -82,10 +82,11 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
 
     /** A dropped connection (network change, host restart) comes back on its own;
      *  a refused password or a closed session waits for the user. */
-    const lost = (text: string, retry: boolean) => {
+    const lost = (text: string, retry: boolean, reason?: string) => {
       if (disposed) return;
+      window.clearTimeout(timer); // "Connected" would otherwise hide this message
       if (retry && attempt < RETRY_MS.length) {
-        setStatus({ text: `${text} — ${t("console.reconnecting")}` });
+        setStatus({ text: reason ? `${reason} — ${t("console.reconnecting")}` : t("console.reconnecting") });
         later(RETRY_MS[attempt++], () => void connect());
       } else {
         setStatus({ text, lost: true });
@@ -104,7 +105,8 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
       try {
         ticket = await apiPost<{ url: string; password?: string }>(ticketPath);
       } catch (error) {
-        lost(error instanceof Error ? error.message : t("msg.connectionFailed"), attempt > 0);
+        const reason = error instanceof Error ? error.message : t("msg.connectionFailed");
+        lost(reason, attempt > 0, reason);
         return;
       }
       if (disposed || !containerRef.current) return;
@@ -135,12 +137,12 @@ export function NoVncConsole({ ticketPath, className = "", bare = false, resizeS
         later(1_200, () => { setStatus(null); later(10_000, () => { attempt = 0; }); });
         if (!touch) rfb.focus();
       });
-      rfb.addEventListener("disconnect", (event: Event) => {
+      rfb.addEventListener("disconnect", () => {
         if (rfbRef.current !== rfb) return; // replaced, or the page was left
-        const clean = !!(event as CustomEvent<{ clean: boolean }>).detail?.clean;
         rfbRef.current = null;
         if (refused) lost(t("msg.connectionSecurityFailure"), false);
-        else lost(t(clean ? "msg.connectionDisconnected" : "msg.connectionLost"), !clean);
+        // noVNC calls every close of an open session "clean", a network cut too.
+        else lost(t("msg.connectionLost"), true);
       });
       rfb.addEventListener("securityfailure", () => { refused = true; });
       rfb.addEventListener("credentialsrequired", () => {

@@ -69,11 +69,12 @@ function PaletteDialog({ onClose }: { onClose: () => void }) {
     else if (event.key === "Enter") go(hits[active]);
     else return;
     event.preventDefault();
+    event.stopPropagation(); // Escape is not for the dialog underneath
   };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-center bg-black/60 sm:p-4 sm:pt-[12vh]" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-label={t("search.placeholder")} onKeyDown={onKeyDown} className="floating-panel flex h-full w-full flex-col max-sm:!rounded-none max-sm:!border-0 sm:h-fit sm:max-h-[70vh] sm:max-w-xl">
+      <div data-modal role="dialog" aria-modal="true" aria-label={t("search.placeholder")} onKeyDown={onKeyDown} className="floating-panel flex h-full w-full flex-col max-sm:!rounded-none max-sm:!border-0 sm:h-fit sm:max-h-[70vh] sm:max-w-xl">
         <div className="flex items-center gap-2 border-b border-surface-500 px-3">
           <Search className="h-4 w-4 shrink-0 text-text-500" />
           <input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("search.placeholder")} aria-label={t("search.placeholder")} aria-controls="palette-hits" aria-activedescendant={hits[active] ? `palette-${active}` : undefined} autoComplete="off" className="h-12 min-w-0 flex-1 bg-transparent text-base text-text-100 outline-none placeholder:text-text-500 sm:text-sm" />

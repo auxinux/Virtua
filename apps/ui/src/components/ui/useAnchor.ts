@@ -34,13 +34,15 @@ export function useAnchor(
     const below = window.innerHeight - rect.bottom - GAP - MARGIN;
     const above = rect.top - GAP - MARGIN;
     const goesUp = below < Math.min(wantedHeight, 200) && above > below;
-    setPosition({
+    const next = {
       left,
       width,
       top: goesUp ? undefined : rect.bottom + GAP,
       bottom: goesUp ? window.innerHeight - rect.top + GAP : undefined,
       maxHeight: Math.min(wantedHeight, goesUp ? above : below),
-    });
+    };
+    // Same place: same object, so that nothing depending on it runs again.
+    setPosition((prev) => (prev && (Object.keys(next) as Array<keyof AnchorPosition>).every((key) => prev[key] === next[key]) ? prev : next));
   }, [align, anchor, minWidth, onClose, wantedHeight]);
 
   useLayoutEffect(() => {

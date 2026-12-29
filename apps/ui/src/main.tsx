@@ -25,7 +25,7 @@ window.addEventListener(UNAUTHORIZED_EVENT, () => {
   if (checkingSession || window.location.pathname === "/login") return;
   checkingSession = true;
   fetch("/api/auth/capabilities", { credentials: "include" })
-    .then((res) => { if (res.status === 401) window.location.assign("/login"); })
+    .then((res) => { if (res.status === 401 && window.location.pathname !== "/login") window.location.assign("/login"); })
     .catch(() => undefined)
     .finally(() => { checkingSession = false; });
 });

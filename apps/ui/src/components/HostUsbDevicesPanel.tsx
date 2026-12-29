@@ -102,7 +102,7 @@ export function HostUsbDevicesPanel({
                 <div className="text-sm text-text-200 truncate">{device.label}</div>
                 <div className="text-xs font-mono text-text-500">
                   {device.vendorId}:{device.productId}
-                  {device.bus && device.device ? ` · Bus ${device.bus} Device ${device.device}` : tr("· persistent")}
+                  {device.bus && device.device ? ` · Bus ${device.bus} Device ${device.device}` : ` ${tr("· persistent")}`}
                 </div>
               </div>
               <button

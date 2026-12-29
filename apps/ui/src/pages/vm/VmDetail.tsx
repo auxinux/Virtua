@@ -1267,7 +1267,7 @@ function VmHardwareTab({
               <span className="text-text-500">{tr("Current media")}</span>
               <span className="text-text-200 font-mono">
                 {vm.mountedFloppy || (vm.floppyDrive ? tr("Empty drive") : tr("No floppy drive"))}
-                {vm.mountedFloppy && (vm.floppyReadonly === false ? tr("(writable)") : tr("(write-protected)"))}
+                {vm.mountedFloppy && " "}{vm.mountedFloppy && (vm.floppyReadonly === false ? tr("(writable)") : tr("(write-protected)"))}
               </span>
             </div>
             {permissions.canMedia && vm.floppyDrive && (

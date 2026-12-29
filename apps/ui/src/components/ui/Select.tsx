@@ -116,10 +116,11 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
     }
   }, [open, visible, active]);
 
+  const isPlaced = phone || position !== null;
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isPlaced) return;
     document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: "nearest" });
-  }, [open, active, listId, position]);
+  }, [open, active, listId, isPlaced]);
 
   const choose = useCallback((index: number) => {
     const native = nativeRef.current;
@@ -129,7 +130,6 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
     native.dispatchEvent(new Event("change", { bubbles: true }));
   }, [close]);
 
-  const isPlaced = phone || position !== null;
   useEffect(() => {
     if (!open || !isPlaced) return;
     // On a phone, focusing the filter would raise the keyboard over the list.
@@ -140,9 +140,16 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
+      const target = event.target as Element;
       if (panelRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
       close();
+      // Beside a dialog, this click only leaves the list: the backdrop must not
+      // take it as "close the dialog", which would lose the form.
+      if (target.hasAttribute("data-backdrop")) {
+        const swallow = (click: MouseEvent) => click.stopPropagation();
+        window.addEventListener("click", swallow, { capture: true, once: true });
+        window.setTimeout(() => window.removeEventListener("click", swallow, true), 600);
+      }
     };
     // Capture phase on window: Escape must close the list, not the dialog
     // underneath, and Enter must not submit the form.
@@ -159,7 +166,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
         case "Home": if (withSearch && query) return; go(0); break;
         case "End": if (withSearch && query) return; go(enabled.length - 1); break;
         case "Enter": if (active >= 0) choose(active); break;
-        case "Tab": close(); return;
+        case "Tab": close(true); return; // from the field, Tab goes on to the next one
         default: {
           if (withSearch || event.key.length !== 1 || event.ctrlKey || event.metaKey || event.altKey) return;
           const now = Date.now();

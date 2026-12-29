@@ -82,23 +82,25 @@ export function Popover({ trigger, label, triggerClassName = "icon-btn", width =
 
 const ITEM = "flex w-full min-h-[2.75rem] sm:min-h-[2.25rem] items-center gap-3 rounded px-2.5 text-left text-sm text-text-200 hover:bg-surface-600 focus:bg-surface-600 focus:outline-none";
 
-export function MenuItem({ icon, children, to, onClick, danger, trailing }: {
+export function MenuItem({ icon, children, to, onClick, danger, trailing, unavailable }: {
   icon?: React.ReactNode;
   children: React.ReactNode;
   to?: string;
   onClick?: () => void;
   danger?: boolean;
   trailing?: React.ReactNode;
+  /** Why the action cannot be used now: shown under it, and the entry is off. */
+  unavailable?: string;
 }) {
   const content = (
     <>
       <span className={`flex h-4 w-4 shrink-0 items-center justify-center ${danger ? "" : "text-text-400"}`}>{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{children}</span>
+      <span className="min-w-0 flex-1"><span className="block truncate">{children}</span>{unavailable && <span className="block pb-1 text-xs text-text-500">{unavailable}</span>}</span>
       {trailing}
     </>
   );
   const className = danger ? `${ITEM} !text-red-400` : ITEM;
   return to
     ? <Link data-menu-item to={to} onClick={onClick} className={className}>{content}</Link>
-    : <button data-menu-item type="button" onClick={onClick} className={className}>{content}</button>;
+    : <button data-menu-item type="button" onClick={onClick} disabled={!!unavailable} className={`${className} disabled:cursor-not-allowed disabled:opacity-60`}>{content}</button>;
 }

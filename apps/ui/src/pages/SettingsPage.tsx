@@ -451,7 +451,8 @@ export default function SettingsPage() {
     !isNodeSettingsRoute && { id: "https", label: "HTTPS" },
     { id: "access", label: t("tab.acl") },
     !isNodeSettingsRoute && { id: "vdm", label: "VDM" },
-    { id: "power", label: t("settings.power") },
+    // The power buttons act on the server that answers, not on a remote node.
+    (!isNodeSettingsRoute || nodes.some((node) => node.name === targetNodeName && node.isLocal)) && { id: "power", label: t("settings.power") },
   ].filter((entry): entry is { id: string; label: string } => !!entry);
   const requested = searchParams.get("section");
   const section = sections.some((entry) => entry.id === requested) ? requested! : "general";

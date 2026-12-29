@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { preview } from "vite";
+import { WebSocketServer } from "ws";
 import { install } from "./mock.mjs";
 
 const uiRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -42,7 +43,7 @@ const check = (name, passed, details = "") => {
 };
 const shot = (page, name) => (shotsDir ? page.screenshot({ path: path.join(shotsDir, `${name}.png`) }) : undefined);
 
-async function open(size, route, { lang = "FR", theme = "dark" } = {}) {
+async function open(size, route, { lang = "FR", theme = "dark", prepare } = {}) {
   const [width, height] = SIZES[size];
   const touch = size === "phone" || size === "tablet";
   const context = await browser.newContext({ viewport: { width, height }, isMobile: size === "phone", hasTouch: touch });
@@ -60,6 +61,7 @@ async function open(size, route, { lang = "FR", theme = "dark" } = {}) {
     if (request.method() !== "GET") page.sent.push(`${request.method()} ${url.pathname}${url.search}`);
   });
   await install(page);
+  await prepare?.(page);
   await page.goto(base + route);
   await page.locator("main").waitFor();
   await page.waitForTimeout(500);
@@ -129,6 +131,31 @@ const SCENARIOS = {
     check("select: Escape closes", !(await lists()));
   },
 
+  async longSelect() {
+    const page = await open("desktop", "/vms/create");
+    const count = await page.getByRole("combobox").count();
+    let long = 0;
+    for (let i = 0; i < count && long <= 12; i++) {
+      const field = page.getByRole("combobox").nth(i);
+      if (await field.isDisabled()) continue;
+      await field.click();
+      long = await page.getByRole("option").count();
+      if (long <= 12) await page.keyboard.press("Escape");
+    }
+    check("long select: found one", long > 12);
+    const list = page.getByRole("listbox");
+    await list.hover();
+    for (let i = 0; i < 4; i++) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(120);
+    }
+    const top = await list.evaluate((element) => element.scrollTop);
+    check("long select: the wheel scrolls it", top > 150, `scrollTop ${top}`);
+    await page.keyboard.press("Tab");
+    const at = await page.evaluate(() => !!document.activeElement?.closest("main"));
+    check("long select: Tab stays in the form", at);
+  },
+
   async selectInDialog() {
     const page = await open("phone", "/network");
     await page.getByRole("button", { name: /Créer un pont/ }).tap();
@@ -144,6 +171,15 @@ const SCENARIOS = {
   async escape() {
     const page = await open("desktop", "/network");
     await page.getByRole("button", { name: /Créer un pont/ }).click();
+    await dialog(page).getByRole("combobox").first().click();
+    await page.mouse.click(20, 450);
+    await page.waitForTimeout(150);
+    check("click beside a list: the dialog stays", (await dialog(page).count()) === 1 && !(await page.getByRole("listbox").count()));
+    await page.keyboard.press("Control+k");
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    check("Escape: closes the palette only", (await dialog(page).count()) === 1);
     await dialog(page).getByRole("combobox").first().click();
     await page.keyboard.press("Escape");
     await page.waitForTimeout(150);
@@ -175,6 +211,44 @@ const SCENARIOS = {
     await page.waitForTimeout(350);
     await shot(page, "phone-tasks");
     check("phone menu: no error", !page.errors.length, page.errors.join());
+  },
+
+  /** A tiny VNC server: the session must come back after a cut. */
+  async vnc() {
+    const sockets = [];
+    const vncServer = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    vncServer.on("connection", (socket) => {
+      sockets.push(socket);
+      let step = 0;
+      socket.send(Buffer.from("RFB 003.008\n"));
+      socket.on("message", () => {
+        step++;
+        if (step === 1) socket.send(Buffer.from([1, 1])); // one security type: none
+        else if (step === 2) socket.send(Buffer.from([0, 0, 0, 0]));
+        else if (step === 3) {
+          const init = Buffer.alloc(24 + 4);
+          init.writeUInt16BE(640, 0);
+          init.writeUInt16BE(480, 2);
+          Buffer.from([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0]).copy(init, 4);
+          init.writeUInt32BE(4, 20);
+          init.write("test", 24);
+          socket.send(init);
+        }
+      });
+    });
+    const prepare = (page) => page.route("**/vnc-ticket", (route) => route.fulfill({ json: { url: `ws://127.0.0.1:${vncServer.address().port}` } }));
+    const page = await open("desktop", "/vms/gitlab", { prepare });
+    const main = page.locator("main");
+    await main.getByRole("tab", { name: "Console", exact: true }).click();
+    await main.locator("canvas").first().waitFor();
+    await page.waitForTimeout(1_800);
+    const before = sockets.length;
+    sockets.at(-1).close();
+    await main.getByText("Connexion perdue, reconnexion…").waitFor({ timeout: 3_000 });
+    await page.waitForTimeout(2_500);
+    check("VNC: reconnects by itself after a cut", sockets.length === before + 1, `${before} then ${sockets.length} connections`);
+    check("VNC: no message left once back", !(await main.getByText(/Connexion perdue/).count()));
+    vncServer.close();
   },
 
   async detail() {

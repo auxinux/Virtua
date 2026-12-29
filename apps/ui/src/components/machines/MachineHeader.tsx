@@ -12,6 +12,8 @@ export interface HeaderAction {
   icon: React.ReactNode;
   onSelect: () => void;
   danger?: boolean;
+  /** Why it cannot be used now; the entry stays visible but off. */
+  unavailable?: string;
 }
 
 /** Top of a machine page: name, state, everyday buttons, and the rest in a menu. */
@@ -30,7 +32,7 @@ export function MachineHeader({ type, machineKey, back, label, state, sub, canLo
   const { t } = useTranslation();
   const { locked, lockEntry, lock, unlock, busy } = useResourceLock(type, machineKey);
   const actions = menu.filter((action): action is HeaderAction => !!action);
-  const item = (action: HeaderAction, close: () => void) => <MenuItem key={action.label} icon={action.icon} danger={action.danger} onClick={() => { close(); action.onSelect(); }}>{action.label}</MenuItem>;
+  const item = (action: HeaderAction, close: () => void) => <MenuItem key={action.label} icon={action.icon} danger={action.danger} unavailable={action.unavailable} onClick={() => { close(); action.onSelect(); }}>{action.label}</MenuItem>;
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-2">

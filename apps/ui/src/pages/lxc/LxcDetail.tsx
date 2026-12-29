@@ -836,7 +836,7 @@ export default function LxcDetail() {
         canLock={perms?.canAdmin}
         menu={[
           perms?.canModify && !locked && { label: t("action.rename"), icon: <Pencil className="h-4 w-4" />, onSelect: () => { setRenameName(ct.name); setRenameOpen(true); } },
-          perms?.canModify && !locked && ct.unprivileged === false && ct.state === "stopped" && { label: t("lxc.makeUnprivileged"), icon: <ShieldCheck className="h-4 w-4" />, onSelect: () => setUnprivOpen(true) },
+          perms?.canModify && !locked && ct.unprivileged === false && { label: t("lxc.makeUnprivileged"), unavailable: ct.state === "stopped" ? undefined : t("lxc.makeUnprivilegedRunning"), icon: <ShieldCheck className="h-4 w-4" />, onSelect: () => setUnprivOpen(true) },
           perms?.canDelete && !locked && { label: t("modal.deleteContainer"), icon: <Trash2 className="h-4 w-4" />, danger: true, onSelect: () => setDeleteOpen(true) },
         ]}
       >

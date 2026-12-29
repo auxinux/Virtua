@@ -1,4 +1,5 @@
-import React, { Suspense, lazy } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
 import { ProtectedLayout } from "./components/Layout/AppShell";
 import { LoadingSpinner } from "./components/ui/LoadingSpinner";
@@ -66,6 +67,23 @@ function SectionRoute({
   return <>{children}</>;
 }
 
+/**
+ * The rights are read once a minute: a machine just created or renamed is not
+ * in them yet. Ask again before refusing, and go on asking while refused.
+ */
+function AskAgain({ children }: { children: React.ReactNode }) {
+  const qc = useQueryClient();
+  const [asked, setAsked] = useState(false);
+  useEffect(() => {
+    let gone = false;
+    const ask = () => qc.refetchQueries({ queryKey: ["auth", "capabilities"] }).finally(() => { if (!gone) setAsked(true); });
+    void ask();
+    const timer = window.setInterval(ask, 5_000);
+    return () => { gone = true; window.clearInterval(timer); };
+  }, [qc]);
+  return asked ? <>{children}</> : <LoadingSpinner />;
+}
+
 function ResourceRoute({
   resourceType,
   paramName,
@@ -90,7 +108,7 @@ function ResourceRoute({
         : capabilities.resources.docker.some((entry) => entry.id === resourceName || entry.id.startsWith(resourceName) || resourceName.startsWith(entry.id));
 
   if (!allowed) {
-    return <AccessDenied message={tr("You do not have the required rights to access this resource.")} />;
+    return <AskAgain><AccessDenied message={tr("You do not have the required rights to access this resource.")} /></AskAgain>;
   }
   return <>{children}</>;
 }

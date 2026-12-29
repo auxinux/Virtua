@@ -171,7 +171,7 @@ export function Sidebar({ mode, collapsed = false, onToggleCollapsed, onClose }:
         </div>
       )}
 
-      {hasMachines && machineCount > FILTER_THRESHOLD && (
+      {hasMachines && (machineCount > FILTER_THRESHOLD || filter) && (
         <div className="relative px-2 pt-2">
           <Search className="pointer-events-none absolute left-4 top-1/2 mt-1 h-3.5 w-3.5 -translate-y-1/2 text-text-500" />
           <input value={filter} onChange={(event) => setFilter(event.target.value)} className="input !py-1.5 !pl-8 !text-xs" placeholder={t("nav.filterMachines")} aria-label={t("nav.filterMachines")} />

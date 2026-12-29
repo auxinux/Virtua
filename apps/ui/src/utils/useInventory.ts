@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DockerContainer, LxcContainer, QemuVm } from "@auxinux/shared";
 import { apiGet } from "../api/client";
 import { useAuth, type AuthCapabilities } from "./useAuth";
@@ -37,6 +37,22 @@ export function useInventory() {
   const vms = useQuery({ ...machineQueries.vms, enabled: !!sections?.vms });
   const lxc = useQuery({ ...machineQueries.lxc, enabled: !!sections?.lxc });
   const docker = useQuery({ ...machineQueries.docker, enabled: !!sections?.docker });
+
+  // The API lists a machine the rights read earlier do not have: it was just
+  // created, renamed or shared. Read them again, once per change.
+  const qc = useQueryClient();
+  const unknown = useMemo(() => {
+    const mine = assigned(capabilities);
+    if (!capabilities || mine.all) return "";
+    return [
+      ...(vms.data ?? []).filter((vm) => !mine.vms.has(vm.name)).map((vm) => vm.name),
+      ...(lxc.data ?? []).filter((ct) => !mine.lxc.has(ct.name)).map((ct) => ct.name),
+      ...(docker.data ?? []).filter((ct) => !mine.docker.some((id) => sameDockerId(id, ct.id))).map((ct) => ct.id),
+    ].join(" ");
+  }, [capabilities, vms.data, lxc.data, docker.data]);
+  useEffect(() => {
+    if (unknown) void qc.invalidateQueries({ queryKey: ["auth", "capabilities"] });
+  }, [qc, unknown]);
 
   return useMemo(() => {
     const mine = assigned(capabilities);
