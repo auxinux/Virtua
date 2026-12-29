@@ -118,6 +118,35 @@ check "kept by the next update" grep -qx 'net/ipv6/conf/eth0/accept_ra = 2' "$T/
 check "forwarding still set" grep -qx 'net.ipv6.conf.all.forwarding = 1' "$T/99.conf"
 new_case; ctl; check "IPv4-only host" test "$(wc -l < "$T/99.conf")" = 4
 
+echo "netguard (generated script)"
+stub logger <<<'#!/bin/bash'
+stub arping <<<$'#!/bin/bash\nexit 1'
+stub ping <<<$'#!/bin/bash\nexit 1'
+stub sleep <<<'#!/bin/bash'
+stub dhclient <<<$'#!/bin/bash\necho "dhclient $*" >> "$T/log"'
+stub ip <<<$'#!/bin/bash\necho "ip $*" >> "$T/log"'
+guard() {
+    sed -n "/<<GUARD\$/,/^GUARD\$/p" "$SRC" | sed "1d;\$d" > "$T/tpl"
+    ( uplink=eth0 gateway=192.0.2.1; eval "cat <<TPL_END
+$(cat "$T/tpl")
+TPL_END" ) > "$T/guard.sh"
+    mkdir -p "$T/ifd"
+    bash -n "$T/guard.sh" && NETGUARD_CFG_DIR="$T/ifd" PATH="$ROOT/bin:$PATH" bash "$T/guard.sh"
+}
+new_case; mkdir "$T/ifd"
+printf 'auto vmbr0\niface vmbr0 inet static\n    address 192.0.2.10/24\n    gateway 192.0.2.254\n' > "$T/ifd/auxinuxvirtual-bridge-vmbr0.cfg"
+guard
+up="$T/ifd/auxinuxvirtual-uplink-eth0.cfg"
+check "static host: persistent static stanza" grep -qx '    address 192.0.2.10/24' "$up"
+check "static host: gateway" grep -qx '    gateway 192.0.2.254' "$up"
+check "static host: address put back live" log_has "ip addr add 192.0.2.10/24 dev eth0"
+check "static host: no DHCP" log_lacks dhclient
+check "bridge file disabled" test ! -e "$T/ifd/auxinuxvirtual-bridge-vmbr0.cfg"
+new_case; mkdir "$T/ifd"; printf 'auto vmbr0\niface vmbr0 inet dhcp\n' > "$T/ifd/auxinuxvirtual-bridge-vmbr0.cfg"
+guard; up="$T/ifd/auxinuxvirtual-uplink-eth0.cfg"
+check "DHCP host: persistent DHCP stanza" grep -qx 'iface eth0 inet dhcp' "$up"
+check "DHCP host: lease requested" log_has "dhclient -4 -nw eth0"
+
 echo
 echo "${PASSED} passed, ${FAILED} failed"
 [[ "$FAILED" -eq 0 ]]
