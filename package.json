@@ -27,7 +27,8 @@
     "test:vdm": "npm test --workspace=apps/vdm",
     "check": "npm run build && npm test",
     "test:vdm-ui": "npm test --workspace=apps/vdm-ui",
-    "test:api": "npm test --workspace=apps/api"
+    "test:api": "npm test --workspace=apps/api",
+    "test:ui": "npm run test:browser --workspace=apps/ui --"
   },
   "allowScripts": {
     "argon2@0.43.1": true,

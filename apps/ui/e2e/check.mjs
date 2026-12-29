@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+/**
+ * Browser checks of the web interface against a fake API: no server, no root.
+ *
+ *   npm run build:ui && npm run test:ui            everything (about a minute)
+ *   npm run test:ui -- pages                       only the page/size sweep
+ *   npm run test:ui -- select,detail               only these scenarios
+ *   SHOTS=/some/dir npm run test:ui                also save screenshots
+ *
+ * Playwright comes from Desktop_client (cd Desktop_client && npm ci && npx
+ * playwright install chromium).
+ */
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import path from "node:path";
+import { preview } from "vite";
+import { install } from "./mock.mjs";
+
+const uiRoot = fileURLToPath(new URL("..", import.meta.url));
+const { chromium } = createRequire(path.join(uiRoot, "../../Desktop_client/package.json"))("@playwright/test");
+const shotsDir = process.env.SHOTS;
+if (shotsDir) fs.mkdirSync(shotsDir, { recursive: true });
+if (!fs.existsSync(path.join(uiRoot, "dist/index.html"))) throw new Error("Build the interface first: npm run build:ui");
+
+const server = await preview({ root: uiRoot, logLevel: "error", preview: { port: 0, host: "127.0.0.1", proxy: {} } });
+const base = `http://127.0.0.1:${server.httpServer.address().port}`;
+const browser = await chromium.launch();
+
+const SIZES = { desktop: [1440, 900], laptop: [1280, 720], tablet: [820, 1180], phone: [390, 844] };
+const PAGES = [
+  "/dashboard", "/host", "/host/shell", "/health", "/console", "/create", "/vms", "/vms/create", "/vms/quick-create", "/vms/disposable", "/vms/web01",
+  "/lxc", "/lxc/create", "/lxc/dns", "/docker", "/docker/create", "/docker/compose", "/docker/volumes", "/docker/0abcdef01234",
+  "/storage", "/storage/pools/local", "/storage/isos", "/storage/backups", "/templates", "/network", "/network/firewall",
+  "/users", "/users/2", "/audit", "/crashes", "/settings", "/account", "/desktop", "/about",
+];
+
+let failures = 0;
+const check = (name, passed, details = "") => {
+  if (!passed) failures++;
+  if (!passed || process.env.VERBOSE) console.log(passed ? "ok  " : "FAIL", name, passed ? "" : details);
+};
+const shot = (page, name) => (shotsDir ? page.screenshot({ path: path.join(shotsDir, `${name}.png`) }) : undefined);
+
+async function open(size, route, { lang = "FR", theme = "dark" } = {}) {
+  const [width, height] = SIZES[size];
+  const touch = size === "phone" || size === "tablet";
+  const context = await browser.newContext({ viewport: { width, height }, isMobile: size === "phone", hasTouch: touch });
+  await context.addInitScript(([l, t]) => {
+    localStorage.setItem("auxinux-lang", l);
+    localStorage.setItem("auxinux-theme", t);
+  }, [lang, theme]);
+  const page = await context.newPage();
+  page.setDefaultTimeout(12_000);
+  page.errors = [];
+  page.sent = [];
+  page.on("pageerror", (error) => page.errors.push(error.message));
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() !== "GET") page.sent.push(`${request.method()} ${url.pathname}${url.search}`);
+  });
+  await install(page);
+  await page.goto(base + route);
+  await page.locator("main").waitFor();
+  await page.waitForTimeout(500);
+  return page;
+}
+const crashed = (page) => page.getByText(/pu s'afficher|failed to display/).count();
+const dialog = (page) => page.locator("[data-modal]");
+
+/** One page at one size: it displays, and nothing sticks out sideways. */
+async function look(size, route, options) {
+  const page = await open(size, route, options);
+  const overflow = await page.evaluate(() => {
+    const main = document.querySelector("main");
+    return Math.max(document.documentElement.scrollWidth - innerWidth, main.scrollWidth - main.clientWidth);
+  });
+  check(`${size} ${route}: displays`, !page.errors.length && !(await crashed(page)), page.errors.join(" | "));
+  check(`${size} ${route}: fits the width`, overflow <= 0, `${overflow}px too wide`);
+  await shot(page, `${size}${route.replace(/\W+/g, "_")}`);
+  await page.context().close();
+}
+const sweep = (size, options) => Object.fromEntries(PAGES.map((route) => [`pages-${size}${route}`, () => look(size, route, options)]));
+
+const SCENARIOS = {
+  ...sweep("desktop", { lang: "EN", theme: "light" }),
+  ...sweep("laptop"),
+  ...sweep("tablet"),
+  ...sweep("phone"),
+
+  async power() {
+    const page = await open("desktop", "/dashboard");
+    await page.getByRole("button", { name: /Arrêter gitlab/ }).click();
+    await page.waitForTimeout(300);
+    check("dashboard: Stop asks for a clean shutdown", page.sent.includes("POST /api/vms/gitlab/shutdown"), page.sent.join());
+    await page.getByRole("button", { name: /Démarrer wiki/ }).click();
+    await page.waitForTimeout(300);
+    check("dashboard: Start a container", page.sent.includes("POST /api/lxc/wiki/start"), page.sent.join());
+  },
+
+  async delete() {
+    const page = await open("desktop", "/vms");
+    await page.getByRole("button", { name: /Supprimer gitlab/ }).click();
+    const button = dialog(page).locator("button.btn-danger");
+    const input = dialog(page).locator("input.input");
+    check("delete: locked until the name is typed", await button.isDisabled());
+    await input.fill("gitla");
+    check("delete: still locked on a partial name", await button.isDisabled());
+    await input.fill("gitlab");
+    await dialog(page).locator("input[type=checkbox]").uncheck();
+    await button.click();
+    await page.waitForTimeout(400);
+    check("delete: disks kept when unticked", page.sent.includes("DELETE /api/vms/gitlab?deleteDisks=false"), page.sent.join());
+    check("delete: dialog closed", !(await dialog(page).count()));
+  },
+
+  async select() {
+    const page = await open("desktop", "/vms/create");
+    const select = page.getByRole("combobox").nth(1);
+    const lists = () => page.getByRole("listbox").count();
+    await select.click();
+    check("select: opens", (await lists()) === 1);
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(100);
+    check("select: Enter chooses and closes", !(await lists()) && !(await select.innerText()).includes("Linux"));
+    await select.click();
+    await page.keyboard.press("Escape");
+    check("select: Escape closes", !(await lists()));
+  },
+
+  async selectInDialog() {
+    const page = await open("phone", "/network");
+    await page.getByRole("button", { name: /Créer un pont/ }).tap();
+    await dialog(page).getByRole("combobox").first().tap();
+    await page.waitForTimeout(250);
+    await shot(page, "phone-select");
+    check("phone select: opens over the dialog", (await page.getByRole("listbox").count()) === 1);
+    await page.getByRole("option").nth(1).tap();
+    await page.waitForTimeout(200);
+    check("phone select: the dialog stays", !(await page.getByRole("listbox").count()) && (await dialog(page).count()) === 1);
+  },
+
+  async escape() {
+    const page = await open("desktop", "/network");
+    await page.getByRole("button", { name: /Créer un pont/ }).click();
+    await dialog(page).getByRole("combobox").first().click();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    check("Escape: closes the list only", (await dialog(page).count()) === 1 && !(await page.getByRole("listbox").count()));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    check("Escape: then the dialog", !(await dialog(page).count()));
+  },
+
+  async palette() {
+    const page = await open("desktop", "/dashboard");
+    await page.keyboard.press("Control+k");
+    await page.waitForTimeout(200);
+    await page.keyboard.type("gitl");
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(500);
+    check("palette: opens the machine", page.url().endsWith("/vms/gitlab"), page.url());
+  },
+
+  async drawer() {
+    const page = await open("phone", "/dashboard");
+    await page.getByRole("button", { name: "Menu", exact: true }).last().tap();
+    await page.waitForTimeout(350);
+    await page.getByRole("link", { name: "Pare-feu" }).tap();
+    await page.waitForTimeout(500);
+    check("phone menu: opens the page", page.url().endsWith("/network/firewall"), page.url());
+    await page.getByRole("button", { name: /Tâches/ }).last().tap();
+    await page.waitForTimeout(350);
+    await shot(page, "phone-tasks");
+    check("phone menu: no error", !page.errors.length, page.errors.join());
+  },
+
+  async detail() {
+    const page = await open("desktop", "/vms/gitlab");
+    await page.getByRole("button", { name: "Plus d'actions" }).click();
+    await page.getByText("Forcer l'arrêt").click();
+    await page.waitForTimeout(200);
+    check("force stop: asks first", !page.sent.some((call) => call.endsWith("/forceStop")));
+    await dialog(page).locator(".btn-danger").click();
+    await page.waitForTimeout(300);
+    check("force stop: sent once confirmed", page.sent.filter((call) => call.endsWith("/forceStop")).length === 1, page.sent.join());
+    for (const name of await page.locator("main").getByRole("tab").allInnerTexts()) {
+      await page.locator("main").getByRole("tab", { name, exact: true }).click();
+      await page.waitForTimeout(350);
+      check(`VM tab ${name}`, !page.errors.length && !(await crashed(page)), page.errors.join());
+    }
+  },
+};
+
+const wanted = process.argv[2]?.split(",");
+const queue = Object.keys(SCENARIOS).filter((name) => !wanted || wanted.some((w) => name === w || name.startsWith(`${w}-`)));
+if (!queue.length) throw new Error(`Unknown scenario. Known: pages, pages-phone, ${Object.keys(SCENARIOS).filter((n) => !n.startsWith("pages")).join(", ")}`);
+const total = queue.length;
+await Promise.all(Array.from({ length: 8 }, async () => {
+  for (let name; (name = queue.shift()); ) {
+    try {
+      await SCENARIOS[name]();
+    } catch (error) {
+      check(name, false, error.message.split("\n").slice(0, 3).join(" "));
+    }
+  }
+}));
+await browser.close();
+await server.close();
+console.log(failures ? `${failures} check(s) failed` : `All good (${total} pages and scenarios)`);
+process.exit(failures ? 1 : 0);

@@ -93,8 +93,8 @@ function Usage({ type, row, known, pending }: { type: ResourceType; row: Machine
   );
   return (
     <>
-      <td className="px-4 py-2.5">{line(row.cpu, usage?.cpu)}</td>
-      <td className="px-4 py-2.5">{line(row.memory, usage?.mem)}</td>
+      <td className="px-3 py-2.5 xl:px-4">{line(row.cpu, usage?.cpu)}</td>
+      <td className="px-3 py-2.5 xl:px-4">{line(row.memory, usage?.mem)}</td>
     </>
   );
 }
@@ -200,13 +200,13 @@ export function MachineList({ type, title, rows, isLoading, error, actions, empt
           <DataTable>
             <thead className="border-b border-surface-500">
               <tr className="text-left text-xs font-medium text-text-500">
-                <th className="px-4 py-2.5">{t("common.name")}</th>
-                <th className="px-4 py-2.5">{t("common.state")}</th>
-                <th className="px-4 py-2.5">{t("res.cpu")}</th>
-                <th className="px-4 py-2.5">{t("res.memory")}</th>
-                {extraColumns.map((column) => <th key={column} className="px-4 py-2.5">{column}</th>)}
-                {isAdmin && <th className="px-4 py-2.5">{t("common.owner")}</th>}
-                <th className="px-4 py-2.5 text-right"><span className="sr-only">{t("common.actions")}</span></th>
+                <th className="px-3 py-2.5 xl:px-4">{t("common.name")}</th>
+                <th className="px-3 py-2.5 xl:px-4">{t("common.state")}</th>
+                <th className="px-3 py-2.5 xl:px-4">{t("res.cpu")}</th>
+                <th className="px-3 py-2.5 xl:px-4">{t("res.memory")}</th>
+                {extraColumns.map((column) => <th key={column} className="px-3 py-2.5 xl:px-4">{column}</th>)}
+                {isAdmin && <th className="px-3 py-2.5 xl:px-4">{t("common.owner")}</th>}
+                <th className="px-3 py-2.5 xl:px-4 text-right"><span className="sr-only">{t("common.actions")}</span></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-surface-600">
@@ -214,20 +214,20 @@ export function MachineList({ type, title, rows, isLoading, error, actions, empt
                 const href = `${PAGE[type]}/${encodeURIComponent(row.key)}`;
                 return (
                   <tr key={row.key} className="transition-colors hover:bg-surface-600/30">
-                    <td className="px-4 py-2.5">
+                    <td className="px-3 py-2.5 xl:px-4">
                       <Link to={href} className="font-medium text-text-100 [overflow-wrap:anywhere] hover:text-accent-blue-light hover:underline">{row.label}</Link>
                       {row.badge}
                       {row.sub && <div className="max-w-[18rem] truncate font-mono text-2xs text-text-500" title={row.sub}>{row.sub}</div>}
                     </td>
-                    <td className="px-4 py-2.5"><StatusBadge state={row.state} /></td>
+                    <td className="px-3 py-2.5 xl:px-4"><StatusBadge state={row.state} /></td>
                     <Usage type={type} row={row} known={usage.find(type, row.key)} pending={usage.pending} />
-                    {extraColumns.map((column, index) => <td key={column} className="px-4 py-2.5 font-mono text-xs text-text-300">{row.extra?.[index] || <span className="text-text-500">—</span>}</td>)}
+                    {extraColumns.map((column, index) => <td key={column} className="px-3 py-2.5 xl:px-4 font-mono text-xs text-text-300">{row.extra?.[index] || <span className="text-text-500">—</span>}</td>)}
                     {isAdmin && (
-                      <td className="px-4 py-2.5 text-xs text-text-500">
+                      <td className="px-3 py-2.5 xl:px-4 text-xs text-text-500">
                         {row.userId != null ? <span className="rounded border border-accent-blue/30 bg-accent-blue/20 px-1.5 py-0.5 text-accent-blue-light">#{row.userId}</span> : t("msg.unassigned")}
                       </td>
                     )}
-                    <td className="px-4 py-1.5">
+                    <td className="px-3 py-1.5 xl:px-4">
                       <div className="flex items-center justify-end">
                         {buttons(row)}
                         <Link to={href} className="icon-btn" title={t("common.details")} aria-label={`${t("common.details")} ${row.label}`}><ChevronRight className="h-4 w-4" /></Link>

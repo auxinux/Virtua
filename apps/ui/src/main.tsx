@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import "./fonts/fonts.css";
 import "./index.css";
 import App from "./App";
 import { initializeI18n } from "./i18n";

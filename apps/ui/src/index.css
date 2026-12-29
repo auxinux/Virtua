@@ -288,7 +288,8 @@
 
   /* ── Tables: scroll in their own box, cards on a phone ── */
   .data-table-scroll {
-    @apply w-full overflow-x-auto;
+    /* relative: visually hidden texts in the cells must scroll with the table. */
+    @apply relative w-full overflow-x-auto;
   }
   @media (max-width: 639px) {
     .data-table, .data-table > tbody {
