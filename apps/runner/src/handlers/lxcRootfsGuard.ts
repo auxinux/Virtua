@@ -68,7 +68,7 @@ function isInside(parent: string, child: string): boolean {
 }
 
 /** Where chown/chmod would really land: realpath of the deepest existing ancestor plus the rest. */
-async function physicalPath(target: string): Promise<string> {
+export async function physicalPath(target: string): Promise<string> {
   let existing = path.resolve(target);
   const rest: string[] = [];
   for (;;) {
