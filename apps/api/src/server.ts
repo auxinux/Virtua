@@ -740,7 +740,8 @@ function getResourceNodeName(resourceType: "vm" | "lxc" | "docker", resourceName
 
 function getResourceNode(resourceType: "vm" | "lxc" | "docker", resourceName: string) {
   const nodeName = getResourceNodeName(resourceType, resourceName);
-  return listDatacenterNodes().find((node) => node.name === nodeName) ?? listDatacenterNodes().find((node) => node.isLocal);
+  const nodes = listDatacenterNodes();
+  return nodes.find((node) => node.name === nodeName) ?? nodes.find((node) => node.isLocal);
 }
 
 function rememberDiscoveredResourceNode(resourceType: "vm" | "lxc" | "docker", resourceName: string, nodeName: string) {
@@ -1114,20 +1115,19 @@ function enabledResourceNodes(): DatacenterNode[] {
   return out;
 }
 
-function requireInternalNodeToken(req: FastifyRequest) {
+function hasValidNodeToken(req: FastifyRequest): boolean {
   const token = `${req.headers["x-auxinux-node-token"] ?? ""}`.trim();
+  if (!token) return false;
   const expected = getLocalNodeAuthToken();
-  if (!token || !expected) {
-    throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
-  }
+  if (!expected) return false;
   // Use timing-safe comparison to prevent timing-based token leakage
   const tokenBuf = Buffer.from(token);
   const expectedBuf = Buffer.from(expected);
-  const valid = tokenBuf.length === expectedBuf.length &&
-    timingSafeEqual(tokenBuf, expectedBuf);
-  if (!valid) {
-    throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
-  }
+  return tokenBuf.length === expectedBuf.length && timingSafeEqual(tokenBuf, expectedBuf);
+}
+
+function requireInternalNodeToken(req: FastifyRequest) {
+  if (!hasValidNodeToken(req)) throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
 }
 
 async function fetchRemoteNode<T>(node: DatacenterNode, pathName: string, init?: RequestInit): Promise<T> {
@@ -1226,7 +1226,8 @@ async function findResourceNodeName(resourceType: "vm" | "lxc" | "docker", resou
 
 async function getResourceNodeAsync(resourceType: "vm" | "lxc" | "docker", resourceName: string) {
   const nodeName = await findResourceNodeName(resourceType, resourceName);
-  return listDatacenterNodes().find((node) => node.name === nodeName) ?? listDatacenterNodes().find((node) => node.isLocal);
+  const nodes = listDatacenterNodes();
+  return nodes.find((node) => node.name === nodeName) ?? nodes.find((node) => node.isLocal);
 }
 
 app.setErrorHandler((error, req, reply) => {
@@ -1240,7 +1241,8 @@ app.setErrorHandler((error, req, reply) => {
   // session — VDM must see the REAL failure reason (rclone log tail, mount
   // error…) to log it and heal, otherwise every 5xx surfaces as a masked
   // "Internal error (ID: …)" in the VDM logs and the root cause is invisible.
-  const isInternalNodeCall = `${req.headers["x-auxinux-node-token"] ?? ""}`.trim().length > 0;
+  // The token is checked: anyone can send the header.
+  const isInternalNodeCall = hasValidNodeToken(req);
 
   // 4xx errors carry intentional user-facing feedback (validation, auth,
   // permission denied) — pass them through verbatim. Only 5xx errors are
@@ -2064,6 +2066,13 @@ async function buildDatacenterSummary(): Promise<DatacenterSummary> {
     resources,
     storages,
   };
+}
+
+/** Content-Disposition for any file name: a header with "é" or a line break in it made the download fail. */
+function attachmentHeader(filename: string): string {
+  const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const suffix = ascii === filename ? "" : `; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
+  return `attachment; filename="${ascii}"${suffix}`;
 }
 
 function getClientIp(req: FastifyRequest): string {
@@ -3198,7 +3207,7 @@ app.get("/api/templates/:id/download", async (req, reply) => {
     const filename = path.basename(row.filename).replace(/"/g, "");
     reply.header("Content-Type", "application/octet-stream");
     reply.header("Content-Length", String(stat.size));
-    reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+    reply.header("Content-Disposition", attachmentHeader(filename));
     return reply.send(fs.createReadStream(filePath));
   }
 
@@ -3222,7 +3231,7 @@ app.get("/api/templates/:id/download", async (req, reply) => {
   });
 
   reply.header("Content-Type", "application/gzip");
-  reply.header("Content-Disposition", `attachment; filename="${bundleName}"`);
+  reply.header("Content-Disposition", attachmentHeader(bundleName));
   return reply.send(tar.stdout);
 });
 
@@ -3778,6 +3787,7 @@ function lockBlocksMutation(method: string, rest: string[]): boolean {
     if (!sub) return false;
     if (LOCK_BLOCKED_POST.has(sub)) return true;
     if (sub === "snapshot" && rest[2] === "rollback") return true; // /snapshot/:snap/rollback
+    if (sub === "disposable") return rest[1] !== "keep"; // discard deletes the VM, reset its disk, convert turns it into a base
     return false;                                              // action/power, snapshot create, clone, backup, console…
   }
   return false;
@@ -3828,7 +3838,9 @@ app.addHook("preHandler", async (req, reply) => {
 app.get("/api/locks", async (req, reply) => {
   requireAuth(req, reply);
   const rows = db.prepare("SELECT * FROM resource_locks ORDER BY created_at DESC").all() as ResourceLockRow[];
-  return rows.map(mapLockRow);
+  return rows
+    .filter((row) => hasResourcePermission(req.session.userId!, req.session.role!, row.resource_type as ResourceAclType, row.resource_name, "view"))
+    .map(mapLockRow);
 });
 
 app.post("/api/locks/:type/:name", async (req, reply) => {
@@ -3868,6 +3880,16 @@ interface BackupRow {
   format: string;
   created_by: number | null;
   created_at: string;
+  /** Set once the machine was deleted: its owner then, -1 when it had none. */
+  former_owner_id: number | null;
+}
+
+/**
+ * Backups are found by machine name, and a deleted machine frees its name: a
+ * user creating a machine under it must not receive the former one's backups.
+ */
+function backupBelongsToFormerMachine(row: BackupRow, req: FastifyRequest): boolean {
+  return req.session.role !== "ADMIN" && row.former_owner_id !== null && row.former_owner_id !== req.session.userId;
 }
 
 interface BackupApiEntry {
@@ -5738,7 +5760,7 @@ app.get("/api/settings/ssh/key/download", async (req, reply) => {
   securityLog(db, { userId: req.session.userId!, username: req.session.username, ip: getClientIp(req), action: "settings.ssh.key.download", result: "success" });
   return reply
     .header("Content-Type", "application/octet-stream")
-    .header("Content-Disposition", `attachment; filename="${key.filename}"`)
+    .header("Content-Disposition", attachmentHeader(key.filename))
     .send(key.privateKey);
 });
 
@@ -5923,7 +5945,7 @@ app.get("/api/internal/storage/pools/:name/content/download", async (req, reply)
   const stat = await fs.promises.stat(item.path);
   reply.header("Content-Type", "application/octet-stream");
   reply.header("Content-Length", stat.size);
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(item.path)}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(item.path)));
   return reply.send(fs.createReadStream(item.path));
 });
 
@@ -5987,7 +6009,8 @@ app.get("/api/internal/storage/isos", async (req, reply) => {
   requireInternalNodeToken(req);
   // Return ALL managed files (ISO, LXC templates, docker images, VM disks) so
   // VDM can manage them uniformly. The `type` field lets the UI group/filter.
-  return listManagedFiles();
+  const admins = adminUserIds();
+  return (await listManagedFiles()).map((entry) => (entry.ownerId ? { ...entry, ownerIsAdmin: admins.has(entry.ownerId) } : entry));
 });
 
 // Stream a managed ISO file (cross-node copy / VDM download).
@@ -5999,7 +6022,7 @@ app.get("/api/internal/storage/isos/:filename/download", async (req, reply) => {
   const stat = await fs.promises.stat(resolvedPath);
   reply.header("Content-Type", "application/octet-stream");
   reply.header("Content-Length", stat.size);
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(resolvedPath)}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(resolvedPath)));
   return reply.send(fs.createReadStream(resolvedPath));
 });
 
@@ -7229,7 +7252,7 @@ app.get("/api/nodes/:name/system/info", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/services", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7237,7 +7260,7 @@ app.get("/api/nodes/:name/system/services", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/lxc-rootfs-audit", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7247,7 +7270,7 @@ app.get("/api/nodes/:name/system/lxc-rootfs-audit", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/system/updates", async (req, reply) => {
-  requireUiSection(req, "datacenter");
+  requireUiSection(req, "health");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7301,6 +7324,13 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
+  // The create wizards of every user read this list; where a share is mounted
+  // from, and its options, are for those who manage storage.
+  const forUser = <T extends object>(pools: T[]): T[] => {
+    if (checkPermission(db, req.session.userId!, req.session.role!, "allow_storage_manage").ok) return pools;
+    return pools.map((pool) => Object.fromEntries(Object.entries(pool)
+      .filter(([key]) => !["mount_source", "mountSource", "mount_options", "mountOptions"].includes(key))) as T);
+  };
   if (node.isLocal) {
     ensureBuiltinStoragePools();
     const pools = db.prepare("SELECT * FROM storage_pools WHERE enabled = 1").all() as Array<{
@@ -7315,7 +7345,7 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
       fstype: string | null;
       mount_options: string | null;
     }>;
-    return Promise.all(pools.map(async (pool) => {
+    return forUser(await Promise.all(pools.map(async (pool) => {
       try {
         const df = await callRunner<{ totalBytes: number; usedBytes: number; freeBytes: number }>("storage_pool_df", { path: pool.path });
         return {
@@ -7338,9 +7368,9 @@ app.get("/api/nodes/:name/storage/pools", async (req, reply) => {
           mountOptions: pool.mount_options ?? undefined,
         };
       }
-    }));
+    })));
   }
-  return fetchRemoteNode(node, "/api/internal/storage/pools");
+  return forUser(await fetchRemoteNode<object[]>(node, "/api/internal/storage/pools"));
 });
 
 app.get("/api/nodes/:name/storage/pools/:poolName", async (req, reply) => {
@@ -7398,7 +7428,7 @@ app.get("/api/nodes/:name/storage/pools/:poolName/content/download", async (req,
     const { item } = await resolvePoolContentItem(poolName, itemPath);
     if (item.synthetic) return reply.status(400).send({ error: "Synthetic entries cannot be downloaded" });
     reply.header("Content-Type", "application/octet-stream");
-    reply.header("Content-Disposition", `attachment; filename="${path.basename(item.name).replace(/"/g, "")}"`);
+    reply.header("Content-Disposition", attachmentHeader(path.basename(item.name)));
     return reply.send(fs.createReadStream(item.path));
   }
   return reply.status(501).send({ error: "Remote pool download is not available yet through the primary node" });
@@ -7420,6 +7450,35 @@ app.post("/api/nodes/:name/storage/pools/:poolName/content/delete", async (req, 
     body: JSON.stringify(req.body ?? {}),
   });
 });
+
+interface RemoteLibraryEntry {
+  filename: string;
+  displayName?: string;
+  type: string;
+  sizeBytes: number;
+  ownerId?: number;
+  ownerUsername?: string;
+  isPublic: boolean;
+  storagePool?: string;
+  createdAt?: string | null;
+  /** False for the upload of a regular user of that node; absent before 0.8.21. */
+  ownerIsAdmin?: boolean;
+}
+
+/** User ids of another node mean nothing here: only its own flag says that a file is somebody's private upload. */
+function isPrivateRemoteFile(entry: RemoteLibraryEntry): boolean {
+  return entry.ownerIsAdmin === false && !entry.isPublic;
+}
+
+/** assertLibraryMediaUsable() for a machine created on another node: the library is that node's. */
+async function assertRemoteMediaUsable(actor: { role: string }, node: DatacenterNode, files: Array<string | undefined>) {
+  const wanted = files.filter((file): file is string => !!file).map((file) => path.basename(file));
+  if (actor.role === "ADMIN" || node.isLocal || wanted.length === 0) return;
+  const library = await fetchRemoteNode<RemoteLibraryEntry[]>(node, "/api/internal/storage/isos");
+  if (library.some((entry) => wanted.includes(entry.filename) && isPrivateRemoteFile(entry))) {
+    throw Object.assign(new Error("This file is private to another user"), { statusCode: 403 });
+  }
+}
 
 app.get("/api/nodes/:name/storage/isos", async (req, reply) => {
   requireAuth(req, reply);
@@ -7461,16 +7520,15 @@ app.get("/api/nodes/:name/storage/isos", async (req, reply) => {
   const sharedPoolNames = new Set(listDatacenterStoragePoolRows().map((row) => row.name));
   // ISO + floppy install media (the create wizard filters by type).
   const isInstallMedia = (entry: { type?: string }) => entry.type === "iso" || entry.type === "floppy";
-  const localSharedIsos: ManagedIsoEntry[] = (await listManagedFiles())
+  // Same visibility as GET /api/storage/isos.
+  const localIsos = visibleManagedFiles(req.session.userId!, req.session.role!, await listManagedFiles())
     .filter(isInstallMedia)
-    .map((entry) => toManagedIsoEntry(entry))
-    .filter((entry) => !!entry.storagePool && sharedPoolNames.has(entry.storagePool));
-  if (node.isLocal) {
-    return (await listManagedFiles())
-      .filter(isInstallMedia)
-      .map((entry) => toManagedIsoEntry(entry));
-  }
-  const remote = (await fetchRemoteNode<ManagedIsoEntry[]>(node, "/api/internal/storage/isos")).filter(isInstallMedia);
+    .map((entry) => toManagedIsoEntry(entry));
+  if (node.isLocal) return localIsos;
+  const localSharedIsos = localIsos.filter((entry) => !!entry.storagePool && sharedPoolNames.has(entry.storagePool));
+  const remote = (await fetchRemoteNode<RemoteLibraryEntry[]>(node, "/api/internal/storage/isos"))
+    .filter((entry) => isInstallMedia(entry) && (req.session.role === "ADMIN" || !isPrivateRemoteFile(entry)))
+    .map(toManagedIsoEntry);
   const merged = new Map<string, ManagedIsoEntry>();
   for (const entry of [...remote, ...localSharedIsos]) {
     merged.set(`${entry.type}:${entry.storagePool ?? "local"}:${entry.filename}`, entry);
@@ -7501,7 +7559,7 @@ app.get("/api/nodes/:name/lxc/templates", async (req, reply) => {
 });
 
 app.get("/api/nodes/:name/docker/images", async (req, reply) => {
-  requireAuth(req, reply);
+  requireUiSection(req, "docker");
   const { name } = req.params as { name: string };
   const node = listDatacenterNodes().find((entry) => entry.name === name);
   if (!node) return reply.status(404).send({ error: "Node not found" });
@@ -7796,6 +7854,7 @@ app.post("/api/vms", async (req, reply) => {
   if (parsed.data.isoFile) assertManagedFileUsable(req, parsed.data.isoFile, "iso");
   if (parsed.data.floppyFile) assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
   if (parsed.data.existingPath) await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, parsed.data.existingPath);
+  await assertRemoteMediaUsable({ role: req.session.role! }, targetNode, [parsed.data.isoFile, parsed.data.floppyFile]);
   await assertGuestNameFree("vm", parsed.data.name, targetNode.name);
 
   const ip = getClientIp(req);
@@ -9548,7 +9607,8 @@ app.delete("/api/lxc/templates/cache", async (req, reply) => {
 });
 
 app.delete("/api/lxc/templates/cache/:dist/:release", async (req, reply) => {
-  requireUiSection(req, "isoLibrary");
+  // The cache is shared: same right as emptying it.
+  requireAdmin(req, reply);
   const { dist, release } = req.params as { dist: string; release: string };
   return callRunner("lxc_cache_delete_entry", { dist, release });
 });
@@ -9849,8 +9909,8 @@ app.get("/api/docker/images", async (req, reply) => {
 
 app.post("/api/docker/images/pull", async (req, reply) => {
   requireUiSection(req, "isoLibrary");
-  const { image } = req.body as { image: string };
-  if (!image) return reply.status(400).send({ error: "Image is required" });
+  const { image } = (req.body ?? {}) as { image?: unknown };
+  if (typeof image !== "string" || !image.trim() || image.length > 512) return reply.status(400).send({ error: "Image is required" });
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
     kind: "docker-pull",
     action: "docker.image.pull",
@@ -10272,7 +10332,7 @@ app.get("/api/storage/pools/:name/content/download", async (req, reply) => {
   if (item.synthetic) return reply.status(400).send({ error: "Synthetic entries cannot be downloaded" });
 
   reply.header("Content-Type", "application/octet-stream");
-  reply.header("Content-Disposition", `attachment; filename="${path.basename(item.name).replace(/"/g, "")}"`);
+  reply.header("Content-Disposition", attachmentHeader(path.basename(item.name)));
   return reply.send(fs.createReadStream(item.path));
 });
 
@@ -11518,7 +11578,9 @@ app.get("/api/backups", async (req, reply) => {
   if (resourceType && resourceName && (resourceType === "vm" || resourceType === "lxc")) {
     requireResourcePermission(req, resourceType, resourceName, "view");
   }
-  const localRows = listLocalBackupRows(resourceType, resourceName).map((row) => mapBackupRow(row, getLocalNodeName()));
+  const localRows = listLocalBackupRows(resourceType, resourceName)
+    .filter((row) => !backupBelongsToFormerMachine(row, req))
+    .map((row) => mapBackupRow(row, getLocalNodeName()));
   const remoteRows = await Promise.all(
     listDatacenterNodes()
       .filter((node) => !node.isLocal && node.enabled)
@@ -11574,17 +11636,27 @@ app.post("/api/backups/upload", async (req, reply) => {
     detail: filename,
   });
 
-  fs.mkdirSync(backupDir, { recursive: true });
+  await fs.promises.mkdir(backupDir, { recursive: true });
   const destPath = path.join(backupDir, filename);
+  const tempPath = `${destPath}.part-${randomUUID()}`;
   const totalBytes = Number((data.fields.size as { value?: string } | undefined)?.value ?? 0) || undefined;
 
   try {
     updateTask(task.id, { status: "running", progressPercent: 5, bytesTotal: totalBytes });
-    // Stream directly to destination (local or NAS) — no local temp copy
-    const stream = fs.createWriteStream(destPath);
+    // Uploading "web.tar.gz" twice replaced the first backup, and a failed
+    // second upload deleted it.
+    const taken = await fs.promises.lstat(destPath).then(() => true, () => false);
+    if (taken) {
+      data.file.resume();
+      throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
+    }
+    const stream = fs.createWriteStream(tempPath, { flags: "wx" });
     let written = 0;
+    let reportedAt = 0;
     data.file.on("data", (chunk: Buffer) => {
       written += chunk.length;
+      if (Date.now() - reportedAt < 1000) return;
+      reportedAt = Date.now();
       const percent = totalBytes ? Math.min(95, Math.max(5, Math.round((written / totalBytes) * 100))) : 50;
       updateTask(task.id, {
         progressPercent: percent,
@@ -11593,13 +11665,13 @@ app.post("/api/backups/upload", async (req, reply) => {
         detail: filename,
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      data.file.pipe(stream);
-      stream.on("finish", resolve);
-      stream.on("error", reject);
-      data.file.on("error", reject);
+    await pipeline(data.file, stream);
+    // link() fails when the name was taken meanwhile; some shares have no hard links.
+    await fs.promises.link(tempPath, destPath).then(() => fs.promises.unlink(tempPath), async (error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") throw Object.assign(new Error("A backup with this file name already exists in this storage pool"), { statusCode: 409 });
+      await fs.promises.rename(tempPath, destPath);
     });
-    const stat = fs.statSync(destPath);
+    const stat = await fs.promises.stat(destPath);
     const result = db.prepare(`
       INSERT INTO backups (resource_type, resource_name, filename, storage_pool, size_bytes, format, created_by)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -11616,7 +11688,7 @@ app.post("/api/backups/upload", async (req, reply) => {
     if (completed) writeTaskAudit(completed, ip);
     return { ...sanitizeTask(completed ?? task), backupId: result.lastInsertRowid, filename, sizeBytes: stat.size, format };
   } catch (error) {
-    await fs.promises.unlink(destPath).catch(() => {});
+    await fs.promises.unlink(tempPath).catch(() => {});
     const message = error instanceof Error ? error.message : "Backup upload failed";
     updateTask(task.id, {
       status: "failed",
@@ -11626,7 +11698,7 @@ app.post("/api/backups/upload", async (req, reply) => {
     });
     const failed = getTaskRecord(task.id);
     if (failed) writeTaskAudit(failed, ip);
-    return reply.status(500).send(sanitizeTask(failed ?? task));
+    return reply.status((error as { statusCode?: number }).statusCode ?? 500).send(sanitizeTask(failed ?? task));
   }
 });
 
@@ -11645,6 +11717,7 @@ app.delete("/api/backups/:id", async (req, reply) => {
   const backupName = "resource_name" in backupRecord ? backupRecord.resource_name : backupRecord.resourceName;
   const backupFilename = backupRecord.filename;
   requireResourcePermission(req, backupType as ResourceAclType, backupName, "backup");
+  if (node.isLocal && backupBelongsToFormerMachine(backup as BackupRow, req)) return reply.status(403).send({ error: "Forbidden" });
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
@@ -11708,6 +11781,7 @@ app.post("/api/backups/:id/restore", async (req, reply) => {
   const backupFilename = backupRecord.filename;
   const backupStoragePool = "storage_pool" in backupRecord ? backupRecord.storage_pool : backupRecord.storagePool;
   requireResourcePermission(req, backupType as ResourceAclType, backupName, "backup");
+  if (node.isLocal && backupBelongsToFormerMachine(backup as BackupRow, req)) return reply.status(403).send({ error: "Forbidden" });
 
   const parsedBody = RestoreBackupSchema.safeParse(req.body ?? {});
   if (!parsedBody.success) return reply.status(400).send({ error: parsedBody.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
@@ -13336,21 +13410,33 @@ async function renameDesktopResource(type: "vm" | "lxc" | "docker", node: string
   }
 
   // vm / lxc: the name IS the key — perform a real domain/container rename.
+  if (newName === oldKey) return oldKey;
+  await assertDesktopRule(() => assertGuestNameFree(type, newName, getLocalNodeName()));
   try { await callRunner(type === "vm" ? "qemu_rename" : "lxc_rename", { name: oldKey, newName }); }
   catch (e) { desktopErrFromRunner(e); }
 
-  if (type === "vm") db.prepare("UPDATE qemu_vms SET vm_name = ? WHERE vm_name = ?").run(newName, oldKey);
-  else db.prepare("UPDATE lxc_containers SET container_name = ? WHERE container_name = ?").run(newName, oldKey);
+  // The machine already has its new name: all of this or none of it. The runner
+  // accepted the name, so any row under it is left over from a former machine
+  // (it made the UPDATE fail halfway, and would have lent its rights).
+  db.transaction(() => {
+    if (type === "vm") db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(newName);
+    else db.prepare("DELETE FROM lxc_containers WHERE container_name = ?").run(newName);
+    for (const table of ["guest_crash_policy", "user_resource_acl", "resource_locks", "snapshots"]) {
+      db.prepare(`DELETE FROM ${table} WHERE resource_type = ? AND resource_name = ?`).run(type, newName);
+    }
+    if (type === "vm") db.prepare("UPDATE qemu_vms SET vm_name = ? WHERE vm_name = ?").run(newName, oldKey);
+    else db.prepare("UPDATE lxc_containers SET container_name = ? WHERE container_name = ?").run(newName, oldKey);
 
-  db.prepare("UPDATE guest_crash_policy SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE guest_crash_events SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE snapshots SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE backups SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE user_resource_acl SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
-  db.prepare("UPDATE firewall_rules SET linked_resource_name = ? WHERE linked_resource_type = ? AND linked_resource_name = ?").run(newName, type, oldKey);
-  // Keep the SAME opaque desktop handle valid: repoint it to the new name.
-  db.prepare("DELETE FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(type, node, newName);
-  db.prepare("UPDATE desktop_resource_handles SET resource_name = ? WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(newName, type, node, oldKey);
+    db.prepare("UPDATE guest_crash_policy SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE guest_crash_events SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE snapshots SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE backups SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE user_resource_acl SET resource_name = ? WHERE resource_type = ? AND resource_name = ?").run(newName, type, oldKey);
+    db.prepare("UPDATE firewall_rules SET linked_resource_name = ? WHERE linked_resource_type = ? AND linked_resource_name = ?").run(newName, type, oldKey);
+    // Keep the SAME opaque desktop handle valid: repoint it to the new name.
+    db.prepare("DELETE FROM desktop_resource_handles WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(type, node, newName);
+    db.prepare("UPDATE desktop_resource_handles SET resource_name = ? WHERE resource_type = ? AND node_name = ? AND resource_name = ?").run(newName, type, node, oldKey);
+  })();
   return newName;
 }
 function defaultStoragePoolName(): string {
@@ -13784,6 +13870,7 @@ registerDesktopApi({
       if (payload.isoFile) await assertDesktopRule(() => assertLibraryMediaUsable(ctx, payload.isoFile!, "iso"));
       const storageCheck = checkStorageQuota(db, ctx.userId, ctx.role, (payload.diskGb ?? 0) * 1024 ** 3);
       if (payload.diskGb && !storageCheck.ok) desktopErr(storageCheck.reason ?? "Storage quota exceeded", 403);
+      await assertDesktopRule(() => assertRemoteMediaUsable(ctx, targetNode, [payload.isoFile, payload.floppyFile]));
       await assertDesktopRule(() => assertGuestNameFree("vm", payload.name, targetNode.name));
       if (targetNode.isLocal) await callRunner("qemu_create", await prepareVmCreatePayload(payload), LONG_RUNNER_TIMEOUT_MS);
       else await fetchRemoteNode(targetNode, "/api/internal/vms", { method: "POST", body: JSON.stringify(payload) });
@@ -14019,6 +14106,7 @@ registerDesktopApi({
   },
   disposableAction: async (actor, res, action) => {
     requireLocalDesktopNode(res.node, "Disposable VMs");
+    if (action !== "keep" && isResourceLocked("vm", res.name)) desktopErr("Ressource verrouillée : déverrouillez-la avant de la modifier.", 423);
     const result = await runServiceForDesktop(() => disposableService.action(actor, res.name, action));
     if (action === "discard") {
       // Gone like a delete: drop the handle and mask it until the listing catches up.

@@ -64,7 +64,7 @@ const runner = net.createServer((socket) => {
 });
 
 let db: Database.Database;
-interface Client { id: number; request: (method: string, url: string, body?: unknown) => Promise<{ status: number; body: any }>; upload: (filename: string, type: string, content: string, storagePool?: string) => Promise<{ status: number; body: any }> }
+interface Client { id: number; request: (method: string, url: string, body?: unknown) => Promise<{ status: number; body: any }>; upload: (filename: string, type: string, content: string, storagePool?: string, route?: string) => Promise<{ status: number; body: any }> }
 let admin: Client;
 let alice: Client;
 let bob: Client;
@@ -96,12 +96,12 @@ async function login(username: string): Promise<Client> {
   return {
     id: (db.prepare("SELECT id FROM users WHERE username = ?").get(username) as { id: number }).id,
     request: json,
-    upload: (filename, type, content, storagePool) => {
+    upload: (filename, type, content, storagePool, route = "/api/storage/isos/upload") => {
       const form = new FormData();
       form.set("type", type);
       if (storagePool) form.set("storagePool", storagePool);
       form.set("file", new Blob([content]), filename);
-      return send("POST", "/api/storage/isos/upload", { "x-csrf-token": token }, form);
+      return send("POST", route, { "x-csrf-token": token }, form);
     },
   };
 }
@@ -160,7 +160,8 @@ beforeEach(() => {
   vms.clear();
   handlers.clear();
   calls.length = 0;
-  for (const table of ["qemu_vms", "lxc_containers", "docker_containers", "iso_files", "user_limits", "user_resource_acl", "templates"]) db.prepare(`DELETE FROM ${table}`).run();
+  for (const table of ["qemu_vms", "lxc_containers", "docker_containers", "iso_files", "user_limits", "user_resource_acl", "templates", "backups"]) db.prepare(`DELETE FROM ${table}`).run();
+  fs.rmSync(path.join(root, "isos"), { recursive: true, force: true });
   for (const file of fs.readdirSync(pool)) fs.rmSync(path.join(pool, file), { recursive: true, force: true });
 });
 
@@ -263,6 +264,69 @@ describe("creating a machine", () => {
     } finally {
       db.prepare("DELETE FROM datacenter_nodes WHERE name = 'node-b'").run();
     }
+  });
+});
+
+describe("what a freed or locked name gives access to", () => {
+  it("not the backups of the former machine", async () => {
+    limits(alice.id, { allow_vm_create: 1 });
+    addVm("web", bob.id);
+    const id = db.prepare("INSERT INTO backups (resource_type, resource_name, filename, storage_pool) VALUES ('vm', 'web', 'web.tar.gz', 'local')").run().lastInsertRowid;
+    const list = async (client: Client) => (await client.request("GET", "/api/backups?resourceType=vm&resourceName=web")).body as unknown[];
+    expect(await list(bob)).toHaveLength(1);
+    db.prepare("DELETE FROM qemu_vms WHERE vm_name = 'web'").run();
+    addVm("web", alice.id);
+    expect(await list(alice)).toEqual([]);
+    expect((await alice.request("DELETE", `/api/backups/test-node:${id}`)).status).toBe(403);
+    expect(await list(admin)).toHaveLength(1);
+  });
+
+  it("a locked disposable machine is not discarded", async () => {
+    addVm("sandbox", alice.id);
+    limits(alice.id, { allow_vm_delete: 1, allow_vm_modify: 1 });
+    expect((await alice.request("POST", "/api/locks/vm/sandbox", {})).status).toBe(200);
+    expect((await alice.request("POST", "/api/vms/sandbox/disposable/discard", {})).status).toBe(423);
+    expect((await alice.request("GET", "/api/locks")).body).toHaveLength(1);
+    expect((await bob.request("GET", "/api/locks")).body).toEqual([]);
+    db.prepare("DELETE FROM resource_locks").run();
+  });
+
+  it("renames a machine over leftover rows without half-applying it", async () => {
+    addVm("old", alice.id);
+    limits(alice.id, { allow_vm_modify: 1 });
+    db.prepare("INSERT INTO qemu_vms (vm_name, user_id) VALUES ('new', ?)").run(bob.id);
+    db.prepare("INSERT INTO user_resource_acl (user_id, resource_type, resource_name, can_view) VALUES (?, 'vm', 'new', 1), (?, 'vm', 'old', 1)").run(bob.id, bob.id);
+    const renamed = await alice.request("POST", "/api/vms/old/rename", { newName: "new" });
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+    expect(db.prepare("SELECT vm_name, user_id FROM qemu_vms").all()).toEqual([{ vm_name: "new", user_id: alice.id }]);
+    expect(db.prepare("SELECT resource_name FROM user_resource_acl").all()).toEqual([{ resource_name: "new" }]);
+  });
+});
+
+describe("media and storage of a node", () => {
+  it("shows a user neither private files nor how shares are mounted", async () => {
+    limits(alice.id, { allow_vm_create: 1 });
+    limits(bob.id, { allow_iso_upload: 1 });
+    await bob.upload("bob.iso", "iso", "x");
+    const names = async (client: Client) => ((await client.request("GET", "/api/nodes/test-node/storage/isos")).body as Array<{ filename: string }>).map((entry) => entry.filename);
+    expect(await names(alice)).toEqual([]);
+    expect(await names(bob)).toEqual(["bob.iso"]);
+    const pools = (await alice.request("GET", "/api/nodes/test-node/storage/pools")).body as Array<Record<string, unknown>>;
+    expect(pools[0]).toMatchObject({ name: "local" });
+    expect(pools[0]).not.toHaveProperty("mount_source");
+    expect((await alice.request("GET", "/api/nodes/test-node/system/services")).status).toBe(403);
+  });
+});
+
+describe("backup upload", () => {
+  it("keeps an existing backup of the same name", async () => {
+    fs.mkdirSync(path.join(pool, "backups"));
+    fs.writeFileSync(path.join(pool, "backups", "web.tar.gz"), "first");
+    const res = await admin.upload("web.tar.gz", "", "second", "local", "/api/backups/upload");
+    expect(res.status).toBe(409);
+    expect(fs.readFileSync(path.join(pool, "backups", "web.tar.gz"), "utf8")).toBe("first");
+    expect((await admin.upload("db.tar.gz", "", "backup", "local", "/api/backups/upload")).status).toBe(200);
+    expect(fs.readdirSync(path.join(pool, "backups")).sort()).toEqual(["db.tar.gz", "web.tar.gz"]);
   });
 });
 

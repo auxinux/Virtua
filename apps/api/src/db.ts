@@ -503,6 +503,30 @@ function migrate(db: Database.Database) {
   if (!lxcColumnNames.has("display_name")) {
     db.exec("ALTER TABLE lxc_containers ADD COLUMN display_name TEXT");
   }
+  // Backups are linked to a machine by name only. Once it is deleted, remember
+  // whose they were (-1: nobody's), or the next machine of that name gets them.
+  const backupColumns = db.prepare("PRAGMA table_info(backups)").all() as Array<{ name: string }>;
+  if (!backupColumns.some((column) => column.name === "former_owner_id")) {
+    db.exec("ALTER TABLE backups ADD COLUMN former_owner_id INTEGER");
+    for (const [type, table, column] of [["vm", "qemu_vms", "vm_name"], ["lxc", "lxc_containers", "container_name"]]) {
+      db.prepare(`
+        UPDATE backups SET former_owner_id = COALESCE(created_by, -1)
+        WHERE resource_type = ?
+          AND NOT EXISTS (SELECT 1 FROM ${table} g WHERE g.${column} = backups.resource_name)
+          AND NOT EXISTS (SELECT 1 FROM user_resource_acl a WHERE a.resource_type = backups.resource_type AND a.resource_name = backups.resource_name)
+      `).run(type);
+    }
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS backup_former_owner_vm AFTER DELETE ON qemu_vms BEGIN
+      UPDATE backups SET former_owner_id = COALESCE(OLD.user_id, -1)
+      WHERE resource_type = 'vm' AND resource_name = OLD.vm_name AND former_owner_id IS NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS backup_former_owner_lxc AFTER DELETE ON lxc_containers BEGIN
+      UPDATE backups SET former_owner_id = COALESCE(OLD.user_id, -1)
+      WHERE resource_type = 'lxc' AND resource_name = OLD.container_name AND former_owner_id IS NULL;
+    END;
+  `);
   // Data of a deleted or renamed container stays in <pool>/docker/<name>: keep
   // who it belonged to, so another user cannot take the free name and read it.
   // Triggers, because containers leave this table from several places.
