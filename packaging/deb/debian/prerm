@@ -10,6 +10,9 @@ set -e
 case "$1" in
   remove|deconfigure)
     if [ -d /run/systemd/system ]; then
+      # A provisioning still running (or waiting to retry) would reinstall and
+      # start the units again after the removal.
+      systemctl stop auxinux-virtua-setup.service 2>/dev/null || true
       systemctl stop auxinuxvirtual-api.service 2>/dev/null || true
       systemctl stop auxinuxvirtual-runner.service 2>/dev/null || true
       systemctl disable auxinux-virtua-setup.service >/dev/null 2>&1 || true

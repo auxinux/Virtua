@@ -4,6 +4,9 @@ Documentation=https://auxinux.ca
 # Run after the network is up; the unit itself waits for the dpkg/apt lock.
 After=network-online.target
 Wants=network-online.target
+# At most 6 automatic attempts per half-day (see Restart below).
+StartLimitIntervalSec=12h
+StartLimitBurst=6
 
 [Service]
 Type=oneshot
@@ -18,6 +21,13 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=auxinux-virtua-setup
 TimeoutStartSec=3600
+# Network or mirror down during the upgrade: the previous version keeps running,
+# so try again by itself instead of waiting for a reboot nobody will do. Exit 3
+# (the new version did not start and was rolled back) is not retried: each
+# attempt would interrupt the panel again for the same result.
+Restart=on-failure
+RestartSec=15min
+RestartPreventExitStatus=3
 
 [Install]
 WantedBy=multi-user.target
