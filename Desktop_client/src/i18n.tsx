@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from "react";
+import React, { createContext, useContext, useMemo, useState, ReactNode } from "react";
 
 export type Language = "fr" | "en";
 
@@ -93,6 +93,29 @@ const translations: Record<Language, Dictionary> = {
     "console.hide_details": "Replier les barres d'information",
     "console.enter_focus": "Mode console : replier toutes les barres",
     "console.exit_focus": "Quitter le mode console",
+    "screen.title": "écran virtuel",
+    "screen.connecting": "Connexion graphique…",
+    "screen.connected": "Console graphique connectée",
+    "screen.lost": "Console graphique déconnectée.",
+    "screen.reconnecting": "Reconnexion…",
+    "screen.reopen": "Reconnecter",
+    "screen.elsewhere": "Écran déconnecté (peut-être ouvert ailleurs) : il revient dès que vous utilisez cette fenêtre.",
+    "screen.security": "Mot de passe de la console refusé (VNC).",
+    "screen.vnc_instead": "SPICE indisponible, bascule sur VNC…",
+    "screen.failed": "Impossible d'ouvrir la console",
+    "screen.stopped": "La machine est arrêtée : son écran s'ouvrira à son démarrage.",
+    "screen.cad_failed": "Ctrl+Alt+Del impossible",
+    "screen.restarting": "Redémarrage demandé…",
+    "screen.restart_failed": "Redémarrage impossible",
+    "screen.sound": "Activer le son",
+    "screen.fullscreen": "Plein écran",
+    "screen.exit_fullscreen": "Quitter le plein écran",
+    "screen.hide_bar": "Masquer la barre",
+    "screen.pin_bar": "Épingler la barre",
+    "screen.text_opening": "Connexion à",
+    "screen.text_closed": "Déconnecté",
+    "screen.text_reopen": "Appuyez sur Entrée pour rouvrir.",
+    "screen.text_stopped": "La machine est arrêtée : le terminal s'ouvrira à son démarrage.",
 
     // Auth / Usage Mode
     "auth.connect": "Se connecter",
@@ -107,6 +130,44 @@ const translations: Record<Language, Dictionary> = {
     "mode.proxmox": "Proxmox VE",
     "mode.proxmox_desc": "Se connecter directement à un serveur Proxmox VE 9 : VM, conteneurs, consoles.",
     "mode.not_avail": "Non disponible sur cet appareil",
+
+    // Saved servers
+    "conn.saved": "Serveurs enregistrés",
+    "conn.this_computer": "Cet ordinateur",
+    "conn.open": "Ouvrir",
+    "conn.password_needed": "Mot de passe requis",
+    "conn.session_kept": "Connexion mémorisée",
+    "conn.last_used": "Utilisé",
+    "conn.rename": "Renommer",
+    "conn.forget": "Oublier ce serveur",
+    "conn.forget_ask": "Oublier ce serveur ? Sa session est fermée et sa carte retirée d'ici.",
+    "conn.save": "Enregistrer",
+    "conn.add": "Ajouter un serveur…",
+    "conn.add_proxmox": "Ajouter un serveur Proxmox VE…",
+    "conn.change_mode": "Changer de mode…",
+    "conn.change_mode_hint": "Votre session reste ouverte.",
+    "conn.switch": "Changer de serveur",
+    "conn.manage": "Un serveur s'ouvre d'un clic. « Oublier » ferme aussi sa session.",
+    "conn.sign_out": "Se déconnecter de ce serveur",
+    "conn.sign_out_title": "Se déconnecter de",
+    "conn.sign_out_desc": "Cet appareil est révoqué sur le serveur : il faudra entrer votre mot de passe pour revenir. Pour seulement passer en mode Local ou voir un autre serveur, utilisez «\u00a0Changer de mode\u00a0» : la session reste ouverte.",
+    "conn.sign_out_confirm": "Se déconnecter",
+    "conn.sign_out_offline": "Le serveur n'a pas répondu : la session est oubliée ici, mais révoquez aussi cet appareil depuis son interface web.",
+    "conn.connecting": "Connexion à",
+    "conn.starting": "Démarrage…",
+    "conn.unreachable": "Serveur injoignable",
+    "conn.unreachable_desc": "Votre session est conservée : elle reprendra dès que le serveur répondra.",
+    "conn.local_problem": "Mode local indisponible pour l'instant",
+    "conn.retry_in": "Nouvel essai dans",
+    "conn.retrying": "Nouvel essai…",
+    "conn.retry": "Réessayer",
+    "conn.stale": "Affichage du dernier état connu.",
+    "conn.back": "Retour au choix du mode",
+    "conn.reconnect_to": "Rouvrir la session sur",
+    "conn.other_server": "Autre serveur",
+    "conn.new_server": "Nouveau serveur",
+    "layout.to_local": "Passer en mode Local (la session reste ouverte)",
+    "layout.to_remote": "Revenir au serveur",
 
     // Resources / Inventory
     "res.inventory": "Inventaire",
@@ -213,6 +274,29 @@ const translations: Record<Language, Dictionary> = {
     "console.hide_details": "Fold the information bars",
     "console.enter_focus": "Console mode: fold every bar",
     "console.exit_focus": "Leave console mode",
+    "screen.title": "virtual screen",
+    "screen.connecting": "Opening the screen…",
+    "screen.connected": "Screen connected",
+    "screen.lost": "Screen disconnected.",
+    "screen.reconnecting": "Reconnecting…",
+    "screen.reopen": "Reconnect",
+    "screen.elsewhere": "Screen disconnected (maybe opened elsewhere): it comes back as soon as you use this window.",
+    "screen.security": "Console password refused (VNC).",
+    "screen.vnc_instead": "SPICE unavailable, using VNC…",
+    "screen.failed": "The console could not be opened",
+    "screen.stopped": "The machine is stopped: its screen opens when it starts.",
+    "screen.cad_failed": "Ctrl+Alt+Del failed",
+    "screen.restarting": "Restart requested…",
+    "screen.restart_failed": "Restart failed",
+    "screen.sound": "Enable sound",
+    "screen.fullscreen": "Full screen",
+    "screen.exit_fullscreen": "Exit full screen",
+    "screen.hide_bar": "Hide the bar",
+    "screen.pin_bar": "Pin the bar",
+    "screen.text_opening": "Connecting to",
+    "screen.text_closed": "Disconnected",
+    "screen.text_reopen": "Press Enter to reopen.",
+    "screen.text_stopped": "The machine is stopped: the terminal opens when it starts.",
 
     // Auth / Usage Mode
     "auth.connect": "Connect",
@@ -227,6 +311,44 @@ const translations: Record<Language, Dictionary> = {
     "mode.proxmox": "Proxmox VE",
     "mode.proxmox_desc": "Connect straight to a Proxmox VE 9 server: VMs, containers, consoles.",
     "mode.not_avail": "Not available on this device",
+
+    // Saved servers
+    "conn.saved": "Saved servers",
+    "conn.this_computer": "This computer",
+    "conn.open": "Open",
+    "conn.password_needed": "Password required",
+    "conn.session_kept": "Connection remembered",
+    "conn.last_used": "Used",
+    "conn.rename": "Rename",
+    "conn.forget": "Forget this server",
+    "conn.forget_ask": "Forget this server? Its session is closed and its card removed from here.",
+    "conn.save": "Save",
+    "conn.add": "Add a server…",
+    "conn.add_proxmox": "Add a Proxmox VE server…",
+    "conn.change_mode": "Change mode…",
+    "conn.change_mode_hint": "Your session stays open.",
+    "conn.switch": "Switch server",
+    "conn.manage": "A server opens in one click. “Forget” also closes its session.",
+    "conn.sign_out": "Sign out from this server",
+    "conn.sign_out_title": "Sign out from",
+    "conn.sign_out_desc": "This device is revoked on the server: you will need your password to come back. To just go to Local mode or see another server, use “Change mode”: the session stays open.",
+    "conn.sign_out_confirm": "Sign out",
+    "conn.sign_out_offline": "The server did not answer: the session is forgotten here, but also revoke this device from its web interface.",
+    "conn.connecting": "Connecting to",
+    "conn.starting": "Starting…",
+    "conn.unreachable": "Server unreachable",
+    "conn.unreachable_desc": "Your session is kept: it resumes as soon as the server answers.",
+    "conn.local_problem": "Local mode unavailable for now",
+    "conn.retry_in": "Next try in",
+    "conn.retrying": "Trying again…",
+    "conn.retry": "Retry",
+    "conn.stale": "Showing the last known state.",
+    "conn.back": "Back to mode selection",
+    "conn.reconnect_to": "Reopen the session on",
+    "conn.other_server": "Other server",
+    "conn.new_server": "New server",
+    "layout.to_local": "Go to Local mode (the session stays open)",
+    "layout.to_remote": "Back to the server",
 
     // Resources / Inventory
     "res.inventory": "Inventory",
@@ -262,17 +384,18 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     return navigator.language.startsWith("fr") ? "fr" : "en";
   });
 
-  const setLanguage = (lang: Language) => {
-    localStorage.setItem("virtua-lang", lang);
-    setLangState(lang);
-  };
-
-  const t = (key: string, fallback?: string) => {
-    return translations[language][key] || fallback || key;
-  };
+  // One value per language: `t` is a dependency of many memos.
+  const value = useMemo<LanguageContextType>(() => ({
+    language,
+    setLanguage: (lang) => {
+      localStorage.setItem("virtua-lang", lang);
+      setLangState(lang);
+    },
+    t: (key, fallback) => translations[language][key] || fallback || key,
+  }), [language]);
 
   return (
-    <LanguageContext.Provider value={{ language, setLanguage, t }}>
+    <LanguageContext.Provider value={value}>
       {children}
     </LanguageContext.Provider>
   );

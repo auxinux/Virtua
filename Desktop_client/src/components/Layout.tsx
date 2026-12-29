@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   Boxes,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   Server,
   Settings,
   TerminalSquare,
+  LayoutGrid,
   LogOut,
   Repeat2,
   PanelLeftClose,
@@ -24,6 +25,10 @@ import { NavLink, useLocation } from "react-router-dom";
 import { useConsolePrefs } from "@/consolePrefs";
 import type { ResourceKind, UsageMode, VirtuaConnection, VirtuaNode, VirtuaResource, VirtuaTask, VirtuaUser } from "@/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { ServerSwitcher } from "@/components/ServerSwitcher";
+import { ServerIssueBanner } from "@/components/ServerIssue";
+import type { SavedConnection } from "@/api/connections";
+import { useLastSync, type InventoryIssue } from "@/inventory";
 import { useLanguage } from "@/i18n";
 
 const cloudNavItems = [
@@ -66,12 +71,18 @@ const kindIcon: Record<ResourceKind, typeof Monitor> = {
   docker: Boxes,
 };
 
-function formatSyncTime(value: string | undefined, lang: string) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const locale = lang === "fr" ? "fr-CA" : "en-US";
-  return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(date);
+const syncFormats: Record<string, Intl.DateTimeFormat> = {
+  fr: new Intl.DateTimeFormat("fr-CA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+  en: new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+};
+
+/** The only part of the window that changes at every poll. */
+function SyncLabel({ prefix }: { prefix?: string }) {
+  const { t, language } = useLanguage();
+  const lastSync = useLastSync();
+  const time = lastSync ? `${t("layout.subtitle_local")} ${syncFormats[language].format(new Date(lastSync))}` : "";
+  const text = [prefix, time].filter(Boolean).join(" / ");
+  return text ? <p className="hidden shrink truncate text-xs text-virtua-muted md:block">{text}</p> : null;
 }
 
 function NavItem({ to, labelKey, icon: Icon, isCollapsed }: (typeof cloudNavItems)[number] & { isCollapsed: boolean }) {
@@ -98,7 +109,7 @@ function NavItem({ to, labelKey, icon: Icon, isCollapsed }: (typeof cloudNavItem
   );
 }
 
-function NodeTree({ nodes, resources }: { nodes: VirtuaNode[]; resources: VirtuaResource[] }) {
+const NodeTree = memo(function NodeTree({ nodes, resources }: { nodes: VirtuaNode[]; resources: VirtuaResource[] }) {
   return (
     <div className="space-y-2">
       {nodes.map((node) => {
@@ -131,7 +142,7 @@ function NodeTree({ nodes, resources }: { nodes: VirtuaNode[]; resources: Virtua
       })}
     </div>
   );
-}
+});
 
 const sidebarKey = "auxinux-virtua-desktop-sidebar";
 
@@ -142,10 +153,18 @@ export function Layout({
   resources,
   tasks,
   user,
-  onLogout,
+  saved,
+  issue,
+  usageMode,
+  allowLocal,
+  onRetry,
+  onSignOut,
+  switchTo,
   onSwitchMode,
-  loadError,
-  usageMode = "cloud",
+  onLocal,
+  onOpen,
+  onAdd,
+  onModes,
 }: {
   children: React.ReactNode;
   connection: VirtuaConnection | null;
@@ -153,10 +172,21 @@ export function Layout({
   resources: VirtuaResource[];
   tasks: VirtuaTask[];
   user: VirtuaUser | null;
-  onLogout: () => void;
-  onSwitchMode?: () => void;
-  loadError?: string | null;
-  usageMode?: UsageMode;
+  /** The saved server on screen; none for this computer. */
+  saved: SavedConnection | null;
+  issue: InventoryIssue | null;
+  usageMode: UsageMode;
+  allowLocal: boolean;
+  onRetry: () => void;
+  onSignOut: () => void;
+  /** Name of the mode the header button opens. */
+  switchTo: string;
+  /** This computer <-> the last server; nothing is signed out. */
+  onSwitchMode: () => void;
+  onLocal: () => void;
+  onOpen: (connection: SavedConnection) => void;
+  onAdd: () => void;
+  onModes: () => void;
 }) {
   // The sidebar folds by itself on narrow windows (a 1366 px laptop with the
   // console open) unless the user chose explicitly; that choice is kept.
@@ -190,21 +220,17 @@ export function Layout({
   const hideChrome = consolePrefs.focus && location.pathname.startsWith("/console/");
   const runningTasks = tasks.filter((task) => task.status === "running");
   const navItems = usageMode === "local" ? localNavItems : usageMode === "proxmox" ? proxmoxNavItems : cloudNavItems;
-  const syncLabel = connection?.lastSync ? `${t("layout.subtitle_local")} ${formatSyncTime(connection.lastSync, language)}` : "";
+  // A renamed server shows its name, the others their address.
   const headerTitle = usageMode === "local"
     ? t("layout.local_mode")
     : usageMode === "proxmox"
-      ? `${connection?.name ?? "Proxmox VE"} · ${connection?.endpoint ?? ""}`
-      : connection?.endpoint ?? t("layout.remote_mode");
-  const headerSubtitle = loadError
-    ? loadError
-    : usageMode === "local" || usageMode === "proxmox"
-      ? syncLabel
-      : `${t("layout.subtitle_remote")}${syncLabel ? ` / ${syncLabel}` : ""}`;
+      ? `${connection?.name ?? "Proxmox VE"} · ${connection?.endpoint ?? saved?.endpoint ?? ""}`
+      : saved?.label ?? connection?.endpoint ?? t("layout.remote_mode");
+  const switchTitle = usageMode === "local" ? t("layout.to_remote") : t("layout.to_local");
 
   return (
     <div className="flex h-screen min-h-0 bg-virtua-bg text-virtua-text">
-      <aside className={`${hideChrome ? "hidden" : "flex"} flex-col border-r border-virtua-border bg-virtua-sidebar transition-[width] duration-200 ${isSidebarCollapsed ? "w-14 min-w-[3.5rem]" : "w-60 min-w-[15rem]"}`}>
+      <aside className={`${hideChrome ? "hidden" : "flex"} flex-col border-r border-virtua-border bg-virtua-sidebar ${isSidebarCollapsed ? "w-14 min-w-[3.5rem]" : "w-60 min-w-[15rem]"}`}>
         <div className={`flex h-14 shrink-0 items-center ${isSidebarCollapsed ? "justify-center px-2" : "px-4"}`}>
           {isSidebarCollapsed ? (
              <img src="/brand/auxinux-virtua-mark.svg" alt="Virtua" className="h-8 w-8" draggable={false} onError={(e) => { e.currentTarget.style.display = 'none'; }} />
@@ -273,10 +299,10 @@ export function Layout({
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className={`${hideChrome ? "hidden" : "flex"} h-11 shrink-0 items-center gap-2 border-b border-virtua-border bg-virtua-panel/80 px-3 lg:gap-3 lg:px-4`}>
-          <div className="min-w-0 flex-1 flex items-baseline gap-3">
-            <p className="truncate text-sm font-medium">{headerTitle}</p>
-            {headerSubtitle ? <p className="text-xs text-virtua-muted hidden md:block">{headerSubtitle}</p> : null}
+        <header className={`${hideChrome ? "hidden" : "flex"} h-11 shrink-0 items-center gap-2 border-b border-virtua-border bg-virtua-panel px-3 lg:gap-3 lg:px-4`}>
+          <div className="min-w-0 flex-1 flex items-center gap-2">
+            <ServerSwitcher usageMode={usageMode} currentId={saved?.id ?? null} title={headerTitle} allowLocal={allowLocal} onLocal={onLocal} onOpen={onOpen} onAdd={onAdd} onModes={onModes} />
+            <SyncLabel prefix={usageMode === "cloud" ? connection?.endpoint : undefined} />
           </div>
           {runningTasks.length > 0 && (
             <div className="hidden items-center gap-2 rounded border border-virtua-border bg-virtua-shade/15 px-3 py-1.5 text-xs text-virtua-muted lg:flex">
@@ -303,20 +329,27 @@ export function Layout({
             </button>
           </div>
 
-          {onSwitchMode ? (
-            <button onClick={onSwitchMode} className="virtua-button !h-8 text-xs px-3 border-virtua-accentSoft text-virtua-accent" title="Changer Local/Cloud">
+          {allowLocal ? (
+            <button onClick={onSwitchMode} className="virtua-button !h-8 text-xs px-3 border-virtua-accentSoft text-virtua-accent" title={switchTitle}>
               <Repeat2 className="mr-1.5 h-3.5 w-3.5" />
-              {usageMode === "local" ? "Cloud" : usageMode === "proxmox" ? "Modes" : "Local"}
+              {switchTo}
             </button>
           ) : null}
           <div className="hidden items-center gap-2 rounded border border-virtua-border bg-virtua-shade/15 px-3 py-1.5 text-xs lg:flex">
             <span className="text-virtua-text font-medium">{user?.displayName ?? user?.username}</span>
             <span className="text-[10px] text-virtua-muted px-1.5 py-0.5 bg-virtua-shade/30 rounded">{user?.role}</span>
           </div>
-          <button onClick={onLogout} className="virtua-icon-button !h-8 !w-8" title={usageMode === "local" ? t("layout.back_choice") : t("layout.logout")}>
-            <LogOut className="h-4 w-4" />
-          </button>
+          {usageMode === "local" ? (
+            <button onClick={onModes} className="virtua-icon-button !h-8 !w-8" title={t("layout.back_choice")} aria-label={t("layout.back_choice")}>
+              <LayoutGrid className="h-4 w-4" />
+            </button>
+          ) : (
+            <button onClick={onSignOut} className="virtua-icon-button !h-8 !w-8" title={t("conn.sign_out")} aria-label={t("conn.sign_out")}>
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </header>
+        {issue ? <ServerIssueBanner issue={issue} onRetry={onRetry} /> : null}
 
         <main className={`min-h-0 flex-1 overflow-auto ${hideChrome ? "p-0" : "p-3 lg:p-4"}`}>{children}</main>
       </div>

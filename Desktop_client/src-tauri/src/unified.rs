@@ -461,22 +461,7 @@ fn secret_file(vm_id: &str) -> Result<PathBuf, String> {
 }
 
 fn write_secret_file(vm_id: &str, password: &str) -> Result<(), String> {
-    let path = secret_file(vm_id)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(password.as_bytes()).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::write_atomic(&secret_file(vm_id)?, password.as_bytes(), true)
 }
 
 /// Store the Windows password of a VM (quick create knows it already): the

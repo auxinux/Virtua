@@ -1,34 +1,63 @@
 import { ArrowLeft, ChevronDown, Eye, EyeOff } from "lucide-react";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { hostOf, type SavedConnection } from "@/api/connections";
+import { errorText } from "@/api/errors";
 import { isInsecureEndpoint, virtuaClient } from "@/api/virtuaClient";
+import { SavedConnections } from "@/components/SavedConnections";
+import { useLanguage } from "@/i18n";
 
 type AuthMode = "password" | "pairing";
 
+/**
+ * Sign in to a Virtua server: the saved ones first (one click when their
+ * session is remembered), then the form, filled in for a server that asks
+ * for its password again.
+ */
 export function AuthPage({
   onAuthenticated,
+  onOpen,
+  onForget,
   onBack,
+  target,
   initialError,
 }: {
-  onAuthenticated: () => Promise<void>;
+  onAuthenticated: (connectionId: string) => void;
+  onOpen: (connection: SavedConnection) => void;
+  onForget: (connection: SavedConnection) => void;
   onBack?: () => void;
+  /** The saved server to sign in to again. */
+  target: SavedConnection | null;
   initialError?: string | null;
 }) {
+  const { t } = useLanguage();
   const [mode, setMode] = useState<AuthMode>("password");
-  const [endpoint, setEndpoint] = useState(virtuaClient.getEndpoint());
+  const [endpoint, setEndpoint] = useState(target?.endpoint ?? "");
   const [deviceName, setDeviceName] = useState(virtuaClient.getDeviceName());
-  const [username, setUsername] = useState("admin");
+  const [username, setUsername] = useState(target ? target.username || "admin" : "admin");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [pairingCode, setPairingCode] = useState("");
   // No server yet: open the options so the address field is visible.
-  const [showOptions, setShowOptions] = useState(() => !virtuaClient.getEndpoint());
+  const [showOptions, setShowOptions] = useState(!target);
   const [error, setError] = useState<string | null>(null);
   const [dismissedInitialError, setDismissedInitialError] = useState(false);
   const [isSubmitting, setSubmitting] = useState(false);
+  const passwordRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     void virtuaClient.getDeviceNameAsync().then(setDeviceName);
   }, []);
+
+  // Another card: its address and account, only the password is missing.
+  useEffect(() => {
+    setEndpoint(target?.endpoint ?? "");
+    setUsername(target ? target.username || "admin" : "admin");
+    setPassword("");
+    setShowOptions(!target);
+    setError(null);
+    setDismissedInitialError(false);
+    if (target) passwordRef.current?.focus();
+  }, [target?.id]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -41,22 +70,21 @@ export function AuthPage({
     setError(null);
     setDismissedInitialError(true);
     try {
-      if (mode === "password") {
-        await virtuaClient.login(endpoint, username.trim(), password, deviceName.trim());
-      } else {
-        await virtuaClient.pair(endpoint, pairingCode.trim(), deviceName.trim());
-      }
-      await onAuthenticated();
+      const id = mode === "password"
+        ? await virtuaClient.login(endpoint, username.trim(), password, deviceName.trim())
+        : await virtuaClient.pair(endpoint, pairingCode.trim(), deviceName.trim());
+      onAuthenticated(id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Connexion impossible");
-    } finally {
+      setError(errorText(err, "Connexion impossible"));
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="grid min-h-screen place-items-center bg-virtua-bg p-6 text-virtua-text">
-      <form onSubmit={submit} className="w-full max-w-[25rem] rounded border border-virtua-border bg-virtua-panel p-5 shadow-panel">
+    <div className="grid h-screen overflow-y-auto bg-virtua-bg p-6 text-virtua-text">
+      <div className="m-auto grid w-full max-w-[25rem] gap-5">
+      <SavedConnections group="cloud" currentId={target?.id} onOpen={onOpen} onForget={onForget} />
+      <form onSubmit={submit} className="rounded border border-virtua-border bg-virtua-panel p-5 shadow-panel">
         <div className="mb-5 flex items-center justify-between gap-3">
           <img
             src="/brand/auxinux-virtua-logo.svg"
@@ -65,11 +93,15 @@ export function AuthPage({
             draggable={false}
           />
           {onBack ? (
-            <button type="button" onClick={onBack} className="virtua-icon-button shrink-0" title="Retour au choix Local/Cloud">
+            <button type="button" onClick={onBack} className="virtua-icon-button shrink-0" title={t("conn.back")}>
               <ArrowLeft className="h-4 w-4" />
             </button>
           ) : null}
         </div>
+
+        {target ? (
+          <p className="mb-4 text-sm"><span className="text-virtua-muted">{t("conn.reconnect_to")}</span> <span className="font-medium">{target.label}</span> {target.label === hostOf(target.endpoint) ? null : <span className="text-virtua-muted">({hostOf(target.endpoint)})</span>}</p>
+        ) : null}
 
         <div className="mb-4 grid grid-cols-2 gap-1 rounded bg-virtua-shade/20 p-1">
           <button
@@ -99,6 +131,7 @@ export function AuthPage({
                 <span className="text-xs font-medium text-virtua-muted">Mot de passe</span>
                 <div className="flex rounded border border-virtua-border bg-virtua-shade/20 focus-within:border-virtua-accent">
                   <input
+                    ref={passwordRef}
                     className="h-10 min-w-0 flex-1 bg-transparent px-3 text-sm text-virtua-text outline-none"
                     type={showPassword ? "text" : "password"}
                     value={password}
@@ -169,6 +202,7 @@ export function AuthPage({
           {isSubmitting ? "Connexion..." : "Connecter"}
         </button>
       </form>
+      </div>
     </div>
   );
 }

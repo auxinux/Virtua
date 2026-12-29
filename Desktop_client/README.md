@@ -13,7 +13,9 @@ et le choix est mémorisé.
 - **Cloud** : connexion par mot de passe ou pairing à un nœud Virtua
   (`https://hote:8441`) ou à un VDM (`http://hote:8440`), qui donne accès aux
   machines de tous ses nœuds. Ressources et consoles autorisées par le serveur.
-  Aucun moteur local requis.
+  Aucun moteur local requis. Les serveurs sont mémorisés : changer de mode ou
+  relancer l’application ne ferme pas la session ; « Se déconnecter de ce
+  serveur » la révoque.
 - **Local** : QEMU est vérifié avant d’ouvrir l’inventaire. L’assistant installe
   les composants manquants à la demande, avec les dialogues système nécessaires.
 - **Docker** : activation dans Configuration → Moteurs locaux. Réutilisation
@@ -100,11 +102,12 @@ Fermer la fenêtre ne demande pas l’arrêt des VM. Pour arrêter Debian et ses
 conteneurs, utiliser le bouton dédié dans Configuration.
 
 Le stockage natif des identifiants utilise Keychain, Windows Credential Manager
-ou le service de secrets Linux. Ne pas exécuter l’interface entière en root.
+ou le service de secrets Linux ; sans ce dernier, les jetons Virtua vont dans un
+fichier privé (0600) des données de l’application. Ne pas exécuter l’interface entière en root.
 Les installations Linux peuvent nécessiter une reconnexion de session pour
 activer les groupes `docker` et `incus-admin`.
 
-Voir [BUILD_DESKTOP.md](BUILD_DESKTOP.md), [les notes 0.3.7](docs/RELEASE-0.3.7.md),
+Voir [BUILD_DESKTOP.md](BUILD_DESKTOP.md), [les notes 0.8.0](docs/RELEASE-0.8.0.md), [0.3.7](docs/RELEASE-0.3.7.md),
 [0.3.6](docs/RELEASE-0.3.6.md),
 [0.3.5](docs/RELEASE-0.3.5.md), [0.3.4](docs/RELEASE-0.3.4.md),
 [0.3.3](docs/RELEASE-0.3.3.md),

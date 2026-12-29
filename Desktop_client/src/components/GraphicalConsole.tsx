@@ -1,5 +1,5 @@
-import RFB from "@novnc/novnc";
-import { SpiceMainConn, sendCtrlAltDel as spiceSendCtrlAltDel } from "spice-client";
+import type RFB from "@novnc/novnc";
+import type { SpiceMainConn } from "spice-client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EyeOff, Maximize2, MousePointer2, Pin, RotateCcw, Send, Volume2 } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
@@ -7,11 +7,17 @@ import { useEffect, useId, useRef, useState } from "react";
 import { localVirtua } from "@/api/localVirtua";
 import { setConsolePrefs, useConsolePrefs } from "@/consolePrefs";
 import { virtuaClient } from "@/api/virtuaClient";
-import { proxmoxClient } from "@/api/proxmoxClient";
-import { installSpiceAudioFallback, resumeSpiceAudio } from "./spiceAudioFallback";
-import type { ConsoleMode, DesktopConsoleTicketResponse, PowerAction, VirtuaResource } from "@/types";
+import { errorText } from "@/api/errors";
+import { useLanguage } from "@/i18n";
+import { Reconnection, fetchConsoleTicket, isStoppedState } from "./consoleSession";
+import type { DesktopConsoleTicketResponse, PowerAction, VirtuaResource } from "@/types";
 
-installSpiceAudioFallback();
+// Each protocol is fetched when a machine first needs it.
+const loadVnc = () => import("@novnc/novnc").then((m) => m.default);
+const loadSpice = () => Promise.all([import("spice-client"), import("./spiceAudioFallback")]).then(([spice, audio]) => {
+  audio.installSpiceAudioFallback();
+  return { ...spice, resumeSpiceAudio: audio.resumeSpiceAudio };
+});
 
 type RfbInstance = RFB & {
   viewOnly: boolean;
@@ -35,13 +41,6 @@ function stopSpice(conn: SpiceMainConn | null) {
   } catch {
     // Its DOM is already gone: nothing left to tear down.
   }
-}
-
-function fetchConsoleTicket(resource: VirtuaResource, mode: ConsoleMode): Promise<DesktopConsoleTicketResponse> {
-  if (resource.source === "proxmox") return proxmoxClient.getConsoleTicket(resource, mode);
-  return resource.source === "local"
-    ? localVirtua.getConsoleTicket(resource.id, mode)
-    : virtuaClient.getConsoleTicket(resource.id, mode);
 }
 
 function ConsoleButton({
@@ -79,6 +78,8 @@ function CloudGraphicalConsole({
   toolbarExtras?: ReactNode;
 }) {
   const { autoHideActions } = useConsolePrefs();
+  const { t } = useLanguage();
+  const stopped = isStoppedState(resource.state);
   const rawId = useId().replace(/[:]/g, "");
   const screenId = `virtua-console-screen-${rawId}`;
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -88,9 +89,11 @@ function CloudGraphicalConsole({
   const statusTimerRef = useRef<number | null>(null);
   const toolbarTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
-  const [status, setStatus] = useState("Connexion graphique...");
+  const [status, setStatus] = useState(t("screen.connecting"));
   const [statusVisible, setStatusVisible] = useState(true);
   const [isConnected, setConnected] = useState(false);
+  /** Lost for good, or refused: the button that tries again. */
+  const [canReopen, setCanReopen] = useState(false);
   const [protocol, setProtocol] = useState<"spice" | "vnc" | null>(null);
   const [audioAvailable, setAudioAvailable] = useState(false);
   const [audioPlaying, setAudioPlaying] = useState(false);
@@ -176,6 +179,10 @@ function CloudGraphicalConsole({
     let disposed = false;
     let resizeObserver: ResizeObserver | null = null;
     let fitObserver: MutationObserver | null = null;
+    // Each connection attempt has its number: what an earlier one still has
+    // to say (a socket that closes late) no longer counts.
+    let current = 0;
+    let waitsForFocus = false;
     const normalizedCanvases = new Set<HTMLCanvasElement>();
 
     const normalizePointer = (event: Event) => {
@@ -230,10 +237,36 @@ function CloudGraphicalConsole({
       resizeTimerRef.current = window.setTimeout(resizeSpiceGuest, 200);
     };
 
-    const mountVnc = (ticket: DesktopConsoleTicketResponse) => {
+    const reconnection = new Reconnection(() => void connect());
+
+    /** The screen went away on its own (network, server, VM restart). */
+    const lost = (attempt: number, reason: string, error?: unknown, exclusive = false) => {
+      if (disposed || attempt !== current) return;
+      current += 1;
+      setConnected(false);
+      // QEMU serves one SPICE client and drops the previous one. Taking the
+      // screen back from another computer waits until this one is used.
+      if (exclusive && !document.hasFocus()) {
+        waitsForFocus = true;
+        showStatus(t("screen.elsewhere"));
+        setCanReopen(true);
+        return;
+      }
+      const delay = reconnection.lost(error);
+      showStatus(delay === null ? reason : `${reason} ${t("screen.reconnecting")}`);
+      setCanReopen(delay === null);
+    };
+
+    const onFocus = () => {
+      if (!waitsForFocus) return;
+      waitsForFocus = false;
+      void connect();
+    };
+
+    const mountVnc = (Rfb: typeof RFB, ticket: DesktopConsoleTicketResponse, attempt: number) => {
       if (!containerRef.current) return;
       // Proxmox's VNC asks for the vncticket as password.
-      const rfb = new RFB(containerRef.current, ticket.url, {
+      const rfb = new Rfb(containerRef.current, ticket.url, {
         wsProtocols: ["binary"],
         ...(ticket.password ? { credentials: { password: ticket.password } } : {}),
       }) as RfbInstance;
@@ -245,48 +278,57 @@ function CloudGraphicalConsole({
       rfb.qualityLevel = 7;
       rfb.compressionLevel = 2;
       rfb.addEventListener("connect", () => {
+        if (disposed || attempt !== current) return;
+        reconnection.opened();
         setProtocol("vnc");
         setConnected(true);
-        showStatus("Console graphique connectee", 1200);
+        setCanReopen(false);
+        showStatus(t("screen.connected"), 1200);
         rfb.focus({ preventScroll: true });
       });
-      rfb.addEventListener("disconnect", () => {
-        setConnected(false);
-        showStatus("Console graphique deconnectee");
-      });
+      rfb.addEventListener("disconnect", () => lost(attempt, t("screen.lost")));
       rfb.addEventListener("securityfailure", () => {
-        showStatus("Echec securite VNC");
+        if (disposed || attempt !== current) return;
+        // The same password would be refused again.
+        current += 1;
+        setConnected(false);
+        showStatus(t("screen.security"));
+        setCanReopen(true);
       });
       rfbRef.current = rfb;
     };
 
-    const mountSpice = (ticket: DesktopConsoleTicketResponse) => {
+    const mountSpice = (spice: Awaited<ReturnType<typeof loadSpice>>, ticket: DesktopConsoleTicketResponse, attempt: number) => {
       // A SPICE ticket only proves the server issued one. If the session itself
       // never comes up (SPICE disabled on the VM, proxy refusing the protocol),
       // fall back to VNC instead of leaving a dead screen.
       let spiceEverConnected = false;
-      const conn = new SpiceMainConn({
+      let failed = false;
+      const conn = new spice.SpiceMainConn({
         uri: ticket.url,
         password: ticket.password ?? "",
         screen_id: screenId,
         scale_view: true,
         onsuccess: () => {
-          if (disposed) return;
+          if (disposed || attempt !== current) return;
           spiceEverConnected = true;
+          reconnection.opened();
           setProtocol("spice");
           setConnected(true);
-          showStatus("Console graphique connectee", 1200);
+          setCanReopen(false);
+          showStatus(t("screen.connected"), 1200);
           scheduleSpiceResize();
         },
         onerror: (error: Error) => {
-          if (disposed) return;
-          setConnected(false);
+          if (disposed || failed || attempt !== current) return;
+          failed = true;
           if (!spiceEverConnected) {
-            showStatus("SPICE indisponible, bascule sur VNC...");
-            void fallbackToVnc();
+            setConnected(false);
+            showStatus(t("screen.vnc_instead"));
+            void fallbackToVnc(attempt);
             return;
           }
-          showStatus(error?.message || "Console graphique deconnectee");
+          lost(attempt, t("screen.lost"), error, true);
         },
       });
       spiceRef.current = conn;
@@ -300,61 +342,71 @@ function CloudGraphicalConsole({
       }
     };
 
-    const fallbackToVnc = async () => {
-      stopSpice(spiceRef.current);
-      spiceRef.current = null;
+    /** Take the previous screen down, connection and DOM. */
+    const clearScreen = () => {
       resizeObserver?.disconnect();
       resizeObserver = null;
       fitObserver?.disconnect();
       fitObserver = null;
-      if (disposed || !containerRef.current) return;
-      containerRef.current.innerHTML = "";
-      try {
-        const ticket = await fetchConsoleTicket(resource, "graphical");
-        if (disposed || !containerRef.current) return;
-        mountVnc(ticket);
-      } catch (error) {
-        if (disposed) return;
-        showStatus(error instanceof Error ? error.message : "Impossible d'ouvrir la console graphique");
-      }
-    };
-
-    const connect = async () => {
-      if (disposed || !containerRef.current) return;
       disconnectConsole();
       // Neither library guarantees it tears down its own DOM nodes on
       // disconnect — clear the container so a protocol switch (e.g. SPICE
       // becoming available after a VM restart) never leaves stale canvases.
-      containerRef.current.innerHTML = "";
-      showStatus("Connexion graphique...");
-      setStatusVisible(true);
+      if (containerRef.current) containerRef.current.innerHTML = "";
+    };
+
+    const openVnc = async (attempt: number) => {
+      try {
+        const [Rfb, ticket] = await Promise.all([loadVnc(), fetchConsoleTicket(resource, "graphical")]);
+        if (disposed || attempt !== current || !containerRef.current) return;
+        mountVnc(Rfb, ticket, attempt);
+      } catch (error) {
+        lost(attempt, errorText(error, t("screen.failed")), error);
+      }
+    };
+
+    const fallbackToVnc = async (attempt: number) => {
+      clearScreen();
+      await openVnc(attempt);
+    };
+
+    const connect = async () => {
+      if (disposed || !containerRef.current) return;
+      const attempt = ++current;
+      reconnection.cancel();
+      clearScreen();
+      setCanReopen(false);
+      showStatus(t("screen.connecting"));
 
       // SPICE first (needed for qxl / audio); silent fallback to VNC if the
       // server hasn't enabled SPICE for this VM yet. Proxmox serves SPICE
       // through its own proxy, not a websocket: VNC straight away.
       if (resource.source !== "proxmox") try {
-        const ticket = await fetchConsoleTicket(resource, "spice");
-        if (disposed || !containerRef.current) return;
-        mountSpice(ticket);
+        const [spice, ticket] = await Promise.all([loadSpice(), fetchConsoleTicket(resource, "spice")]);
+        if (disposed || attempt !== current || !containerRef.current) return;
+        mountSpice(spice, ticket, attempt);
         return;
       } catch {
         // fall through to VNC
+        if (disposed || attempt !== current) return;
       }
-
-      try {
-        const ticket = await fetchConsoleTicket(resource, "graphical");
-        if (disposed || !containerRef.current) return;
-        mountVnc(ticket);
-      } catch (error) {
-        if (disposed) return;
-        showStatus(error instanceof Error ? error.message : "Impossible d'ouvrir la console graphique");
-      }
+      await openVnc(attempt);
     };
 
+    if (stopped) {
+      clearScreen();
+      setCanReopen(false);
+      showStatus(t("screen.stopped"));
+      return;
+    }
+
+    window.addEventListener("focus", onFocus);
     void connect();
 
     return () => {
       disposed = true;
+      reconnection.cancel();
+      window.removeEventListener("focus", onFocus);
       if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
       if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
       fitObserver?.disconnect();
@@ -368,7 +420,7 @@ function CloudGraphicalConsole({
       disconnectConsole();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resource.id, resource.state, connectionNonce]);
+  }, [resource.id, stopped, connectionNonce]);
 
   useEffect(() => {
     const syncFullscreenState = () => {
@@ -416,14 +468,15 @@ function CloudGraphicalConsole({
 
   const sendCtrlAltDel = () => {
     try {
-      if (protocol === "spice" && spiceRef.current) {
-        spiceSendCtrlAltDel(spiceRef.current);
+      const conn = spiceRef.current;
+      if (protocol === "spice" && conn) {
+        void loadSpice().then((spice) => spice.sendCtrlAltDel(conn));
       } else {
         rfbRef.current?.sendCtrlAltDel();
         rfbRef.current?.focus({ preventScroll: true });
       }
     } catch {
-      showStatus("Ctrl+Alt+Del impossible", 1800);
+      showStatus(t("screen.cad_failed"), 1800);
     }
   };
 
@@ -440,20 +493,21 @@ function CloudGraphicalConsole({
       }
       return;
     }
-    setAudioPlaying(await resumeSpiceAudio(screenId).catch(() => false));
+    setAudioPlaying(await loadSpice().then((spice) => spice.resumeSpiceAudio(screenId)).catch(() => false));
   };
 
   const restartResource = async () => {
     setRestarting(true);
     disconnectConsole();
-    showStatus("Redemarrage demande...");
+    showStatus(t("screen.restarting"));
     try {
       await runResourceAction(resource.id, "restart");
       await onChanged?.();
-      showStatus("Reconnexion console...");
+      showStatus(t("screen.connecting"));
       setConnectionNonce((current) => current + 1);
     } catch (error) {
-      showStatus(error instanceof Error ? error.message : "Redemarrage impossible");
+      showStatus(errorText(error, t("screen.restart_failed")));
+      setCanReopen(true);
     } finally {
       setRestarting(false);
     }
@@ -586,23 +640,23 @@ function CloudGraphicalConsole({
       <div
         onMouseEnter={autoHideActions ? revealToolbar : undefined}
         onMouseLeave={concealToolbarSoon}
-        className={`flex flex-wrap items-center justify-between gap-2 border-b border-virtua-border bg-black/75 px-3 py-2 transition duration-150 ${
-          isFullscreen || autoHideActions ? "absolute left-0 right-0 top-0 z-20 backdrop-blur-sm" : ""
+        className={`flex flex-wrap items-center justify-between gap-2 border-b border-virtua-border bg-black/75 px-3 py-2 transition-[transform,opacity] duration-150 ${
+          isFullscreen || autoHideActions ? "absolute left-0 right-0 top-0 z-20" : ""
         } ${(isFullscreen || autoHideActions) && !isToolbarVisible ? "pointer-events-none -translate-y-full opacity-0" : "translate-y-0 opacity-100"}`}
       >
         <div className="flex items-center gap-2 text-xs text-virtua-muted">
-          <span className="h-2 w-2 rounded-full bg-virtua-green" />
-          <span>{resource.name} / ecran virtuel{protocol ? ` (${protocol === "spice" ? "SPICE" : "VNC"})` : ""}</span>
+          <span className={`h-2 w-2 rounded-full ${isConnected ? "bg-virtua-green" : "bg-virtua-muted"}`} />
+          <span>{resource.name} / {t("screen.title")}{protocol ? ` (${protocol === "spice" ? "SPICE" : "VNC"})` : ""}</span>
         </div>
         <div className="flex flex-wrap gap-2">
           {protocol === "spice" && audioAvailable && !audioPlaying && (
-            <ConsoleButton label="Activer le son" icon={Volume2} onClick={() => void enableAudio()} />
+            <ConsoleButton label={t("screen.sound")} icon={Volume2} onClick={() => void enableAudio()} />
           )}
           <ConsoleButton label="Ctrl+Alt+Del" icon={Send} disabled={!isConnected} onClick={sendCtrlAltDel} />
-          <ConsoleButton label="Redemarrer" icon={RotateCcw} disabled={!resource.permissions.canPower || isRestarting} onClick={() => void restartResource()} />
-          <ConsoleButton label={isFullscreen ? "Quitter plein ecran" : "Plein ecran"} icon={Maximize2} onClick={() => void toggleFullscreen()} />
+          <ConsoleButton label={t("console.restart")} icon={RotateCcw} disabled={!resource.permissions.canPower || isRestarting} onClick={() => void restartResource()} />
+          <ConsoleButton label={isFullscreen ? t("screen.exit_fullscreen") : t("screen.fullscreen")} icon={Maximize2} onClick={() => void toggleFullscreen()} />
           <ConsoleButton
-            label={autoHideActions ? "Epingler la barre" : "Masquer la barre"}
+            label={autoHideActions ? t("screen.pin_bar") : t("screen.hide_bar")}
             icon={autoHideActions ? Pin : EyeOff}
             onClick={() => setConsolePrefs({ autoHideActions: !autoHideActions })}
           />
@@ -617,8 +671,13 @@ function CloudGraphicalConsole({
       <div className={`relative min-h-0 flex-1 bg-black ${isFullscreen ? "h-screen" : ""}`}>
         <div ref={containerRef} id={screenId} className="h-full w-full" />
         {statusVisible && (
-          <div className="absolute left-3 top-3 rounded bg-black/70 px-2 py-1 text-xs text-white">
+          <div role="status" className="absolute left-3 top-3 flex items-center gap-2 rounded bg-black/70 px-2 py-1 text-xs text-white">
             {status}
+            {canReopen ? (
+              <button type="button" className="rounded border border-white/40 px-2 py-0.5 hover:bg-white/15" onClick={() => setConnectionNonce((nonce) => nonce + 1)}>
+                {t("screen.reopen")}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

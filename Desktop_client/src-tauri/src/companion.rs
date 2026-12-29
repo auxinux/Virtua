@@ -33,19 +33,7 @@ pub fn load() -> Result<Option<Companion>, String> {
 }
 fn save(vm: &Companion) -> Result<(), String> {
     let path = state_path()?;
-    let temp = path.with_extension("tmp");
-    fs::write(
-        &temp,
-        serde_json::to_vec_pretty(vm).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    // Windows rename cannot overwrite. Retain the old file until new content is fully written.
-    if cfg!(windows) && path.exists() {
-        fs::copy(&temp, &path).map_err(|e| e.to_string())?;
-        fs::remove_file(temp).map_err(|e| e.to_string())
-    } else {
-        fs::rename(temp, path).map_err(|e| e.to_string())
-    }
+    crate::write_atomic(&path, &serde_json::to_vec_pretty(vm).map_err(|e| e.to_string())?, true)
 }
 fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
@@ -349,6 +337,9 @@ fn prepare_inner(report: &dyn Fn(&str)) -> Result<(), String> {
             ));
         }
         vm.pid = Some(child.id());
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         save(&vm)?;
     }
     report(

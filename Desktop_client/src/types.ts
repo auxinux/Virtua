@@ -26,7 +26,6 @@ export interface VirtuaConnection {
   endpoint: string;
   status: "connected" | "connecting" | "offline";
   username: string;
-  lastSync: string;
   /** "vdm" when the endpoint is a Datacenter Manager rather than a single node. */
   manager?: "virtua" | "vdm";
   role?: VirtuaRole;
@@ -123,6 +122,8 @@ export interface VirtuaTask {
   createdAt: string;
   /** "server" for operations Virtua runs itself, "device" for this client's. */
   source?: "server" | "device";
+  /** Device history: the saved connection the action was sent to. */
+  connection?: string;
 }
 
 export interface DesktopDeviceInfo {

@@ -9,6 +9,7 @@ import { localVirtua } from "@/api/localVirtua";
 import { MetricBar } from "@/components/MetricBar";
 import { StatusBadge } from "@/components/StatusBadge";
 import type { LocalSnapshot, LocalStorageFile, ResourceKind, VirtuaResource, VirtuaUser } from "@/types";
+import { errorText } from "../api/errors";
 
 const icons: Record<ResourceKind, typeof Monitor> = {
   vm: Monitor,
@@ -288,7 +289,7 @@ export function ResourceDetailPage({
       await onChanged?.();
       setEditing(false);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Modification impossible";
+      const message = errorText(err, "Modification impossible");
       setError(message.includes("Renaming an existing resource is not supported")
         ? "Virtua serveur ne supporte pas encore le renommage reel de cette ressource"
         : message);
@@ -306,7 +307,7 @@ export function ResourceDetailPage({
       await onChanged?.();
       navigate("/inventory");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Suppression impossible");
+      setError(errorText(err, "Suppression impossible"));
     } finally {
       setDeleting(false);
       setShowDeleteConfirm(false);
@@ -329,7 +330,7 @@ export function ResourceDetailPage({
         setForm((current) => ({ ...current, [field]: selected }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Selection ISO impossible");
+      setError(errorText(err, "Selection ISO impossible"));
     }
   };
 
@@ -342,7 +343,7 @@ export function ResourceDetailPage({
       const inventory = await localVirtua.storageInventory().catch(() => null);
       if (inventory) setLocalIsoFiles(inventory.iso);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Telechargement des pilotes impossible");
+      setError(errorText(err, "Telechargement des pilotes impossible"));
     } finally {
       setDownloadingDrivers(false);
     }
@@ -365,7 +366,7 @@ export function ResourceDetailPage({
       await refreshSnapshots();
       await onChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Snapshot impossible");
+      setError(errorText(err, "Snapshot impossible"));
     } finally {
       setSnapshotPending(null);
     }
@@ -379,7 +380,7 @@ export function ResourceDetailPage({
       await deleteSnapshot(resource.id, snapshotId);
       await refreshSnapshots();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Suppression snapshot impossible");
+      setError(errorText(err, "Suppression snapshot impossible"));
     } finally {
       setSnapshotPending(null);
     }
@@ -396,7 +397,7 @@ export function ResourceDetailPage({
       await refreshSnapshots();
       await onChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Rollback snapshot impossible");
+      setError(errorText(err, "Rollback snapshot impossible"));
     } finally {
       setSnapshotPending(null);
     }

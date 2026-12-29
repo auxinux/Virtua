@@ -704,7 +704,6 @@ export const localVirtua = {
       endpoint: "",
       status: "connected",
       username: "local",
-      lastSync: new Date().toISOString(),
     };
   },
 

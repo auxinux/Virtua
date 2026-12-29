@@ -6,6 +6,7 @@ import { localVirtua } from "@/api/localVirtua";
 import { AboutPanel } from "@/components/AboutPanel";
 import { AppearancePanel } from "@/components/AppearancePanel";
 import type { LocalQemuDiagnostics, LocalStorageConfig } from "@/types";
+import { errorText } from "../api/errors";
 
 const storageFields: Array<[keyof LocalStorageConfig, string]> = [
   ["vmConfigDir", "Configurations VM"],
@@ -33,7 +34,7 @@ export function LocalSettingsPage() {
       setDiagnostics(nextDiagnostics);
       setStorage(nextStorage);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Diagnostic local impossible");
+      setError(errorText(err, "Diagnostic local impossible"));
     }
   };
 
@@ -50,7 +51,7 @@ export function LocalSettingsPage() {
       setStorage(nextStorage);
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sauvegarde impossible");
+      setError(errorText(err, "Sauvegarde impossible"));
     } finally {
       setSaving(false);
     }
@@ -69,7 +70,7 @@ export function LocalSettingsPage() {
       if (typeof selected !== "string") return;
       setStorage((current) => current ? { ...current, [key]: selected } : current);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Selection du dossier impossible");
+      setError(errorText(err, "Selection du dossier impossible"));
     }
   };
 

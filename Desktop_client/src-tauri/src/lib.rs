@@ -1,9 +1,12 @@
 mod agent;
 mod appearance;
+mod cloud;
+mod busy;
 mod companion;
 mod disposable;
 mod containers;
 mod docker;
+mod downloads;
 mod engines;
 mod localsock;
 mod netprobe;
@@ -13,6 +16,7 @@ mod platform;
 mod proxmox;
 mod msdownload;
 mod quickcreate;
+mod secrets;
 mod unified;
 mod wininstall;
 
@@ -104,7 +108,7 @@ struct LocalStorageInventory {
     docker_images: Vec<LocalDockerImage>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalContainerResource {
     id: String,
@@ -1142,11 +1146,52 @@ fn qga_is_running(port: u16) -> bool {
     qga_execute_locked(port, "guest-ping").is_ok()
 }
 
+/// What the guest agent of a VM last said. Asking takes up to 1.3 s per VM
+/// without an agent; it used to be done during the inventory refresh, with the
+/// lock held: three such VMs froze every action for seconds, every 10 s.
+#[derive(Clone, Default)]
+struct GuestProbe {
+    asked: Option<std::time::Instant>,
+    pending: bool,
+    answer: Option<(bool, Option<String>)>,
+}
+
+static GUEST_PROBES: Mutex<std::collections::BTreeMap<u16, GuestProbe>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn guest_probes() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u16, GuestProbe>> {
+    GUEST_PROBES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// (agent running, IP) last seen behind `port`, asked again off this thread
+/// when older than 10 s. `ask` returns `None` when it could not tell.
+fn guest_probe(port: u16, ask: impl FnOnce() -> Option<(bool, Option<String>)> + Send + 'static) -> Option<(bool, Option<String>)> {
+    let mut probes = guest_probes();
+    let probe = probes.entry(port).or_default();
+    if !probe.pending && probe.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+        probe.pending = true;
+        probe.asked = Some(std::time::Instant::now());
+        std::thread::spawn(move || {
+            let answer = ask();
+            // Gone meanwhile: the VM stopped, its port may serve another one.
+            if let Some(probe) = guest_probes().get_mut(&port) {
+                probe.pending = false;
+                if answer.is_some() {
+                    probe.answer = answer;
+                }
+            }
+        });
+    }
+    probe.answer.clone()
+}
+
 fn clear_vm_guest_agent_state(vm: &mut LocalVm) {
     if let Some(port) = vm.agent_port.take() {
         agent::forget(port);
+        guest_probes().remove(&port);
     }
-    vm.qga_port = None;
+    if let Some(port) = vm.qga_port.take() {
+        guest_probes().remove(&port);
+    }
     vm.guest_ip = None;
     vm.guest_agent_running = false;
     vm.qga_last_probe_at = None;
@@ -1175,7 +1220,10 @@ async fn connect_local_port_with_retry(
             Some(channel) => localsock::connect_async(channel, port).await,
             None => tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
-                .map(|s| Box::new(s) as Box<dyn localsock::AsyncStream>),
+                .map(|s| {
+                    let _ = s.set_nodelay(true);
+                    Box::new(s) as Box<dyn localsock::AsyncStream>
+                }),
         };
         match attempt {
             Ok(stream) => return Ok(stream),
@@ -1225,15 +1273,16 @@ fn refresh_vm_states(mut vms: Vec<LocalVm>) -> Result<Vec<LocalVm>, String> {
         .filter_map(|vm| vm.pid.map(|pid| (pid, vec![vm.id.clone(), vm.name.clone()])))
         .collect();
     let live = platform::qemu_processes(&expected);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
 
     let mut restart: Vec<String> = vec![];
     let mut make_base: Vec<(String, String)> = vec![];
     for vm in &mut vms {
         if vm.pid.is_none() {
+            // Left so by an app closed in the middle of a restart.
+            if vm.state != "stopped" && !busy::is_restarting(&vm.id) {
+                vm.state = "stopped".to_string();
+                changed = true;
+            }
             vm.vnc_port = None;
             vm.spice_port = None;
             vm.qmp_port = None;
@@ -1250,6 +1299,11 @@ fn refresh_vm_states(mut vms: Vec<LocalVm>) -> Result<Vec<LocalVm>, String> {
                 quickcreate::InstallOutcome::Nothing => {}
             }
             stop_local_vm_fields(vm);
+            if busy::is_restarting(&vm.id) {
+                // On its way back: not a VM the user stopped (the window asks
+                // what to do with a disposable one).
+                vm.state = "starting".to_string();
+            }
             changed = true;
             continue;
         };
@@ -1263,53 +1317,39 @@ fn refresh_vm_states(mut vms: Vec<LocalVm>) -> Result<Vec<LocalVm>, String> {
             changed = true;
         }
         // Agent Virtua first: one shared connection, never busy.
-        let agent_hello = vm.agent_port.and_then(agent::hello);
-        if let (Some(port), Some(hello)) = (vm.agent_port, agent_hello) {
-            let should_probe = vm.qga_last_probe_at.map(|last| now.saturating_sub(last) >= 10).unwrap_or(true);
+        let hello = vm.agent_port.and_then(|port| agent::hello(port).map(|hello| (port, hello)));
+        let (running, ip) = if let Some((port, hello)) = hello {
             let version = hello.get("version").and_then(|v| v.as_str()).map(str::to_string);
-            if vm.virtua_agent != version || !vm.guest_agent_running {
+            if vm.virtua_agent != version {
                 vm.virtua_agent = version;
-                vm.guest_agent_running = true;
                 changed = true;
             }
-            if should_probe {
-                if let Ok(network) = agent::request(port, "network", serde_json::json!({}), Duration::from_secs(5)) {
-                    vm.guest_ip = agent::first_ipv4(&network);
-                }
-                vm.qga_last_probe_at = Some(now);
-                let _ = quickcreate::finish_if_done(vm, false);
-                changed = true;
-            }
+            let answer = guest_probe(port, move || {
+                let network = agent::request(port, "network", serde_json::json!({}), Duration::from_secs(5)).ok()?;
+                Some((true, agent::first_ipv4(&network)))
+            });
+            (true, answer.map_or_else(|| vm.guest_ip.clone(), |(_, ip)| ip))
+        } else if let Some(port) = vm.qga_port {
+            let answer = guest_probe(port, move || {
+                // Busy (Unified mode talking to it): the last answer stands.
+                let _guard = qga_lock(port, Duration::from_millis(300))?;
+                let running = qga_is_running(port);
+                Some((running, if running { qga_guest_ip(port) } else { None }))
+            });
+            answer.unwrap_or_else(|| (vm.guest_agent_running, vm.guest_ip.clone()))
         } else {
-        match vm.qga_port {
-            Some(port) => {
-                let should_probe = vm
-                    .qga_last_probe_at
-                    .map(|last| now.saturating_sub(last) >= 10)
-                    .unwrap_or(true);
-                // Agent busy (Unified mode talking to it): keep the last
-                // state and probe on a later refresh.
-                let guard = if should_probe { qga_lock(port, Duration::from_millis(300)) } else { None };
-                if let Some(_guard) = guard {
-                    vm.guest_agent_running = qga_is_running(port);
-                    vm.guest_ip = if vm.guest_agent_running {
-                        qga_guest_ip(port)
-                    } else {
-                        None
-                    };
-                    vm.qga_last_probe_at = Some(now);
-                    drop(_guard);
-                    // Windows bases ask for a clean shutdown here.
-                    let _ = quickcreate::finish_if_done(vm, false);
-                    changed = true;
-                }
-            }
-            None => {
-                vm.guest_agent_running = false;
-                vm.guest_ip = None;
-                vm.qga_last_probe_at = None;
-            }
+            (false, None)
+        };
+        // Written only when something changed, not at every probe.
+        if vm.guest_agent_running != running || vm.guest_ip != ip {
+            vm.guest_agent_running = running;
+            vm.guest_ip = ip;
+            changed = true;
         }
+        if running && vm.autoinstall.is_some() {
+            // Windows bases ask for a clean shutdown here.
+            let _ = quickcreate::finish_if_done(vm, false);
+            changed = true;
         }
     }
     // Debian quick create: the installer powered the VM off; it now boots
@@ -1355,20 +1395,10 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
     } else {
         platform::command(program)
     };
-    let output = command
-        .args(args)
-        .output()
-        .map_err(|err| format!("{} impossible a lancer: {}", program, err))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("{} a echoue", program)
-        } else {
-            stderr
-        })
-    }
+    command.args(args);
+    // `docker run` may pull an image; a daemon that never answers must still
+    // give the button back.
+    platform::output(command, Duration::from_secs(900))
 }
 
 fn normalize_container_state(raw: &str) -> String {
@@ -1399,6 +1429,64 @@ fn local_list_containers_blocking() -> Vec<LocalContainerResource> {
         resources.extend(docker.join().unwrap_or_default());
         resources
     })
+}
+
+/// Last container list. Each refresh of the window used to start `docker` and
+/// `incus` (or SSH), several processes every few seconds — slow on Windows —
+/// and a Docker that is installed but stopped held the VMs back for 8 s.
+struct ContainerCache {
+    list: Option<Vec<LocalContainerResource>>,
+    at: std::time::Instant,
+    /// Changed by an action: a listing begun before it is not kept.
+    version: u64,
+    listing: Option<u64>,
+}
+
+static CONTAINERS: Mutex<Option<ContainerCache>> = Mutex::new(None);
+static CONTAINERS_READY: std::sync::Condvar = std::sync::Condvar::new();
+const CONTAINERS_TTL: Duration = Duration::from_secs(15);
+
+fn containers_changed() {
+    if let Some(cache) = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        cache.version += 1;
+        cache.list = None;
+    }
+}
+
+/// The known list, refreshed behind it when it is old. With none yet, waits
+/// for it at most `wait`: the VMs do not have to.
+fn cached_containers(wait: Duration, list: fn() -> Vec<LocalContainerResource>) -> Vec<LocalContainerResource> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut guard = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let cache = guard.get_or_insert_with(|| ContainerCache { list: None, at: std::time::Instant::now(), version: 0, listing: None });
+        let stale = cache.list.is_none() || cache.at.elapsed() >= CONTAINERS_TTL;
+        if stale && cache.listing != Some(cache.version) {
+            let version = cache.version;
+            cache.listing = Some(version);
+            std::thread::spawn(move || {
+                let found = list();
+                let mut guard = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cache) = guard.as_mut() {
+                    if cache.version == version {
+                        cache.list = Some(found);
+                        cache.at = std::time::Instant::now();
+                    }
+                    if cache.listing == Some(version) {
+                        cache.listing = None;
+                    }
+                }
+                CONTAINERS_READY.notify_all();
+            });
+        }
+        if let Some(list) = &cache.list {
+            return list.to_vec();
+        }
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return vec![];
+        };
+        guard = CONTAINERS_READY.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 fn safe_container_name(name: &str) -> Result<String, String> {
@@ -1464,18 +1552,49 @@ fn read_local_vms() -> Result<Vec<LocalVm>, String> {
 /// in the middle of a plain `fs::write` truncated the inventory and lost every
 /// registered VM.
 fn write_json_atomic(path: &Path, raw: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, raw).map_err(|err| err.to_string())?;
-    // Windows refuses to rename onto an existing file.
-    if cfg!(windows) && path.exists() {
-        fs::copy(&temp, path).map_err(|err| err.to_string())?;
+    write_atomic(path, raw.as_bytes(), false)
+}
+
+/// Same, for any content. The temporary file sits next to the target (a rename
+/// is only atomic inside a file system) and is unique: two writers never share
+/// it. `private`: only the user can read the file (0600), from its creation.
+/// `fs::rename` replaces an existing file on Windows too.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let explain = |err: std::io::Error| format!("{}: {err}", path.display());
+    let parent = path.parent().ok_or_else(|| format!("{}: chemin invalide", path.display()))?;
+    fs::create_dir_all(parent).map_err(explain)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let temp = parent.join(format!(".{name}.{}.tmp", random_token()));
+    let write = || -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Windows: an antivirus or the indexer may hold the target for a moment.
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&temp, path) {
+                Err(_) if cfg!(windows) && attempt < 10 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
+    };
+    write().map_err(|err| {
         let _ = fs::remove_file(&temp);
-        return Ok(());
-    }
-    fs::rename(&temp, path).map_err(|err| err.to_string())
+        explain(err)
+    })
 }
 
 fn write_local_vms(vms: &[LocalVm]) -> Result<(), String> {
@@ -1484,17 +1603,23 @@ fn write_local_vms(vms: &[LocalVm]) -> Result<(), String> {
     write_json_atomic(&path, &raw)
 }
 
-fn read_local_snapshots() -> Result<Vec<LocalSnapshot>, String> {
+/// Every recorded snapshot, its file there or not: an external drive that is
+/// unplugged for a moment must not erase its snapshots from the list, which
+/// happened at the next snapshot taken or deleted.
+fn all_local_snapshots() -> Result<Vec<LocalSnapshot>, String> {
     let path = snapshots_index_path()?;
     if !path.exists() {
         return Ok(vec![]);
     }
     let raw = fs::read_to_string(path).map_err(|err| err.to_string())?;
-    let snapshots: Vec<LocalSnapshot> =
-        serde_json::from_str(&raw).map_err(|err| err.to_string())?;
-    Ok(snapshots
+    serde_json::from_str(&raw).map_err(|err| err.to_string())
+}
+
+/// Those that can be used now.
+fn read_local_snapshots() -> Result<Vec<LocalSnapshot>, String> {
+    Ok(all_local_snapshots()?
         .into_iter()
-        .filter(|snapshot| PathBuf::from(&snapshot.path).exists())
+        .filter(|snapshot| Path::new(&snapshot.path).exists())
         .collect())
 }
 
@@ -1829,68 +1954,20 @@ fn download_file_with_progress(
             .unwrap_or_default()
     ));
 
-    // Resume an interrupted download (a Windows ISO is 8 GB): ask for the
-    // rest of the file; a server that ignores the range answers 200 and the
-    // download starts over.
-    let already = fs::metadata(&temp_destination).map(|m| m.len()).unwrap_or(0);
-    let mut request = http_client(Duration::from_secs(4 * 3600))?.get(url);
-    if already > 0 {
-        request = request.header("Range", format!("bytes={already}-"));
-    }
-    let mut response = request
-        .send()
-        .map_err(|err| format!("Telechargement impossible: {}", err))?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "Telechargement impossible: HTTP {}",
-            response.status()
-        ));
-    }
-
-    let resumed = already > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    let offset = if resumed { already } else { 0 };
-    let total = response.content_length().map(|rest| rest + offset);
-    let mut file = if resumed {
-        fs::OpenOptions::new().append(true).open(&temp_destination)
-    } else {
-        fs::File::create(&temp_destination)
-    }
-    .map_err(|err| err.to_string())?;
-    let mut received = offset;
-    let mut last_emit = 0_u64;
-    let mut buffer = [0_u8; 1024 * 128];
-
-    loop {
-        let size = response
-            .read(&mut buffer)
-            .map_err(|err| format!("Lecture telechargement impossible: {}", err))?;
-        if size == 0 {
-            break;
-        }
-        file.write_all(&buffer[..size])
-            .map_err(|err| err.to_string())?;
-        received += size as u64;
-        if received.saturating_sub(last_emit) >= 1024 * 512
-            || total.map(|value| received >= value).unwrap_or(false)
-        {
-            last_emit = received;
-            emit_download_progress(
-                app,
-                DownloadProgressEvent {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    received,
-                    total,
-                    progress: total
-                        .map(|value| ((received as f32 / value as f32) * 100.0).clamp(0.0, 100.0)),
-                    status: "downloading".to_string(),
-                },
-            );
-        }
-    }
-
-    file.flush().map_err(|err| err.to_string())?;
+    let client = http_client(Duration::from_secs(4 * 3600))?;
+    let received = downloads::fetch(&client, url, &temp_destination, |received, total| {
+        emit_download_progress(
+            app,
+            DownloadProgressEvent {
+                id: id.to_string(),
+                name: name.to_string(),
+                received,
+                total,
+                progress: total.map(|value| ((received as f64 / value.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32),
+                status: "downloading".to_string(),
+            },
+        );
+    })?;
     fs::rename(&temp_destination, destination)
         .or_else(|_| {
             fs::copy(&temp_destination, destination)
@@ -1906,7 +1983,7 @@ fn download_file_with_progress(
             id: id.to_string(),
             name: name.to_string(),
             received: metadata.len(),
-            total: total.or(Some(metadata.len())),
+            total: Some(received),
             progress: Some(100.0),
             status: "completed".to_string(),
         },
@@ -1961,22 +2038,42 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn create_tar_gz(archive: &Path, root: &Path, files: &[&str]) -> Result<(), String> {
-    let file =
-        fs::File::create(archive).map_err(|err| format!("Creation archive impossible: {}", err))?;
+/// `config.virtua` and the disk, read where it is: the VM is claimed, nothing
+/// writes to it, and no second copy of it is needed.
+fn create_template_archive(archive: &Path, config: &str, disk: &Path, disk_name: &str) -> Result<(), String> {
+    let explain = |err: std::io::Error| format!("Compression template impossible: {}", err);
+    let file = fs::File::create(archive).map_err(|err| format!("Creation archive impossible: {}", err))?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(false);
-    for name in files {
-        builder
-            .append_path_with_name(root.join(name), name)
-            .map_err(|err| format!("Compression template impossible: {}", err))?;
-    }
-    builder
-        .into_inner()
-        .and_then(|encoder| encoder.finish())
-        .map_err(|err| format!("Compression template impossible: {}", err))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(config.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, "config.virtua", config.as_bytes()).map_err(explain)?;
+    builder.append_path_with_name(disk, disk_name).map_err(explain)?;
+    builder.into_inner().and_then(|encoder| encoder.finish()).map_err(explain)?;
     Ok(())
+}
+
+/// Size of the disk as the guest sees it, from the qcow2 header.
+fn qcow2_virtual_gib(path: &Path) -> Option<u32> {
+    let mut header = [0_u8; 32];
+    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let bytes = u64::from_be_bytes(header[24..32].try_into().ok()?);
+    (&header[..4] == b"QFI\xfb").then(|| u32::try_from(bytes.div_ceil(1 << 30)).unwrap_or(u32::MAX).max(1))
+}
+
+/// The VM, claimed for a long operation on its files (inventory lock held).
+fn claim_stopped_vm(id: &str, work: &'static str, running: &str) -> Result<(LocalVm, busy::Claim), String> {
+    let vm = read_local_vms()?
+        .into_iter()
+        .find(|vm| vm.id == id)
+        .ok_or_else(|| "VM locale introuvable".to_string())?;
+    if vm.pid.is_some() || vm.state == "running" || vm.state == "stopping" {
+        return Err(running.to_string());
+    }
+    let claim = busy::claim(&vm.id, &vm.name, work)?;
+    Ok((vm, claim))
 }
 
 /// A template's disk must stand alone. A qcow2 backing file or external data
@@ -2088,13 +2185,8 @@ fn is_path_inside(child: &Path, parent: &Path) -> bool {
     }
 }
 
-#[tauri::command(async)]
-fn save_refresh_token(token: String) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, REFRESH_TOKEN_ACCOUNT)
-        .map_err(|err| err.to_string())?;
-    entry.set_password(&token).map_err(|err| err.to_string())
-}
-
+/// The single token slot of 0.7 and earlier: read once and cleared, when its
+/// content moves to the connection it belongs to (secrets.rs).
 #[tauri::command(async)]
 fn load_refresh_token() -> Result<Option<String>, String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, REFRESH_TOKEN_ACCOUNT)
@@ -2246,12 +2338,8 @@ fn local_load_storage_config() -> Result<LocalStorageConfig, String> {
 #[tauri::command(async)]
 fn local_save_storage_config(config: LocalStorageConfig) -> Result<LocalStorageConfig, String> {
     ensure_storage_dirs(&config)?;
-    let path = storage_config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
     let raw = serde_json::to_string_pretty(&config).map_err(|err| err.to_string())?;
-    fs::write(path, raw).map_err(|err| err.to_string())?;
+    write_json_atomic(&storage_config_path()?, &raw)?;
     Ok(config)
 }
 
@@ -2367,11 +2455,7 @@ fn local_download_template_blocking(
             status: "extracting".to_string(),
         },
     );
-    // Only the import writes the inventory; the download itself runs unlocked.
-    let vm = {
-        let _guard = inventory_guard();
-        import_template_archive(&archive_path, architecture)?
-    };
+    let vm = import_template_archive(&archive_path, architecture)?;
     emit_download_progress(
         &app,
         DownloadProgressEvent {
@@ -2448,7 +2532,7 @@ fn import_template_archive(
     ensure_storage_dirs(&config)?;
     let template_dir = template_cache_dir()?;
     fs::create_dir_all(&template_dir).map_err(|err| err.to_string())?;
-    let extract_root = template_dir.join(format!("{}-{}", safe_name, now_string()));
+    let extract_root = template_dir.join(format!("{}-{}", safe_name, now_id()));
     fs::create_dir_all(&extract_root).map_err(|err| err.to_string())?;
     let _scratch = ScratchDir(extract_root.clone());
     extract_tar_gz(archive_path, &extract_root)?;
@@ -2489,24 +2573,17 @@ fn import_template_archive(
     }
     check_template_disk(&extracted_disk)?;
 
-    let mut vms = read_local_vms()?;
-    let unique_name = if vms.iter().any(|vm| vm.name.eq_ignore_ascii_case(&name)) {
-        format!("{}-{}", name, now_string())
-    } else {
-        name
-    };
     let id = now_id();
-    let destination_disk_name = format!("{}-{}.qcow2", safe_file_name(&unique_name)?, id);
-    let destination_disk = PathBuf::from(&config.disk_dir).join(destination_disk_name);
-    fs::copy(&extracted_disk, &destination_disk)
+    let destination_disk = PathBuf::from(&config.disk_dir).join(format!("{}-{}.qcow2", safe_file_name(&name)?, id));
+    let disk_gib = qcow2_virtual_gib(&extracted_disk).unwrap_or(1);
+    // Usually the same drive: moved, not copied a second time.
+    fs::rename(&extracted_disk, &destination_disk)
+        .or_else(|_| busy::copy_whole(&extracted_disk, &destination_disk))
         .map_err(|err| format!("Copie disque impossible: {}", err))?;
-    let disk_gib = fs::metadata(&destination_disk)
-        .map(|metadata| ((metadata.len() as f64 / 1024.0 / 1024.0 / 1024.0).ceil() as u32).max(1))
-        .unwrap_or(1);
     let timestamp = now_string();
     let vm = LocalVm {
         id,
-        name: unique_name,
+        name,
         architecture,
         cpu,
         memory_mib,
@@ -2550,15 +2627,26 @@ fn import_template_archive(
         created_at: timestamp.clone(),
         updated_at: timestamp,
     };
-    vms.push(vm.clone());
-    write_local_vms(&vms)?;
-    Ok(vm)
+    // Only now the inventory: unpacking tens of GB does not hold it.
+    let registered = (|| -> Result<LocalVm, String> {
+        let _guard = inventory_guard();
+        let mut vms = read_local_vms()?;
+        let mut vm = vm;
+        if vms.iter().any(|other| other.name.eq_ignore_ascii_case(&vm.name)) {
+            vm.name = format!("{}-{}", vm.name, now_string());
+        }
+        vms.push(vm.clone());
+        write_local_vms(&vms)?;
+        Ok(vm)
+    })();
+    registered.inspect_err(|_| {
+        let _ = fs::remove_file(&destination_disk);
+    })
 }
 
 #[tauri::command]
 async fn local_import_vm_template(payload: ImportTemplatePayload) -> Result<LocalVm, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = inventory_guard();
         import_template_archive(
             &PathBuf::from(payload.template_path),
             normalize_arch(&payload.architecture),
@@ -2572,10 +2660,7 @@ async fn local_import_vm_template(payload: ImportTemplatePayload) -> Result<Loca
 async fn local_export_vm_template(
     payload: ExportTemplatePayload,
 ) -> Result<LocalStorageFile, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = inventory_guard();
-        local_export_vm_template_blocking(payload)
-    })
+    tauri::async_runtime::spawn_blocking(move || local_export_vm_template_blocking(payload))
     .await
     .map_err(|err| err.to_string())?
 }
@@ -2587,35 +2672,28 @@ fn local_export_vm_template_blocking(
     ensure_storage_dirs(&config)?;
     let template_dir = template_cache_dir()?;
     fs::create_dir_all(&template_dir).map_err(|err| err.to_string())?;
-    let vms = read_local_vms()?;
-    let vm = vms
-        .iter()
-        .find(|vm| vm.id == payload.vm_id)
-        .ok_or_else(|| "VM locale introuvable".to_string())?;
-    if vm.pid.is_some() || vm.state == "running" {
-        return Err("Arrete la VM avant de creer un template".to_string());
+    let (vm, _claim) = {
+        let _guard = inventory_guard();
+        claim_stopped_vm(&payload.vm_id, "création d’un template", "Arrete la VM avant de creer un template")?
+    };
+    if vm.disposable.is_some() {
+        // Its disk is a layer over the base: alone, it is worth nothing.
+        return Err("Une VM jetable ne peut pas devenir un template : convertissez-la d’abord en VM normale.".to_string());
     }
 
     let template_name = safe_file_name(&payload.template_name)?;
-    let work_dir = template_dir.join(format!("{}-work-{}", template_name, now_string()));
-    fs::create_dir_all(&work_dir).map_err(|err| err.to_string())?;
-    let _scratch = ScratchDir(work_dir.clone());
     let source_disk = PathBuf::from(&vm.disk_path);
     let disk_name = source_disk
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("{}.qcow2", template_name));
-    let disk_copy = work_dir.join(&disk_name);
-    fs::copy(&source_disk, &disk_copy)
-        .map_err(|err| format!("Copie disque impossible: {}", err))?;
     let description = payload.description.unwrap_or_default();
     let config_description = description.replace(['\r', '\n'], " ");
 
     let config_text = format!(
         "[CONFIG VM TEMPLATE]\nName={}\nDesc={}\nCPU={}\nRAM={}\nDISK={}\nARCH={}\nTPM2={}\nSECUREBOOT={}\n",
-        vm.name, config_description, vm.cpu, vm.memory_mib, disk_name, vm.architecture, vm.tpm2, vm.secure_boot
+        vm.name.replace(['\r', '\n'], " "), config_description, vm.cpu, vm.memory_mib, disk_name, vm.architecture, vm.tpm2, vm.secure_boot
     );
-    fs::write(work_dir.join("config.virtua"), config_text).map_err(|err| err.to_string())?;
 
     let archive_path = template_dir.join(format!("{}.tar.gz", template_name));
     let metadata_path = template_dir.join(format!("{}.json", template_name));
@@ -2634,9 +2712,10 @@ fn local_export_vm_template_blocking(
         secure_boot: Some(vm.secure_boot),
     };
     let metadata_raw = serde_json::to_string_pretty(&metadata).map_err(|err| err.to_string())?;
-    fs::write(&metadata_path, metadata_raw).map_err(|err| err.to_string())?;
-
-    create_tar_gz(&archive_path, &work_dir, &["config.virtua", &disk_name])?;
+    let draft = busy::Draft::new(&archive_path);
+    create_template_archive(draft.path(), &config_text, &source_disk, &disk_name)?;
+    draft.keep().map_err(|err| err.to_string())?;
+    write_json_atomic(&metadata_path, &metadata_raw)?;
     let metadata = fs::metadata(&archive_path).map_err(|err| err.to_string())?;
     Ok(LocalStorageFile {
         name: archive_path
@@ -2706,7 +2785,7 @@ fn local_delete_storage_file_blocking(payload: DeleteStorageFilePayload) -> Resu
     }
     if kind == "snapshot" || kind == "snapshots" {
         let path_string = path.to_string_lossy().to_string();
-        let snapshots: Vec<LocalSnapshot> = read_local_snapshots()?
+        let snapshots: Vec<LocalSnapshot> = all_local_snapshots()?
             .into_iter()
             .filter(|snapshot| snapshot.path != path_string)
             .collect();
@@ -2727,10 +2806,7 @@ fn local_list_snapshots(vm_id: String) -> Result<Vec<LocalSnapshot>, String> {
 
 #[tauri::command]
 async fn local_create_snapshot(payload: CreateSnapshotPayload) -> Result<LocalSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = inventory_guard();
-        local_create_snapshot_blocking(payload)
-    })
+    tauri::async_runtime::spawn_blocking(move || local_create_snapshot_blocking(payload))
     .await
     .map_err(|err| err.to_string())?
 }
@@ -2738,28 +2814,20 @@ async fn local_create_snapshot(payload: CreateSnapshotPayload) -> Result<LocalSn
 fn local_create_snapshot_blocking(payload: CreateSnapshotPayload) -> Result<LocalSnapshot, String> {
     let config = read_storage_config()?;
     ensure_storage_dirs(&config)?;
-    let vms = read_local_vms()?;
-    let vm = vms
-        .iter()
-        .find(|vm| vm.id == payload.vm_id)
-        .ok_or_else(|| "VM locale introuvable".to_string())?;
-    if vm.pid.is_some() || vm.state == "running" || vm.state == "stopping" {
-        return Err("Arrete la VM avant de creer un snapshot local".to_string());
-    }
+    let (vm, _claim) = {
+        let _guard = inventory_guard();
+        claim_stopped_vm(&payload.vm_id, "instantané", "Arrete la VM avant de creer un snapshot local")?
+    };
     let snapshot_name = safe_file_name(&payload.name)?;
     let source_disk = PathBuf::from(&vm.disk_path);
     if !source_disk.exists() {
         return Err("Disque VM introuvable".to_string());
     }
-    let id = format!("local-snapshot-{}", now_string());
-    let file_name = format!(
-        "{}-{}-{}.qcow2",
-        safe_file_name(&vm.name)?,
-        snapshot_name,
-        now_string()
-    );
+    let stamp = now_id().trim_start_matches("local-vm-").to_string();
+    let id = format!("local-snapshot-{stamp}");
+    let file_name = format!("{}-{}-{}.qcow2", safe_file_name(&vm.name)?, snapshot_name, stamp);
     let destination = PathBuf::from(&config.snapshot_dir).join(file_name);
-    fs::copy(&source_disk, &destination)
+    busy::copy_whole(&source_disk, &destination)
         .map_err(|err| format!("Creation snapshot impossible: {}", err))?;
     let metadata = fs::metadata(&destination).map_err(|err| err.to_string())?;
     let snapshot = LocalSnapshot {
@@ -2770,9 +2838,16 @@ fn local_create_snapshot_blocking(payload: CreateSnapshotPayload) -> Result<Loca
         size: metadata.len(),
         created_at: now_string(),
     };
-    let mut snapshots = read_local_snapshots()?;
-    snapshots.push(snapshot.clone());
-    write_local_snapshots(&snapshots)?;
+    let recorded = (|| {
+        let _guard = inventory_guard();
+        let mut snapshots = all_local_snapshots()?;
+        snapshots.push(snapshot.clone());
+        write_local_snapshots(&snapshots)
+    })();
+    if let Err(error) = recorded {
+        let _ = fs::remove_file(&destination);
+        return Err(error);
+    }
     Ok(snapshot)
 }
 
@@ -2787,7 +2862,7 @@ async fn local_delete_snapshot(payload: SnapshotActionPayload) -> Result<(), Str
 }
 
 fn local_delete_snapshot_blocking(payload: SnapshotActionPayload) -> Result<(), String> {
-    let mut snapshots = read_local_snapshots()?;
+    let mut snapshots = all_local_snapshots()?;
     let index = snapshots
         .iter()
         .position(|snapshot| snapshot.vm_id == payload.vm_id && snapshot.id == payload.snapshot_id)
@@ -2803,10 +2878,7 @@ fn local_delete_snapshot_blocking(payload: SnapshotActionPayload) -> Result<(), 
 
 #[tauri::command]
 async fn local_rollback_snapshot(payload: SnapshotActionPayload) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = inventory_guard();
-        local_rollback_snapshot_blocking(payload)
-    })
+    tauri::async_runtime::spawn_blocking(move || local_rollback_snapshot_blocking(payload))
     .await
     .map_err(|err| err.to_string())?
 }
@@ -2814,14 +2886,10 @@ async fn local_rollback_snapshot(payload: SnapshotActionPayload) -> Result<(), S
 fn local_rollback_snapshot_blocking(payload: SnapshotActionPayload) -> Result<(), String> {
     let config = read_storage_config()?;
     ensure_storage_dirs(&config)?;
-    let mut vms = read_local_vms()?;
-    let vm = vms
-        .iter_mut()
-        .find(|vm| vm.id == payload.vm_id)
-        .ok_or_else(|| "VM locale introuvable".to_string())?;
-    if vm.pid.is_some() || vm.state == "running" || vm.state == "stopping" {
-        return Err("Arrete la VM avant de restaurer un snapshot local".to_string());
-    }
+    let (vm, _claim) = {
+        let _guard = inventory_guard();
+        claim_stopped_vm(&payload.vm_id, "restauration d’un instantané", "Arrete la VM avant de restaurer un snapshot local")?
+    };
     let snapshot = read_local_snapshots()?
         .into_iter()
         .find(|snapshot| snapshot.vm_id == payload.vm_id && snapshot.id == payload.snapshot_id)
@@ -2832,9 +2900,15 @@ fn local_rollback_snapshot_blocking(payload: SnapshotActionPayload) -> Result<()
     {
         return Err("Fichier snapshot introuvable".to_string());
     }
-    fs::copy(&snapshot_path, &vm.disk_path)
-        .map_err(|err| format!("Rollback snapshot impossible: {}", err))?;
-    vm.updated_at = now_string();
+    // Copied next to the disk, then put in its place: a full drive or a crash
+    // in the middle used to leave neither the disk nor the snapshot in it.
+    busy::copy_whole(&snapshot_path, Path::new(&vm.disk_path))
+        .map_err(|err| format!("Rollback snapshot impossible: {}. Le disque actuel est intact.", err))?;
+    let _guard = inventory_guard();
+    let mut vms = read_local_vms()?;
+    if let Some(entry) = vms.iter_mut().find(|other| other.id == vm.id) {
+        entry.updated_at = now_string();
+    }
     write_local_vms(&vms)
 }
 
@@ -2850,7 +2924,7 @@ async fn local_list_vms() -> Result<Vec<LocalVm>, String> {
 
 #[tauri::command]
 async fn local_list_containers() -> Result<Vec<LocalContainerResource>, String> {
-    tauri::async_runtime::spawn_blocking(local_list_containers_blocking)
+    tauri::async_runtime::spawn_blocking(|| cached_containers(Duration::from_secs(2), local_list_containers_blocking))
         .await
         .map_err(|err| err.to_string())
 }
@@ -2859,7 +2933,11 @@ async fn local_list_containers() -> Result<Vec<LocalContainerResource>, String> 
 async fn local_create_container(
     payload: LocalCreateContainerPayload,
 ) -> Result<LocalContainerResource, String> {
-    tauri::async_runtime::spawn_blocking(move || local_create_container_blocking(payload))
+    tauri::async_runtime::spawn_blocking(move || {
+        let created = local_create_container_blocking(payload);
+        containers_changed();
+        created
+    })
         .await
         .map_err(|err| err.to_string())?
 }
@@ -3201,30 +3279,10 @@ fn local_delete_vm_blocking(id: String, delete_disks: bool) -> Result<(), String
         .position(|vm| vm.id == id)
         .ok_or_else(|| "VM locale introuvable".to_string())?;
     let vm = vms.remove(index);
-
-    if let Some(pid) = vm.pid {
-        if let Some(qmp_port) = vm.qmp_port {
-            let _ = qmp_execute(qmp_port, "quit");
-        }
-        // Deleting the disk while QEMU still holds it fails outright on Windows
-        // and corrupts nothing but the user's expectations elsewhere: wait for
-        // the process to go, then force it.
-        for _ in 0..30 {
-            if !vm_process_alive(&vm) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if vm_process_alive(&vm) {
-            platform::terminate(pid)?;
-            for _ in 0..20 {
-                if !vm_process_alive(&vm) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
+    busy::ensure_free(&vm.id, &vm.name)?;
+    // A QEMU that does not end keeps its entry: without it, nothing could
+    // stop it any more, and it would go on writing to a deleted disk.
+    end_vm_process(&vm, Duration::from_secs(10))?;
     if delete_disks {
         let disk_path = PathBuf::from(&vm.disk_path);
         if disk_path.exists() && is_path_inside(&disk_path, &disk_root) {
@@ -3252,7 +3310,7 @@ fn local_delete_vm_blocking(id: String, delete_disks: bool) -> Result<(), String
 #[tauri::command]
 async fn local_delete_container(id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(name) = id.strip_prefix("docker:") {
+        let deleted = if let Some(name) = id.strip_prefix("docker:") {
             safe_container_name(name)?;
             command_output("docker", &["rm", "-f", name]).map(|_| ())
         } else if let Some(name) = id.strip_prefix("lxc:") {
@@ -3261,7 +3319,9 @@ async fn local_delete_container(id: String) -> Result<(), String> {
             containers::output(&["delete", name]).map(|_| ())
         } else {
             Err("Ressource locale inconnue".to_string())
-        }
+        };
+        containers_changed();
+        deleted
     })
     .await
     .map_err(|err| err.to_string())?
@@ -3294,6 +3354,8 @@ async fn spawn_tcp_ws_relay(channel: Option<localsock::Channel>, port: u16) -> R
             };
 
             let expected_path = expected_path.clone();
+            // Key presses and pointer moves are tiny: never held back.
+            let _ = stream.set_nodelay(true);
             tauri::async_runtime::spawn(async move {
                 let callback =
                     |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
@@ -3337,7 +3399,9 @@ async fn spawn_tcp_ws_relay(channel: Option<localsock::Channel>, port: u16) -> R
                 };
 
                 let tcp_to_ws = async {
-                    let mut buffer = [0_u8; 8192];
+                    // A full-screen update is megabytes: 8 KB made hundreds of
+                    // messages of it, each one an event in the page.
+                    let mut buffer = vec![0_u8; 64 * 1024];
                     loop {
                         let Ok(size) = tcp_read.read(&mut buffer).await else {
                             break;
@@ -3440,6 +3504,33 @@ fn text_console_command(id: &str) -> Result<tokio::process::Command, String> {
     }
 }
 
+/// A shell's output, in whole characters: cut in the middle, an accent or a
+/// frame line became two "�".
+async fn forward_output(mut pipe: impl tokio::io::AsyncRead + Unpin, output: tokio::sync::mpsc::Sender<String>) {
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut carry = Vec::new();
+    while let Ok(size) = pipe.read(&mut buffer).await {
+        if size == 0 {
+            break;
+        }
+        let text = proxmox::take_utf8(&mut carry, &buffer[..size]);
+        if !text.is_empty() && output.send(text).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// What the terminal typed. Its other messages (its size, which a shell
+/// without a pseudo-terminal cannot use) were typed into the shell as JSON.
+fn typed_text(message: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(serde_json::Value::Object(fields)) if fields.contains_key("type") => {
+            (fields["type"] == "input").then(|| fields.get("data")?.as_str().map(str::to_string)).flatten()
+        }
+        _ => Some(message.to_string()),
+    }
+}
+
 #[tauri::command]
 async fn local_text_console_url(id: String) -> Result<String, String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3506,45 +3597,21 @@ async fn local_text_console_url(id: String) -> Result<String, String> {
                     let _ = child.kill().await;
                     return;
                 };
-                let Some(mut child_stdout) = child.stdout.take() else {
+                let Some(child_stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     return;
                 };
-                let Some(mut child_stderr) = child.stderr.take() else {
+                let Some(child_stderr) = child.stderr.take() else {
                     let _ = child.kill().await;
                     return;
                 };
 
                 let (mut ws_write, mut ws_read) = websocket.split();
-                let (output_tx, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let stdout_tx = output_tx.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut buffer = [0_u8; 2048];
-                    loop {
-                        let Ok(size) = child_stdout.read(&mut buffer).await else {
-                            break;
-                        };
-                        if size == 0 {
-                            break;
-                        }
-                        let _ =
-                            stdout_tx.send(String::from_utf8_lossy(&buffer[..size]).to_string());
-                    }
-                });
-                let stderr_tx = output_tx.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut buffer = [0_u8; 2048];
-                    loop {
-                        let Ok(size) = child_stderr.read(&mut buffer).await else {
-                            break;
-                        };
-                        if size == 0 {
-                            break;
-                        }
-                        let _ =
-                            stderr_tx.send(String::from_utf8_lossy(&buffer[..size]).to_string());
-                    }
-                });
+                // Bounded: `cat` of a big file waits for the terminal instead
+                // of filling the memory.
+                let (output_tx, mut output_rx) = tokio::sync::mpsc::channel::<String>(64);
+                tauri::async_runtime::spawn(forward_output(child_stdout, output_tx.clone()));
+                tauri::async_runtime::spawn(forward_output(child_stderr, output_tx));
 
                 let ws_to_process = async {
                     while let Some(message) = ws_read.next().await {
@@ -3553,15 +3620,7 @@ async fn local_text_console_url(id: String) -> Result<String, String> {
                         };
                         match message {
                             Message::Text(text) => {
-                                let data = serde_json::from_str::<serde_json::Value>(&text)
-                                    .ok()
-                                    .and_then(|value| {
-                                        value
-                                            .get("data")
-                                            .and_then(|data| data.as_str())
-                                            .map(str::to_string)
-                                    })
-                                    .unwrap_or_else(|| text.to_string());
+                                let Some(data) = typed_text(&text) else { continue };
                                 if child_stdin.write_all(data.as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -4510,6 +4569,11 @@ fn start_local_vm(vm: &mut LocalVm, others: &[LocalVm]) -> Result<(), String> {
                     });
                 }
                 vm.pid = Some(child.id());
+                // Same for QEMU itself: a stopped VM stayed as a zombie until
+                // the app was closed.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 vm.vnc_port = Some(vnc_port);
                 let spice_enabled = plan.spice != SpiceMode::Off;
                 vm.spice_port = spice_enabled.then_some(spice_port);
@@ -4570,6 +4634,74 @@ fn stop_local_vm_fields(vm: &mut LocalVm) {
     vm.updated_at = now_string();
 }
 
+/// True once QEMU is gone, false when it is still there after `wait`.
+fn vm_exits_within(vm: &LocalVm, wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    while vm_process_alive(vm) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// End QEMU and wait until it is really gone: asked first (it then writes its
+/// disk caches out, which takes a while on a slow drive), forced after `grace`.
+/// An error means that it still runs and still holds its disk.
+fn end_vm_process(vm: &LocalVm, grace: Duration) -> Result<(), String> {
+    let Some(pid) = vm.pid.filter(|_| vm_process_alive(vm)) else {
+        return Ok(());
+    };
+    if let Some(qmp_port) = vm.qmp_port {
+        if qmp_execute(qmp_port, "quit").is_ok() && vm_exits_within(vm, grace) {
+            return Ok(());
+        }
+    }
+    if vm_process_alive(vm) {
+        platform::terminate(pid)?;
+    }
+    if vm_exits_within(vm, Duration::from_secs(5)) {
+        Ok(())
+    } else {
+        Err(format!("QEMU ne s’arrête pas pour « {} » (processus {pid}).", vm.name))
+    }
+}
+
+/// « Redémarrer » used to cut the power at once: files being written in the
+/// guest were lost. Its system is now asked to shut down and given some time;
+/// the inventory stays available meanwhile.
+fn restart_local_vm(id: &str) -> Result<LocalVm, String> {
+    let (vm, claim) = {
+        let _guard = inventory_guard();
+        let vm = read_local_vms()?
+            .into_iter()
+            .find(|vm| vm.id == id)
+            .ok_or_else(|| "VM locale introuvable".to_string())?;
+        let claim = busy::claim(&vm.id, &vm.name, busy::RESTART)?;
+        (vm, claim)
+    };
+    if let (Some(wait), Some(qmp_port)) = (shutdown_patience(&vm), vm.qmp_port) {
+        if vm_process_alive(&vm) && qmp_execute(qmp_port, "system_powerdown").is_ok() {
+            vm_exits_within(&vm, wait);
+        }
+    }
+    let _guard = inventory_guard();
+    drop(claim);
+    run_vm_action(id, "restart")
+}
+
+/// How long a guest gets to shut down on its own; none for those that have no
+/// notion of it (DOS and its time, an installer that is still running).
+fn shutdown_patience(vm: &LocalVm) -> Option<Duration> {
+    let period = vm.period_speed || matches!(vm.cpu_model.as_str(), "286" | "386" | "486" | "pentium");
+    if period || vm.autoinstall.is_some() {
+        None
+    } else {
+        Some(Duration::from_secs(if vm.guest_agent_running { 45 } else { 20 }))
+    }
+}
+
 fn run_vm_action(id: &str, action: &str) -> Result<LocalVm, String> {
     let mut vms = read_local_vms()?;
     let index = vms
@@ -4577,6 +4709,7 @@ fn run_vm_action(id: &str, action: &str) -> Result<LocalVm, String> {
         .position(|vm| vm.id == id)
         .ok_or_else(|| "VM locale introuvable".to_string())?;
     let mut vm = vms[index].clone();
+    busy::ensure_free(&vm.id, &vm.name)?;
 
     match action {
         "start" => {
@@ -4604,42 +4737,14 @@ fn run_vm_action(id: &str, action: &str) -> Result<LocalVm, String> {
             }
         }
         "stop" => {
-            if let Some(pid) = vm.pid {
-                if let Some(qmp_port) = vm.qmp_port {
-                    let _ = qmp_execute(qmp_port, "quit");
-                }
-                // QMP `quit` is best-effort: make sure the process is really gone.
-                for _ in 0..20 {
-                    if !vm_process_alive(&vm) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if vm_process_alive(&vm) {
-                    platform::terminate(pid)?;
-                }
-            }
+            end_vm_process(&vm, Duration::from_secs(10))?;
             stop_local_vm_fields(&mut vm);
         }
         "restart" => {
-            if let Some(pid) = vm.pid {
-                if let Some(qmp_port) = vm.qmp_port {
-                    let _ = qmp_execute(qmp_port, "quit");
-                }
-                for _ in 0..30 {
-                    if !vm_process_alive(&vm) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if vm_process_alive(&vm) {
-                    platform::terminate(pid)?;
-                }
-            }
+            end_vm_process(&vm, Duration::from_secs(10))?;
             stop_local_vm_fields(&mut vm);
             vms[index] = vm;
             write_local_vms(&vms)?;
-            std::thread::sleep(Duration::from_millis(700));
             return run_vm_action(id, "start");
         }
         _ => return Err("Action locale inconnue".to_string()),
@@ -4653,6 +4758,9 @@ fn run_vm_action(id: &str, action: &str) -> Result<LocalVm, String> {
 #[tauri::command]
 async fn local_run_action(id: String, action: String) -> Result<LocalVm, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if action == "restart" {
+            return restart_local_vm(&id);
+        }
         let _guard = inventory_guard();
         run_vm_action(&id, &action)
     })
@@ -4670,7 +4778,7 @@ async fn local_run_container_action(
             .split_once(':')
             .ok_or_else(|| "Ressource locale inconnue".to_string())?;
         safe_container_name(name)?;
-        match kind {
+        let done = match kind {
             "docker" => {
                 let docker_action = match action.as_str() {
                     "start" => "start",
@@ -4678,7 +4786,7 @@ async fn local_run_container_action(
                     "shutdown" | "stop" => "stop",
                     _ => return Err("Action Docker inconnue".to_string()),
                 };
-                command_output("docker", &[docker_action, name])?;
+                command_output("docker", &[docker_action, name]).inspect_err(|_| containers_changed())?;
                 list_docker_resources()
                     .into_iter()
                     .find(|resource| resource.name == name)
@@ -4706,7 +4814,9 @@ async fn local_run_container_action(
                     .ok_or_else(|| "Conteneur LXC introuvable".to_string())
             }
             _ => Err("Ressource locale inconnue".to_string()),
-        }
+        };
+        containers_changed();
+        done
     })
     .await
     .map_err(|err| err.to_string())?
@@ -4767,6 +4877,27 @@ fn take_launch_request() -> Option<String> {
     LAUNCH_REQUEST.lock().ok().and_then(|mut request| request.take())
 }
 
+/// The screen is driven by NVIDIA's own driver. A laptop whose panel hangs off
+/// the Intel or AMD chip keeps the fast path.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn nvidia_draws_the_screen(drm: &Path) -> bool {
+    let cards: Vec<(bool, bool)> = fs::read_dir(drm)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.strip_prefix("card").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))))
+        .map(|card| {
+            let driver = fs::read_link(card.join("device/driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+            let primary = fs::read_to_string(card.join("device/boot_vga")).is_ok_and(|v| v.trim() == "1");
+            (driver.as_deref() == Some("nvidia"), primary)
+        })
+        .collect();
+    match cards.iter().find(|(_, primary)| *primary) {
+        Some((nvidia, _)) => *nvidia,
+        None => !cards.is_empty() && cards.iter().all(|(nvidia, _)| *nvidia),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Host launchers of the Unified mode: open one Windows app, no window.
@@ -4791,6 +4922,12 @@ pub fn run() {
             Err(error) => log_line(&format!("--quick-create-windows: {error}")),
         }
     }
+    #[cfg(target_os = "linux")]
+    if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && nvidia_draws_the_screen(Path::new("/sys/class/drm")) {
+        // WebKitGTK shares its frames through DMA-BUF, which the proprietary
+        // driver often refuses: a blank window, or "Error 71" on Wayland.
+        env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     install_crash_log();
     log_line(&format!(
         "demarrage {} {} sur {}/{}",
@@ -4807,7 +4944,6 @@ pub fn run() {
             }
             Ok(())
         })
-        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -4818,7 +4954,13 @@ pub fn run() {
             proxmox::pve_logout,
             proxmox::pve_api,
             proxmox::pve_console,
-            save_refresh_token,
+            cloud::cloud_request,
+            cloud::cloud_cancel,
+            secrets::connection_secret_save,
+            secrets::connection_secret_load,
+            secrets::connection_secret_clear,
+            secrets::connections_load,
+            secrets::connections_save,
             load_refresh_token,
             clear_refresh_token,
             save_desktop_setting,
@@ -4906,7 +5048,7 @@ fn append_ui_log(dir: &Path, message: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn log_ui_error(message: String) -> Result<String, String> {
     let dir = local_state_dir()?.join("Logs");
     append_ui_log(&dir, &message).map(|path| path.to_string_lossy().to_string())
@@ -5565,10 +5707,9 @@ mod local_mode_tests {
         let root = env::temp_dir().join(format!("virtua-tar-{}", random_token()));
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
-        fs::write(work.join("config.virtua"), "[CONFIG]\nDISK=disk.qcow2\n").unwrap();
-        fs::write(work.join("disk.qcow2"), b"not-really-a-disk").unwrap();
+        fs::write(work.join("vm-1.qcow2"), b"not-really-a-disk").unwrap();
         let archive = root.join("template.tar.gz");
-        create_tar_gz(&archive, &work, &["config.virtua", "disk.qcow2"]).unwrap();
+        create_template_archive(&archive, "[CONFIG]\nDISK=disk.qcow2\n", &work.join("vm-1.qcow2"), "disk.qcow2").unwrap();
 
         let out = root.join("out");
         fs::create_dir_all(&out).unwrap();
@@ -5577,7 +5718,112 @@ mod local_mode_tests {
             fs::read(out.join("disk.qcow2")).unwrap(),
             b"not-really-a-disk"
         );
+        assert_eq!(read_template_config(&out.join("config.virtua")).unwrap()["DISK"], "disk.qcow2");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_terminal_never_types_its_size_into_the_shell() {
+        assert_eq!(typed_text(r#"{"type":"input","data":"ls\r"}"#).as_deref(), Some("ls\r"));
+        assert_eq!(typed_text(r#"{"type":"resize","cols":80,"rows":24}"#), None);
+        // Raw text, JSON or not, is what was typed.
+        assert_eq!(typed_text("ls").as_deref(), Some("ls"));
+        assert_eq!(typed_text("{}").as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn shell_output_keeps_accents_cut_between_two_reads() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let text = runtime.block_on(async {
+            let (mut write, read) = tokio::io::duplex(64);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(forward_output(read, tx));
+            let bytes = "été ─".as_bytes();
+            for byte in bytes {
+                write.write_all(&[*byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            drop(write);
+            let mut text = String::new();
+            while let Some(part) = rx.recv().await {
+                text += &part;
+            }
+            text
+        });
+        assert_eq!(text, "été ─");
+    }
+
+    #[test]
+    fn a_guest_that_does_not_answer_never_holds_the_inventory() {
+        let port = 1; // Never a guest agent's.
+        let started = std::time::Instant::now();
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(300));
+            Some((true, Some("10.0.2.15".to_string())))
+        };
+        assert_eq!(guest_probe(port, slow), None);
+        assert_eq!(guest_probe(port, slow), None);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(guest_probe(port, || None), Some((true, Some("10.0.2.15".into()))));
+        guest_probes().remove(&port);
+    }
+
+    #[test]
+    fn the_container_list_is_served_from_memory_until_an_action() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn slow() -> Vec<LocalContainerResource> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            vec![]
+        }
+        // A Docker that does not answer does not hold the VMs back.
+        let started = std::time::Instant::now();
+        cached_containers(Duration::from_millis(20), slow);
+        assert!(started.elapsed() < Duration::from_millis(140));
+        cached_containers(Duration::from_secs(2), slow);
+        for _ in 0..20 {
+            cached_containers(Duration::from_secs(2), slow);
+        }
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        containers_changed();
+        cached_containers(Duration::from_secs(2), slow);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_webkit_workaround_is_for_nvidia_screens_only() {
+        let drm = env::temp_dir().join(format!("virtua-drm-{}", random_token()));
+        let card = |name: &str, driver: &str, primary: &str| {
+            let device = drm.join(name).join("device");
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("boot_vga"), primary).unwrap();
+            let _ = fs::remove_file(device.join("driver"));
+            std::os::unix::fs::symlink(format!("/sys/bus/pci/drivers/{driver}"), device.join("driver")).unwrap();
+        };
+        assert!(!nvidia_draws_the_screen(&drm));
+        card("card1", "nvidia", "1\n");
+        assert!(nvidia_draws_the_screen(&drm));
+        // Hybrid laptop: the panel is on the Intel chip.
+        card("card0", "i915", "1\n");
+        card("card1", "nvidia", "0\n");
+        assert!(!nvidia_draws_the_screen(&drm));
+        card("card0", "nouveau", "1\n");
+        assert!(!nvidia_draws_the_screen(&drm));
+        let _ = fs::remove_dir_all(&drm);
+    }
+
+    #[test]
+    fn a_template_disk_has_the_size_the_guest_sees() {
+        let path = env::temp_dir().join(format!("virtua-size-{}.qcow2", random_token()));
+        let mut header = qcow2_header(3, 0, 0);
+        header[24..32].copy_from_slice(&(60_u64 << 30).to_be_bytes());
+        fs::write(&path, header).unwrap();
+        assert_eq!(qcow2_virtual_gib(&path), Some(60));
+        fs::write(&path, b"raw").unwrap();
+        assert_eq!(qcow2_virtual_gib(&path), None);
+        let _ = fs::remove_file(&path);
     }
 
     fn qcow2_header(version: u32, backing_offset: u64, incompatible: u64) -> Vec<u8> {
@@ -5716,5 +5962,97 @@ mod local_mode_tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().to_string())
             .collect()
+    }
+}
+
+/// The life of a VM with a real QEMU, in a data directory of its own:
+/// `XDG_DATA_HOME=<empty dir> cargo test --lib live_vm -- --ignored --nocapture`
+/// (Linux; QEMU in the PATH; KVM is not needed).
+#[cfg(all(test, target_os = "linux"))]
+mod live_vm {
+    use super::*;
+
+    fn vm(id: &str) -> LocalVm {
+        let _guard = inventory_guard();
+        read_local_vms().unwrap().into_iter().find(|vm| vm.id == id).unwrap()
+    }
+
+    fn act(id: &str, action: &str) -> Result<LocalVm, String> {
+        let _guard = inventory_guard();
+        run_vm_action(id, action)
+    }
+
+    #[test]
+    #[ignore]
+    fn live_vm_lifecycle() {
+        let home = env::var("XDG_DATA_HOME").expect("XDG_DATA_HOME: an empty directory");
+        assert!(fs::read_dir(&home).map(|mut d| d.next().is_none()).unwrap_or(true), "{home} is not empty");
+        let payload: LocalCreateVmPayload = serde_json::from_value(serde_json::json!({
+            "name": "Essai", "architecture": "amd64", "cpu": 1, "memoryMib": 256, "diskGib": 3, "network": "user"
+        })).unwrap();
+        let id = { let _guard = inventory_guard(); local_create_vm_blocking(payload).unwrap().id };
+
+        let started = act(&id, "start").unwrap();
+        let pid = started.pid.unwrap();
+        println!("started: pid {pid}, notes {:?}", started.startup_notes);
+        assert!(vm_process_alive(&started));
+        for round in 0..4 {
+            let at = std::time::Instant::now();
+            let seen = vm(&id);
+            println!("inventory read {round}: {:?}, cpu {:?}", at.elapsed(), seen.cpu_usage);
+            assert!(at.elapsed() < Duration::from_millis(150));
+            assert_eq!(seen.state, "running");
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let snapshot = |name: &str| local_create_snapshot_blocking(serde_json::from_value(serde_json::json!({ "vmId": id, "name": name })).unwrap());
+        assert!(snapshot("trop-tot").is_err());
+
+        // SeaBIOS ignores the power button: forced after the wait, and the
+        // inventory answers all along.
+        let restart = { let id = id.clone(); std::thread::spawn(move || restart_local_vm(&id)) };
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(vm(&id).pid, Some(pid));
+        assert!(act(&id, "stop").unwrap_err().contains("redémarrage"));
+        let again = restart.join().unwrap().unwrap();
+        assert_ne!(again.pid, Some(pid));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the first QEMU is still there, or a zombie");
+
+        let pid = again.pid.unwrap();
+        assert_eq!(act(&id, "stop").unwrap().state, "stopped");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+
+        // Snapshot, change, roll back.
+        let disk = PathBuf::from(vm(&id).disk_path);
+        let before = fs::read(&disk).unwrap();
+        let taken = snapshot("avant").unwrap();
+        fs::write(&disk, b"broken").unwrap();
+        {
+            let _claim = busy::claim(&id, "Essai", "instantané").unwrap();
+            assert!(act(&id, "start").unwrap_err().contains("instantané"));
+        }
+        // Its drive is unplugged for a moment: not forgotten.
+        let away = PathBuf::from(&taken.path).with_extension("away");
+        fs::rename(&taken.path, &away).unwrap();
+        let second = snapshot("autre").unwrap();
+        fs::rename(&away, &taken.path).unwrap();
+        assert_eq!(read_local_snapshots().unwrap().len(), 2);
+        local_rollback_snapshot_blocking(serde_json::from_value(serde_json::json!({ "vmId": id, "snapshotId": taken.id })).unwrap()).unwrap();
+        assert_eq!(fs::read(&disk).unwrap(), before);
+        local_delete_snapshot_blocking(serde_json::from_value(serde_json::json!({ "vmId": id, "snapshotId": second.id })).unwrap()).unwrap();
+
+        // Template out and in.
+        let template = local_export_vm_template_blocking(serde_json::from_value(serde_json::json!({ "vmId": id, "templateName": "modele" })).unwrap()).unwrap();
+        let copy = import_template_archive(Path::new(&template.path), "amd64".into()).unwrap();
+        assert_eq!(copy.disk_gib, 3);
+        assert!(copy.name.starts_with("Essai-"));
+        assert_eq!(fs::read(&copy.disk_path).unwrap(), before);
+
+        // Deleted while it runs: QEMU ends first.
+        let pid = act(&copy.id, "start").unwrap().pid.unwrap();
+        { let _guard = inventory_guard(); local_delete_vm_blocking(copy.id.clone(), true).unwrap(); }
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!Path::new(&copy.disk_path).exists());
+        let left: Vec<String> = fs::read_dir(disk.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains("partial")).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

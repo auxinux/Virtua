@@ -1,13 +1,20 @@
 import { Cloud, HardDrive, Server } from "lucide-react";
 import type { UsageMode } from "@/types";
+import type { SavedConnection } from "@/api/connections";
+import { SavedConnections } from "@/components/SavedConnections";
 import { useLanguage } from "@/i18n";
 
-export function UsageModePage({ allowLocal = true, onSelect }: { allowLocal?: boolean; onSelect: (mode: UsageMode) => void }) {
+export function UsageModePage({ allowLocal = true, onSelect, onOpen, onForget }: {
+  allowLocal?: boolean;
+  onSelect: (mode: UsageMode) => void;
+  onOpen: (connection: SavedConnection) => void;
+  onForget: (connection: SavedConnection) => void;
+}) {
   const { t } = useLanguage();
 
   return (
-    <div className="grid h-screen place-items-center bg-virtua-bg p-6 text-virtua-text">
-      <div className="w-full max-w-4xl">
+    <div className="grid h-screen overflow-y-auto bg-virtua-bg p-6 text-virtua-text">
+      <div className="m-auto w-full max-w-4xl">
         <div className="mb-7 flex justify-center">
           <img src="/brand/auxinux-virtua-logo.svg" alt="AuxiNux Virtua - Desktop Client" className="h-auto w-72" draggable={false} />
         </div>
@@ -66,6 +73,7 @@ export function UsageModePage({ allowLocal = true, onSelect }: { allowLocal?: bo
             </span>
           </button>
         </div>
+        <div className="mx-auto mt-6 max-w-2xl"><SavedConnections onOpen={onOpen} onForget={onForget} /></div>
       </div>
     </div>
   );

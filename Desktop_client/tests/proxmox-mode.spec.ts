@@ -6,6 +6,7 @@ const clusterRows = [
   { id: "node/pve1", type: "node", node: "pve1", status: "online", cpu: 0.12, maxcpu: 8, mem: 4 * 1024 ** 3, maxmem: 16 * 1024 ** 3, disk: 10 * 1024 ** 3, maxdisk: 100 * 1024 ** 3, uptime: 7200 },
   { id: "qemu/100", type: "qemu", node: "pve1", vmid: 100, name: "web-01", status: "running", cpu: 0.25, maxcpu: 2, mem: 1024 ** 3, maxmem: 2 * 1024 ** 3, maxdisk: 32 * 1024 ** 3, uptime: 3600 },
   { id: "lxc/200", type: "lxc", node: "pve1", vmid: 200, name: "dns", status: "stopped", cpu: 0, maxcpu: 1, mem: 0, maxmem: 512 * 1024 ** 2, maxdisk: 8 * 1024 ** 3 },
+  { id: "lxc/201", type: "lxc", node: "pve1", vmid: 201, name: "proxy", status: "running", cpu: 0.01, maxcpu: 1, mem: 128 * 1024 ** 2, maxmem: 512 * 1024 ** 2, maxdisk: 8 * 1024 ** 3, uptime: 60 },
   { id: "storage/pve1/local-lvm", type: "storage", node: "pve1", storage: "local-lvm" },
 ];
 
@@ -42,6 +43,9 @@ async function proxmoxDesktop(page: Page, { loggedIn = false } = {}) {
             if (path === "/nodes/pve1/qemu/100/snapshot" && method === "GET") return [{ name: "current", description: "You are here!" }, { name: "avant-maj", snaptime: 1_700_000_000 }];
             return "UPID:pve1:00000001";
           }
+          case "local_qemu_diagnostics": return { os: "linux", hostArch: "amd64", accelerator: "kvm", ready: true, qemuImg: { available: true }, qemuSystemArm64: { available: true }, qemuSystemAmd64: { available: true }, homebrew: { available: false } };
+          case "local_list_vms": case "local_list_containers": return [];
+          case "local_host_metrics": return { totalCores: 8, totalMemoryGib: 16, virtualizationCores: 6, virtualizationMemoryGib: 8, cpuUsage: 10, memoryUsage: 20, storageUsage: 30, computerName: "Test Host" };
           case "plugin:event|listen": return 1;
           default: return null;
         }
@@ -117,6 +121,22 @@ test("the detail page edits resources, grows a disk and takes snapshots", async 
   ]));
 });
 
+test("proxmox -> local -> proxmox: the session is restored once and never closed", async ({ page }) => {
+  await proxmoxDesktop(page, { loggedIn: true });
+  await page.goto("/");
+  await expect(page.getByText("web-01").first()).toBeVisible();
+  for (let i = 0; i < 2; i += 1) {
+    await page.getByRole("button", { name: "Local", exact: true }).click();
+    await expect(page.getByText("web-01")).toHaveCount(0);
+    await page.getByRole("button", { name: "Proxmox", exact: true }).click();
+    await expect(page.getByText("web-01").first()).toBeVisible({ timeout: 1000 });
+  }
+  const count = (cmd: string) => page.evaluate((cmd) => (window as any).testCalls.filter((c: any) => c.cmd === cmd).length, cmd);
+  expect(await count("pve_restore")).toBe(1);
+  expect(await count("pve_login")).toBe(0);
+  expect(await count("pve_logout")).toBe(0);
+});
+
 test("the mode chooser offers Proxmox VE", async ({ page }) => {
   await proxmoxDesktop(page);
   await page.addInitScript(() => window.localStorage.setItem("auxinux-virtua-desktop-mode", "unset"));
@@ -130,10 +150,50 @@ test("consoles ask Proxmox for a VM screen and a container shell", async ({ page
   await expect(page.getByText("pve1").first()).toBeVisible();
   await page.goto("/#/console/pve-100");
   await expect(page.getByRole("button", { name: "Ctrl+Alt+Del" })).toBeVisible();
-  await page.goto("/#/console/pve-200");
+  await page.goto("/#/console/pve-201");
   const consoles = () => page.evaluate(() => (window as any).testCalls.filter((c: any) => c.cmd === "pve_console").map((c: any) => c.args));
   await expect.poll(consoles).toEqual(expect.arrayContaining([
-    { node: "pve1", kind: "qemu", vmid: 100, mode: "vnc" },
-    { node: "pve1", kind: "lxc", vmid: 200, mode: "text" },
+    expect.objectContaining({ node: "pve1", kind: "qemu", vmid: 100, mode: "vnc" }),
+    expect.objectContaining({ node: "pve1", kind: "lxc", vmid: 201, mode: "text" }),
   ]));
+  // Not first in the mode of the machine shown before.
+  expect((await consoles()).filter((c: any) => c.vmid === 100 ? c.mode !== "vnc" : c.mode !== "text")).toEqual([]);
+});
+
+const consoleCalls = (page: Page, vmid: number) => page.evaluate((vmid) => (window as any).testCalls.filter((c: any) => c.cmd === "pve_console" && c.args.vmid === vmid).length, vmid);
+
+test("a lost screen comes back by itself with a new ticket", async ({ page }) => {
+  await proxmoxDesktop(page, { loggedIn: true });
+  let sockets = 0;
+  await page.routeWebSocket("ws://127.0.0.1:9/relay", (ws) => {
+    sockets += 1;
+    void ws.close({ code: 1001, reason: "restart" });
+  });
+  await page.goto("/#/console/pve-100");
+  await expect.poll(() => sockets).toBe(1);
+  const before = await consoleCalls(page, 100);
+  await expect(page.getByText(/Reconnexion…/)).toBeVisible();
+  await expect.poll(() => sockets, { timeout: 8000 }).toBeGreaterThanOrEqual(3);
+  expect(await consoleCalls(page, 100)).toBeGreaterThanOrEqual(before + 2);
+});
+
+test("a terminal sends its size first, and Enter reopens it once closed", async ({ page }) => {
+  await proxmoxDesktop(page, { loggedIn: true });
+  const sockets: string[][] = [];
+  await page.routeWebSocket("ws://127.0.0.1:9/relay", (ws) => {
+    const messages: string[] = [];
+    sockets.push(messages);
+    ws.onMessage((message) => {
+      messages.push(String(message));
+      if (String(message).includes("exit")) void ws.close({ code: 1000 });
+    });
+  });
+  await page.goto("/#/console/pve-201");
+  await expect.poll(() => sockets[0]?.[0] ?? "").toMatch(/"type":"resize","cols":\d+,"rows":\d+/);
+  await page.keyboard.insertText("exit");
+  await expect.poll(() => sockets[0].length).toBeGreaterThan(1);
+  await page.waitForTimeout(1500);
+  expect(sockets).toHaveLength(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => sockets.length).toBe(2);
 });
