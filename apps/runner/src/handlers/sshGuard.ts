@@ -112,7 +112,9 @@ export function startSshGuard(hooks: SshGuardHooks, spawner: Spawner = (c, a) =>
     try {
       child = spawner("journalctl", [
         "-f", "-n", "0", "-o", "cat", "--no-pager",
-        "SYSLOG_IDENTIFIER=sshd", "+", "SYSLOG_IDENTIFIER=sshd-session", "+", "SYSLOG_IDENTIFIER=sshd-auth",
+        // _UID is set by journald itself: any local account can write lines
+        // that claim to be sshd (`logger -t sshd`) and get an address banned.
+        "SYSLOG_IDENTIFIER=sshd", "_UID=0", "+", "SYSLOG_IDENTIFIER=sshd-session", "_UID=0", "+", "SYSLOG_IDENTIFIER=sshd-auth", "_UID=0",
       ]);
     } catch (err) {
       console.warn("[ssh-guard] cannot start journalctl:", err instanceof Error ? err.message : err);

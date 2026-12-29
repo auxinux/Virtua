@@ -79,17 +79,25 @@ export function runPbsClient(conn: PbsConnection | null, args: string[], opts: R
     }
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (c: Buffer) => {
-      if (stdout.length < 64 * 1024 * 1024) stdout += c.toString();
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (c: string) => {
+      if (stdout.length < 64 * 1024 * 1024) stdout += c;
     });
-    child.stderr.on("data", (c: Buffer) => {
-      stderr = (stderr + c.toString()).slice(-64 * 1024);
+    child.stderr.on("data", (c: string) => {
+      stderr = (stderr + c).slice(-64 * 1024);
     });
     const tick = opts.onTick ? setInterval(() => { void Promise.resolve(opts.onTick!()).catch(() => {}); }, 3000) : undefined;
-    const timer = opts.timeoutMs ? setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs) : undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const timer = opts.timeoutMs ? setTimeout(() => {
+      stderr += `\nno answer after ${Math.round(opts.timeoutMs! / 1000)} s`;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    }, opts.timeoutMs) : undefined;
     const done = () => {
       if (tick) clearInterval(tick);
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
     };
     child.on("error", (error: NodeJS.ErrnoException) => {
       done();

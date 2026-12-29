@@ -168,10 +168,10 @@ export function convertedDomainXml(xml: string, overlayPath: string, flatPath: s
   if (!disk || disk.source !== overlayPath) throw new Error("The VM's disk is not the disposable overlay");
   const escaped = flatPath.replace(/&/g, "&amp;").replace(/'/g, "&apos;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   const nextBlock = disk.block
-    .replace(/(<source\b[^>]*\bfile=)(['"])[^'"]+\2/i, `$1$2${escaped}$2`)
+    .replace(/(<source\b[^>]*\bfile=)(['"])[^'"]+\2/i, (_m, head: string, q: string) => `${head}${q}${escaped}${q}`)
     .replace(/\s*<transient\b[^>]*\/>/i, "")
     // A libvirt-detected backing chain of the overlay must not survive.
     .replace(/\s*<backingStore\b[\s\S]*?<\/backingStore>/i, "")
     .replace(/\s*<backingStore\s*\/>/i, "");
-  return mergeVirtuaMetadata(xml.replace(disk.block, nextBlock), { disposable: undefined });
+  return mergeVirtuaMetadata(xml.replace(disk.block, () => nextBlock), { disposable: undefined });
 }

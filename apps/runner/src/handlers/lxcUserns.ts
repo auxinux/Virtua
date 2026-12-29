@@ -15,6 +15,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import * as fs from "fs/promises";
 import * as path from "path";
+import { writeFileAtomic } from "./atomicFile.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,15 +68,21 @@ let cachedBase: number | undefined;
 /** root's id base, writing /etc/subuid + /etc/subgid entries when missing. */
 export async function ensureRootSubIds(): Promise<number> {
   if (cachedBase !== undefined) return cachedBase;
-  const subuid = await fs.readFile(SUBUID_FILE, "utf8").catch(() => "");
-  const subgid = await fs.readFile(SUBGID_FILE, "utf8").catch(() => "");
+  // Only a missing file is empty: an unreadable one must not be rewritten
+  // without the other users' ranges.
+  const read = (file: string) => fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const subuid = await read(SUBUID_FILE);
+  const subgid = await read(SUBGID_FILE);
   const plan = planRootSubIds(subuid, subgid);
   if (plan.append) {
     const entry = `root:${plan.base}:${IDMAP_SIZE}\n`;
     // Drop a partial/mismatched root line before writing ours.
     const strip = (text: string) => text.split("\n").filter((l) => !/^\s*(root|0):/.test(l)).join("\n").replace(/\n*$/, "\n").replace(/^\n$/, "");
-    await fs.writeFile(SUBUID_FILE, strip(subuid) + entry);
-    await fs.writeFile(SUBGID_FILE, strip(subgid) + entry);
+    await writeFileAtomic(SUBUID_FILE, strip(subuid) + entry);
+    await writeFileAtomic(SUBGID_FILE, strip(subgid) + entry);
   }
   cachedBase = plan.base;
   return plan.base;

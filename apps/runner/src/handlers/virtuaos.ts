@@ -2,6 +2,7 @@ import { execFile } from "child_process";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { freeBytes } from "./diskSpace";
 import {
   KERNEL_META_PACKAGES,
   VIRTUAOS_CHANNEL_KEYS,
@@ -230,6 +231,13 @@ export async function setKernelChannel(params: { channel?: unknown }, env: Virtu
     const channelContent = await readOptional(channelFile);
     const previous = readChannelFile(channelContent).kernelChannel;
     const sourcesContent = await readOptional(sourcesFile);
+
+    // A kernel that does not fit in /boot is installed halfway and may be the
+    // one the machine tries to start.
+    const kernelBytes = 150 * 1024 * 1024;
+    if ((await freeBytes(hostPath(env, "/boot")) ?? Infinity) < kernelBytes && (await installedPackages(env, [VIRTUAOS_REPOS.kernel.meta[channel]])).length === 0) {
+      throw new Error("Not enough free space in /boot for the new kernel (150 MB needed): remove an old kernel first (apt autoremove --purge)");
+    }
 
     // 2. Backups. A file that did not exist is "restored" by removing it.
     if (sourcesContent !== null) await fs.copyFile(sourcesFile, sourcesBak);

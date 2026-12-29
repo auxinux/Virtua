@@ -8,22 +8,33 @@ import * as path from "path";
 
 import { resolveCompressor, resolveCompressorForFilename, retargetArchiveExt, decompressorFor, runTarPipeline } from "./compression.js";
 import type { ProgressEmitter } from "../runner.js";
-import { isExternalRootfs, buildBackupTarArgs, checkSnapshotRestorable } from "./lxcLayout.js";
-import { auditLxcRootfsPermissions, isProtectedHostDir } from "./lxcRootfsGuard.js";
+import { isExternalRootfs, buildBackupTarArgs, checkSnapshotRestorable, retargetContainerConfig, XATTR_ARGS } from "./lxcLayout.js";
+import { auditLxcRootfsPermissions, isProtectedHostDir, listLxcRootfs } from "./lxcRootfsGuard.js";
+import { copyContainerTree, isPopulatedDir, readGuestFile, readGuestRegularFile, treeSizeBytes, withGuestDir, writeGuestFile } from "./lxcGuestFs.js";
+import { withGuestOp, withKeyedLock, type GuestOp } from "./guestOps.js";
+import { ReadCache } from "./readCache.js";
+import { writeFileAtomic } from "./atomicFile.js";
+import { assertFreeSpace, freeBytes } from "./diskSpace.js";
+import { clampTail, processStartTicks, processUptimeSeconds, readFileTail } from "./procFs.js";
 import { buildPveCtConf, buildPveLxcConfig, ctNicIpv4, lxcIncludeCandidates, parsePveCtConfig, parseSnapshotRef, pveOstypeFromOsRelease, validatePbsConnection, type PruneKeep } from "./pbsConfig.js";
 import { backupToPbs, prunePbsGroup, readPbsBlob, restorePbsArchive } from "./pbsClient.js";
 import { IDMAP_SIZE, applyUnprivilegedConfig, ensureRootSubIds, listFileCaps, parseIdmap, restoreFileCaps, shiftOwnership, usernsExecPrefix, usernsIncludeFor } from "./lxcUserns.js";
 import { buildUsbConfigBlock, parseUsbMarkers, removeUsbBlocks, rewriteUsbBlocks } from "./lxcUsb.js";
 import { sanitizeRestoredLxcConfig } from "./lxcRestoreConfig.js";
 
+export { readGuestRegularFile };
+
 const execFileAsync = promisify(execFile);
 
 const LXC_DIR = process.env.LXC_DIR ?? "/var/lib/lxc";
 const AUXINUX_DATA_DIR = process.env.AUXINUX_DATA_DIR ?? "/var/lib/auxinuxvirtual";
-const TEMPLATE_CACHE_FILE = "/var/tmp/auxinux-lxc-templates.json";
 const TEMPLATE_CACHE_TTL = 6 * 60 * 60 * 1000;
 const LXC_IMAGE_SERVER = (process.env.LXC_IMAGE_SERVER ?? "https://images.linuxcontainers.org").replace(/\/+$/, "");
 const LXC_DOWNLOAD_CACHE_DIR = process.env.LXC_DOWNLOAD_CACHE_DIR ?? "/var/cache/lxc/download";
+// Not in /var/tmp: any local user could plant the file (or a link) there.
+const TEMPLATE_CACHE_FILE = path.join(path.dirname(LXC_DOWNLOAD_CACHE_DIR), "auxinux-templates.json");
+const LXC_LOG_DIR = process.env.LXC_LOG_DIR ?? "/var/log/lxc";
+const CGROUP_ROOT = process.env.CGROUP_ROOT ?? "/sys/fs/cgroup";
 const LXC_TEMPLATE_CONFIG_DIR = process.env.LXC_TEMPLATE_CONFIG_DIR ?? "/usr/share/lxc/config";
 const LXC_SNAPSHOT_DIR = process.env.LXC_SNAPSHOT_DIR ?? path.join(path.dirname(LXC_DIR), "lxcsnaps");
 const LXC_MANUAL_SNAPSHOT_DIR = process.env.LXC_MANUAL_SNAPSHOT_DIR ?? path.join(AUXINUX_DATA_DIR, "snapshots", "lxc");
@@ -133,53 +144,101 @@ export function assertLxcParams(p: Record<string, unknown> | undefined): void {
   if (p.dnsServers !== undefined) {
     if (!Array.isArray(p.dnsServers) || p.dnsServers.some((d) => net.isIP(str(d)) === 0)) bad("DNS server list");
   }
+  // Numbers are interpolated into config lines too: a string or an array
+  // ("512\nlxc.hook…") must not get there.
+  for (const [field, min, max] of [["cpuCores", 0.01, 4096], ["memoryMb", 16, 64 * 1024 * 1024], ["diskGb", 1, 1024 * 1024]] as const) {
+    const v = p[field];
+    if (v !== undefined && !(typeof v === "number" && v >= min && v <= max)) bad(field);
+  }
+  if (p.index !== undefined && !(Number.isInteger(p.index) && (p.index as number) >= 0 && (p.index as number) < 100)) bad("network interface index");
+  for (const field of ["debRepoUrl", "kernelRepoUrl"]) {
+    if (p[field] !== undefined && p[field] !== "" && !/^https?:\/\/[^\s\\'"]+$/.test(str(p[field]))) bad(field);
+  }
   // Belt and braces: no control character in any top-level string parameter.
   for (const [key, value] of Object.entries(p)) {
     if (typeof value === "string" && /[\r\n\0]/.test(value) && key !== "description") bad(key);
   }
 }
 
-const LXC_VALIDATED_ACTIONS = new Set([
-  "lxc_create", "lxc_update_config", "lxc_net_add", "lxc_net_update", "lxc_rename",
-  "lxc_restore_backup", "lxc_restore_pbs", "lxc_delete", "lxc_action",
+const reads = new ReadCache();
+/** Long enough to absorb several browsers and the watchers, short enough to go unnoticed. */
+const READ_TTL_MS = 1000;
+
+const READ_ACTIONS = new Set([
+  "lxc_containers", "lxc_rootfs_permission_audit", "lxc_info", "lxc_stats", "lxc_logs", "lxc_net_list",
+  "lxc_templates", "lxc_cache_list", "lxc_snapshot_list",
+]);
+/** Actions that do not work on one container given by `name`. */
+const NAMELESS_ACTIONS = new Set([
+  "lxc_containers", "lxc_rootfs_permission_audit", "lxc_templates", "lxc_cache_template", "lxc_cache_list",
+  "lxc_cache_delete", "lxc_cache_delete_entry",
 ]);
 
 export async function handleLxc(action: string, params: unknown, emit?: ProgressEmitter): Promise<unknown> {
-  const p = params as Record<string, unknown>;
-  if (LXC_VALIDATED_ACTIONS.has(action)) assertLxcParams(p);
+  const p = (params ?? {}) as Record<string, unknown>;
+  // The name becomes a path component under /var/lib/lxc and the snapshot
+  // directory: ".." in a delete, rollback or backup would act on the parent.
+  if (!NAMELESS_ACTIONS.has(action) && (typeof p.name !== "string" || !p.name)) throw new Error("Invalid container name");
+  assertLxcParams(p);
+  if (READ_ACTIONS.has(action)) return runLxcAction(action, p, emit);
+  reads.invalidate();
+  try {
+    return await runLxcAction(action, p, emit);
+  } finally {
+    reads.invalidate();
+  }
+}
+
+/** Run an operation that owns the container's files until it ends (see guestOps.ts). */
+function exclusive<T>(names: unknown | unknown[], label: string, fn: (op: GuestOp) => Promise<T>): Promise<T> {
+  return withGuestOp("ct", (Array.isArray(names) ? names : [names]) as string[], label, fn);
+}
+
+/** Same, for an operation that only reads the container: it may be started meanwhile. */
+function exclusiveRead<T>(name: string, label: string, fn: () => Promise<T>): Promise<T> {
+  return exclusive(name, label, (op) => { op.allowStart = true; return fn(); });
+}
+
+/** Short change (config, device) that may also happen while a backup reads the container. */
+function compatible<T>(name: string, label: string, fn: () => Promise<T>): Promise<T> {
+  return withGuestOp("ct", name, label, fn, { starting: true });
+}
+
+async function runLxcAction(action: string, p: Record<string, unknown>, emit?: ProgressEmitter): Promise<unknown> {
+  const name = p.name as string;
   switch (action) {
-    case "lxc_containers": return listContainers();
-    case "lxc_rootfs_permission_audit": return runLxcRootfsAudit(p?.poolPaths);
-    case "lxc_create": return createContainer(p);
-    case "lxc_delete": return deleteContainer(p.name as string);
-    case "lxc_action": return containerAction(p.name as string, p.action as string);
-    case "lxc_info": return getContainerInfo(p.name as string);
-    case "lxc_stats": return getContainerStats(p.name as string);
-    case "lxc_logs": return getContainerLogs(p.name as string, (p.tail as number) ?? 100);
-    case "lxc_update_config": return updateContainerConfig(p);
-    case "lxc_net_list": return listLxcNics(p.name as string);
-    case "lxc_net_add": return addLxcNic(p);
-    case "lxc_net_update": return updateLxcNic(p);
-    case "lxc_net_delete": return deleteLxcNic(p.name as string, p.index as number);
-    case "lxc_rename": return renameContainer(p.name as string, p.newName as string);
-    case "lxc_make_unprivileged": return makeContainerUnprivileged(p.name as string);
+    case "lxc_containers": return reads.get("list", READ_TTL_MS, listContainers);
+    case "lxc_rootfs_permission_audit": return runLxcRootfsAudit(p.poolPaths);
+    case "lxc_create": return exclusive(name, "creation", () => createContainer(p));
+    case "lxc_delete": return exclusive(name, "deletion", () => deleteContainer(name));
+    case "lxc_action": return containerAction(name, p.action as string);
+    case "lxc_info": return reads.get(`info:${name}`, READ_TTL_MS, () => getContainerInfo(name));
+    case "lxc_stats": return reads.get(`stats:${name}`, READ_TTL_MS, () => getContainerStats(name));
+    case "lxc_logs": return getContainerLogs(name, p.tail);
+    case "lxc_update_config": return compatible(name, "configuration change", () => updateContainerConfig(p));
+    case "lxc_net_list": return listLxcNics(name);
+    case "lxc_net_add": return compatible(name, "network change", () => addLxcNic(p));
+    case "lxc_net_update": return compatible(name, "network change", () => updateLxcNic(p));
+    case "lxc_net_delete": return compatible(name, "network change", () => deleteLxcNic(name, p.index as number));
+    case "lxc_rename": return exclusive([name, p.newName], "rename", () => renameContainer(name, p.newName as string));
+    case "lxc_make_unprivileged": return exclusive(name, "conversion to unprivileged", () => makeContainerUnprivileged(name));
     case "lxc_templates": return getTemplates((p.refresh as boolean) ?? false);
     case "lxc_cache_template": return cacheTemplate(p);
     case "lxc_cache_list": return listCache();
     case "lxc_cache_delete": return clearCache();
     case "lxc_cache_delete_entry": return deleteCacheEntry(p.dist as string, p.release as string);
-    case "lxc_snapshot_create": return createSnapshot(p.name as string, p.snapName as string, p.description as string | undefined, p.freeze === true, emit);
-    case "lxc_snapshot_list": return listSnapshots(p.name as string);
-    case "lxc_snapshot_rollback": return rollbackSnapshot(p.name as string, p.snapName as string);
-    case "lxc_snapshot_delete": return deleteSnapshot(p.name as string, p.snapName as string);
-    case "lxc_backup": return backupContainer(p, emit);
-    case "lxc_restore_backup": return restoreContainerBackup(p);
-    case "lxc_restore_pbs": return restoreContainerFromPbs(p, emit);
-    case "lxc_backup_pbs": return backupContainerToPbs(p, emit);
-    case "lxc_usb_attach": return attachUsbDevice(p);
-    case "lxc_usb_detach": return detachUsbDevice(p);
-    case "lxc_gpu_attach": return attachGpuDevice(p);
-    case "lxc_gpu_detach": return detachGpuDevice(p);
+    case "lxc_snapshot_create": return exclusive(name, "snapshot", (op) => createSnapshot(name, p.snapName as string, op, p.description as string | undefined, p.freeze === true, emit));
+    case "lxc_snapshot_list": return listSnapshots(name);
+    case "lxc_snapshot_rollback": return exclusive(name, "snapshot rollback", () => rollbackSnapshot(name, p.snapName as string));
+    case "lxc_snapshot_delete": return exclusiveRead(name, "snapshot deletion", () => deleteSnapshot(name, p.snapName as string));
+    case "lxc_backup": return exclusiveRead(name, "backup", () => backupContainer(p, emit));
+    case "lxc_restore_backup": return exclusive(name, "restore", () => restoreContainerBackup(p));
+    case "lxc_restore_pbs": return exclusive(name, "restore", () => restoreContainerFromPbs(p, emit));
+    case "lxc_backup_pbs": return exclusiveRead(name, "backup", () => backupContainerToPbs(p, emit));
+    case "lxc_usb_attach": return compatible(name, "USB attach", () => attachUsbDevice(p));
+    case "lxc_usb_detach": return compatible(name, "USB detach", () => detachUsbDevice(p));
+    case "lxc_gpu_attach": return compatible(name, "GPU attach", () => attachGpuDevice(p));
+    case "lxc_gpu_detach": return compatible(name, "GPU detach", () => detachGpuDevice(p));
     default: throw new Error(`Unknown lxc action: ${action}`);
   }
 }
@@ -191,24 +250,27 @@ export async function handleLxc(action: string, params: unknown, emit?: Progress
  */
 const LXC_ATTACH_TIMEOUT_MS = 60_000;
 
+/**
+ * A stuck LXC monitor makes these commands wait forever, and the caller's lock
+ * with them. lxc-stop itself waits 60 s before killing the container.
+ */
+const LXC_TIMEOUTS_MS: Record<string, number> = {
+  "lxc-attach": LXC_ATTACH_TIMEOUT_MS,
+  "lxc-info": 30_000,
+  "lxc-ls": 60_000,
+  "lxc-freeze": 60_000,
+  "lxc-unfreeze": 60_000,
+  "lxc-start": 5 * 60_000,
+  "lxc-stop": 5 * 60_000,
+};
+
 async function lxcCmd(cmd: string, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync(cmd, args, {
     maxBuffer: 5 * 1024 * 1024,
-    ...(cmd === "lxc-attach" ? { timeout: LXC_ATTACH_TIMEOUT_MS, killSignal: "SIGKILL" as const } : {}),
+    timeout: LXC_TIMEOUTS_MS[cmd] ?? 0,
+    killSignal: "SIGKILL",
   });
   return stdout;
-}
-
-/** Elapsed running time (seconds) of a host process, via `ps -o etimes=`. */
-async function processUptimeSeconds(pid: number): Promise<number | undefined> {
-  if (!Number.isFinite(pid) || pid <= 0) return undefined;
-  try {
-    const { stdout } = await execFileAsync("ps", ["-o", "etimes=", "-p", String(pid)]);
-    const secs = parseInt(stdout.trim(), 10);
-    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function errorMessage(error: unknown): string {
@@ -259,8 +321,12 @@ async function ensureStableUsbLink(vendorId: string, productId: string, bus?: st
   await fs.access(currentHostPath);
   await fs.mkdir(STABLE_USB_DIR, { recursive: true });
   const stablePath = stableUsbHostPath(vendorId, productId);
-  await fs.rm(stablePath, { force: true });
-  await fs.symlink(currentHostPath, stablePath);
+  if (await fs.readlink(stablePath).catch(() => "") !== currentHostPath) {
+    const tmp = `${stablePath}.${process.pid}.tmp`;
+    await fs.rm(tmp, { force: true });
+    await fs.symlink(currentHostPath, tmp);
+    await fs.rename(tmp, stablePath);
+  }
   return { ...resolved, currentHostPath, stablePath };
 }
 
@@ -268,7 +334,6 @@ function parseLxcUsbDevices(cfg: string) {
   return [...cfg.matchAll(/^#\s*auxinux\.usb\s+([0-9a-f]{4}):([0-9a-f]{4})(?:\s+bus=(\d{3})\s+device=(\d{3}))?(?:\s+persistent=(true|false))?/gim)].map((match) => {
     const [, vendorId, productId, bus, device, persistentRaw] = match;
     const persistent = persistentRaw !== "false";
-    if (persistent) ensureStableUsbLink(vendorId, productId).catch(() => {});
     return {
       type: "usb" as const,
       id: `${vendorId}:${productId}${bus && device ? `:${bus}:${device}` : ""}`,
@@ -593,6 +658,14 @@ async function ensureCachedLxcTemplate(spec: LxcTemplateSpec): Promise<CachedLxc
 
   await fs.writeFile(path.join(cacheDir, "index.json"), JSON.stringify(entry, null, 2));
   await fs.unlink(TEMPLATE_CACHE_FILE).catch(() => {});
+  // The images are rebuilt every day: without this each creation could leave
+  // another few hundred megabytes on the system disk. The previous build stays,
+  // another creation may be unpacking it.
+  const builds = (await fs.readdir(path.dirname(cacheDir), { withFileTypes: true }).catch(() => []))
+    .filter((dirent) => dirent.isDirectory()).map((dirent) => dirent.name).sort().reverse();
+  for (const old of builds.filter((build) => build !== entry.build).slice(1)) {
+    await fs.rm(path.join(path.dirname(cacheDir), old), { recursive: true, force: true }).catch(() => {});
+  }
   return { entry, cacheDir, metaPath, rootfsPath };
 }
 
@@ -639,10 +712,9 @@ async function containerRootfsPath(name: string): Promise<string> {
       // Other backings (zfs:, btrfs:, lvm:, overlayfs:…) are mounted by LXC at
       // the legacy /var/lib/lxc/<name>/rootfs mountpoint, so we must fall back
       // to that path rather than treat the backing spec as a filesystem path.
-      if (raw.startsWith("dir:")) {
-        const cleaned = raw.slice("dir:".length).trim();
-        if (cleaned) return cleaned;
-      }
+      // A bare absolute path is the same thing (LXC detects the backing).
+      const cleaned = raw.startsWith("dir:") ? raw.slice("dir:".length).trim() : raw;
+      if (raw.startsWith("dir:") ? cleaned : await fs.stat(cleaned).then((st) => st.isDirectory(), () => false)) return cleaned;
     }
   } catch {
     /* fall through to legacy path */
@@ -654,90 +726,37 @@ async function containerRootfsPath(name: string): Promise<string> {
  * SÉCURITÉ — écritures host-root dans un rootfs de conteneur.
  * Le contenu du rootfs est contrôlé par le root du conteneur : il peut
  * remplacer `etc` (ou un fichier cible) par un symlink vers un chemin de
- * l'hôte. `fs.writeFile`/`fs.readFile` suivent les symlinks, ce qui
- * transformerait ces écritures (rename, restore, MAJ DNS/réseau) en
- * écrasement de fichiers arbitraires de l'hôte. On refuse donc tout composant
- * symlink et on ouvre les fichiers finaux avec O_EXCL / O_NOFOLLOW.
+ * l'hôte, y compris pendant l'opération. Tout passe par lxcGuestFs.ts :
+ * répertoires ouverts un à un sans suivre de lien et gardés ouverts.
  */
-async function resolveRootfsDir(name: string, relDir: string): Promise<string> {
-  let current = await containerRootfsPath(name);
-  await fs.mkdir(current, { recursive: true });
-  for (const segment of relDir.split("/").filter(Boolean)) {
-    current = path.join(current, segment);
-    const st = await fs.lstat(current).catch(() => null);
-    if (!st) {
-      await fs.mkdir(current);
-      // Unprivileged container: the new directory must belong to container
-      // root (its parent's owner), not to host root (= nobody inside).
-      const parent = await fs.lstat(path.dirname(current));
-      await fs.lchown(current, parent.uid, parent.gid);
-    } else if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error(`Refus d'écrire dans ${current} : symlink ou non-répertoire dans le rootfs du conteneur`);
-    }
-  }
-  return current;
-}
-
-async function writeRootfsFile(dir: string, fileName: string, content: string, mode = 0o644) {
-  const filePath = path.join(dir, fileName);
-  // Retire un éventuel symlink existant (ex: stub systemd-resolved) ; O_EXCL
-  // refuse ensuite d'ouvrir à travers un lien recréé entre-temps.
-  await fs.rm(filePath, { force: true }).catch(() => {});
-  const handle = await fs.open(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, mode);
-  try {
-    // Same owner as the directory: in an unprivileged container that is the
-    // shifted container root, so the guest can still edit the file.
-    const dirStat = await fs.lstat(dir);
-    await handle.chown(dirStat.uid, dirStat.gid);
-    await handle.chmod(mode);
-    await handle.writeFile(content);
-  } finally {
-    await handle.close();
-  }
-}
-
-async function readRootfsFile(dir: string, fileName: string): Promise<string | null> {
-  return readGuestRegularFile(path.join(dir, fileName));
-}
-
-/** Largest guest file the runner reads (os-release, hosts, interfaces...). */
-const GUEST_FILE_MAX_BYTES = 1024 * 1024;
-
-/**
- * B16 — read a small file from a tenant-controlled rootfs without letting the
- * tenant block the runner: O_NOFOLLOW (no symlink), O_NONBLOCK (a FIFO in
- * place of /etc/os-release used to block the open forever), then fstat on the
- * opened descriptor (no TOCTOU) and refuse anything that is not a regular file
- * or is too large. Returns null on any refusal.
- */
-export async function readGuestRegularFile(fullPath: string): Promise<string | null> {
-  let handle: fs.FileHandle | undefined;
-  try {
-    handle = await fs.open(fullPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    const st = await handle.stat();
-    if (!st.isFile() || st.size > GUEST_FILE_MAX_BYTES) return null;
-    const buf = Buffer.alloc(Math.min(st.size, GUEST_FILE_MAX_BYTES));
-    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-    return buf.subarray(0, bytesRead).toString("utf8");
-  } catch {
-    return null;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+async function withRootfsDir<T>(name: string, relDir: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  return withGuestDir(await containerRootfsPath(name), relDir, { create: true }, fn);
 }
 
 async function writeContainerHostname(name: string, hostname = name) {
-  const rootfsEtc = await resolveRootfsDir(name, "etc");
-  await writeRootfsFile(rootfsEtc, "hostname", `${hostname}\n`);
+  await withRootfsDir(name, "etc", async (etc) => {
+    await writeGuestFile(etc, "hostname", `${hostname}\n`);
 
-  const fallbackHosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
-  let hosts = (await readRootfsFile(rootfsEtc, "hosts")) ?? fallbackHosts;
-  if (/^127\.0\.1\.1\s+/m.test(hosts)) {
-    hosts = hosts.replace(/^127\.0\.1\.1\s+.*$/m, `127.0.1.1\t${hostname}`);
-  } else {
-    hosts = `${hosts.trimEnd()}\n127.0.1.1\t${hostname}\n`;
-  }
-  await writeRootfsFile(rootfsEtc, "hosts", hosts);
+    const fallbackHosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+    let hosts = (await readGuestRegularFile(`${etc}/hosts`)) ?? fallbackHosts;
+    if (/^127\.0\.1\.1\s+/m.test(hosts)) {
+      hosts = hosts.replace(/^127\.0\.1\.1\s+.*$/m, `127.0.1.1\t${hostname}`);
+    } else {
+      hosts = `${hosts.trimEnd()}\n127.0.1.1\t${hostname}\n`;
+    }
+    await writeGuestFile(etc, "hosts", hosts);
+  });
+}
+
+/** Read-modify-write of a container's config: one at a time, and never half a file on disk. */
+function editConfig(name: string, change: (cfg: string) => string): Promise<string> {
+  return withKeyedLock(`ct-config:${name}`, async () => {
+    const cfgPath = path.join(LXC_DIR, name, "config");
+    const before = await fs.readFile(cfgPath, "utf8");
+    const after = change(before);
+    if (after !== before) await writeFileAtomic(cfgPath, after);
+    return after;
+  });
 }
 
 async function createContainerFromDownloadedTemplate(name: string, spec: LxcTemplateSpec) {
@@ -747,11 +766,13 @@ async function createContainerFromDownloadedTemplate(name: string, spec: LxcTemp
   const metaDir = await fs.mkdtemp(path.join(os.tmpdir(), "auxinux-lxc-meta-"));
 
   await fs.rm(containerDir, { recursive: true, force: true }).catch(() => {});
+  // Not readable by the host's users: the unpacked rootfs still holds real setuid-root files.
+  await fs.mkdir(containerDir, { recursive: true, mode: 0o770 });
   await fs.mkdir(rootfsDir, { recursive: true });
 
   try {
     await execFileAsync("tar", ["-xJf", cached.metaPath, "-C", metaDir], { maxBuffer: 5 * 1024 * 1024 });
-    await execFileAsync("tar", ["--numeric-owner", "-xJf", cached.rootfsPath, "-C", rootfsDir], { maxBuffer: 5 * 1024 * 1024 });
+    await execFileAsync("tar", ["--numeric-owner", ...XATTR_ARGS, "-xJf", cached.rootfsPath, "-C", rootfsDir], { maxBuffer: 5 * 1024 * 1024 });
 
     let config = await readBestMetaConfig(metaDir);
     config = config
@@ -795,26 +816,29 @@ async function waitForInterface(name: string, timeoutMs = 15_000) {
 
 async function ensureLxcNetDefaults() {
   const configPath = "/etc/default/lxc-net";
-  const defaults = new Map<string, string>([
-    ["USE_LXC_BRIDGE", '"true"'],
+  const defaults: Array<[string, string]> = [
     ["LXC_BRIDGE", '"lxcbr0"'],
     ["LXC_ADDR", '"10.0.3.1"'],
     ["LXC_NETMASK", '"255.255.255.0"'],
     ["LXC_NETWORK", '"10.0.3.0/24"'],
     ["LXC_DHCP_RANGE", '"10.0.3.2,10.0.3.254"'],
     ["LXC_DHCP_MAX", '"253"'],
-  ]);
+  ];
 
-  let content = await fs.readFile(configPath, "utf8").catch(() => "");
-  for (const [key, value] of defaults.entries()) {
-    const regex = new RegExp(`^${key}=.*$`, "m");
-    if (regex.test(content)) {
-      content = content.replace(regex, `${key}=${value}`);
-    } else {
-      content += `${content.endsWith("\n") || !content ? "" : "\n"}${key}=${value}\n`;
-    }
-  }
-  await fs.writeFile(configPath, content);
+  let content = await fs.readFile(configPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const before = content;
+  const append = (key: string, value: string) => {
+    content += `${content.endsWith("\n") || !content ? "" : "\n"}${key}=${value}\n`;
+  };
+  if (/^USE_LXC_BRIDGE=.*$/m.test(content)) content = content.replace(/^USE_LXC_BRIDGE=.*$/m, 'USE_LXC_BRIDGE="true"');
+  else append("USE_LXC_BRIDGE", '"true"');
+  // The administrator's own subnet stays: resetting it to 10.0.3.0/24 because
+  // the bridge was down once would cut every container with a static address.
+  if (!/^LXC_[A-Z_]+=/m.test(content)) for (const [key, value] of defaults) append(key, value);
+  if (content !== before) await writeFileAtomic(configPath, content);
 }
 
 async function ensureLxcBridgeReady() {
@@ -1050,15 +1074,19 @@ async function sanitizeInvalidDhcpConfig(name: string) {
     const cfg = await fs.readFile(cfgPath, "utf8");
     const sanitized = stripInvalidDhcpAutoLines(cfg);
     if (sanitized !== cfg.trim()) {
-      await fs.writeFile(cfgPath, `${sanitized}\n`);
+      await writeFileAtomic(cfgPath, `${sanitized}\n`);
       return true;
     }
   } catch {}
   return false;
 }
 
-async function cleanupContainerArtifacts(name: string) {
+async function cleanupContainerArtifacts(name: string, keepRootfs = false) {
   try { await lxcCmd("lxc-stop", "-n", name, "-k"); } catch {}
+  if (keepRootfs) {
+    await fs.rm(path.join(LXC_DIR, name), { recursive: true, force: true }).catch(() => {});
+    return;
+  }
   try { await lxcCmd("lxc-destroy", "-n", name); } catch {}
   // If the rootfs was relocated onto a storage pool, lxc-destroy normally removes
   // it (it reads lxc.rootfs.path), but a failed destroy leaves it behind. Read the
@@ -1105,16 +1133,13 @@ async function getHostDnsServers() {
 }
 
 async function readContainerDns(name: string) {
-  const resolvPath = path.join(await containerRootfsPath(name), "etc", "resolv.conf");
-  try {
-    const resolvConf = await fs.readFile(resolvPath, "utf8");
-    return resolvConf
-      .split("\n")
-      .map((line) => line.match(/^\s*nameserver\s+(\S+)\s*$/)?.[1] ?? null)
-      .filter((value): value is string => !!value);
-  } catch {
-    return [];
-  }
+  // Through the guarded reader: with a FIFO in place of resolv.conf a plain
+  // read blocked one of Node's four I/O threads per poll, i.e. the whole runner.
+  const resolvConf = await readGuestFile(await containerRootfsPath(name), "etc", "resolv.conf") ?? "";
+  return resolvConf
+    .split("\n")
+    .map((line) => line.match(/^\s*nameserver\s+(\S+)\s*$/)?.[1] ?? null)
+    .filter((value): value is string => !!value);
 }
 
 async function writeContainerDns(name: string, dnsServers?: string[]) {
@@ -1124,10 +1149,9 @@ async function writeContainerDns(name: string, dnsServers?: string[]) {
   const effectiveDns = (requested.length > 0 ? requested : await getHostDnsServers()).filter((server) => net.isIP(server) !== 0);
   if (effectiveDns.length === 0) return;
 
-  const rootfsEtc = await resolveRootfsDir(name, "etc");
   const content = `${effectiveDns.map((server) => `nameserver ${server}`).join("\n")}\n`;
-  // writeRootfsFile retire un éventuel symlink (ex: stub systemd-resolved) avant d'écrire.
-  await writeRootfsFile(rootfsEtc, "resolv.conf", content);
+  // writeGuestFile retire un éventuel symlink (ex: stub systemd-resolved) avant d'écrire.
+  await withRootfsDir(name, "etc", (etc) => writeGuestFile(etc, "resolv.conf", content));
 }
 
 /**
@@ -1159,8 +1183,7 @@ async function overwriteAptSources(name: string, dist: string, release: string, 
   if (dist.trim().toLowerCase() !== "debian") return; // only Debian is supported for now
   const suite = debianSuite(release);
   if (!debRepoUrl || !suite) return;
-  const aptDir = await resolveRootfsDir(name, "etc/apt");
-  const aptSourcesDir = await resolveRootfsDir(name, "etc/apt/sources.list.d");
+  const writeSource = (relDir: string, file: string, content: string) => withRootfsDir(name, relDir, (dir) => writeGuestFile(dir, file, content));
 
   const base = debRepoUrl.replace(/\/*$/, "/");
   const components = "main contrib non-free non-free-firmware";
@@ -1170,16 +1193,16 @@ async function overwriteAptSources(name: string, dist: string, release: string, 
     `deb ${base} ${suite}-updates ${components}`,
     "",
   ].join("\n");
-  await writeRootfsFile(aptDir, "sources.list", sources);
+  await writeSource("etc/apt", "sources.list", sources);
 
   // Debian 12+ may also ship a deb822 file that would shadow sources.list — clear it.
-  await writeRootfsFile(aptSourcesDir, "debian.sources", "").catch(() => {});
+  await writeSource("etc/apt/sources.list.d", "debian.sources", "").catch(() => {});
 
   if (kernelRepoUrl) {
     // Flat, unsigned repo: "deb [trusted=yes] <url> ./" (no trailing slash on URL).
     const kbase = kernelRepoUrl.replace(/\/+$/, "");
-    await writeRootfsFile(
-      aptSourcesDir,
+    await writeSource(
+      "etc/apt/sources.list.d",
       "virtua-kernel.list",
       `# Managed by AuxiNux Virtua\ndeb [trusted=yes] ${kbase} ./\n`,
     ).catch(() => {});
@@ -1191,8 +1214,7 @@ async function configureContainerNetwork(name: string, ipv4?: string, gateway?: 
   // si un répertoire du rootfs est un symlink, on n'écrit simplement pas.
   const tryWriteRootfs = async (relDir: string, fileName: string, content: string, mode?: number) => {
     try {
-      const dir = await resolveRootfsDir(name, relDir);
-      await writeRootfsFile(dir, fileName, content, mode);
+      await withRootfsDir(name, relDir, (dir) => writeGuestFile(dir, fileName, content, mode));
     } catch { /* best-effort */ }
   };
   const normalizedIpv4 = normalizeIpv4Cidr(ipv4);
@@ -1259,13 +1281,14 @@ async function configureContainerNetwork(name: string, ipv4?: string, gateway?: 
         "IPV6INIT=no",
       ].filter(Boolean) as string[];
   try {
-    const ifcfgDir = await resolveRootfsDir(name, "etc/sysconfig/network-scripts");
-    await writeRootfsFile(ifcfgDir, "ifcfg-eth0", ifcfgLines.join("\n") + "\n");
-    if (!isDhcp && gateway && !onLink) {
-      await writeRootfsFile(ifcfgDir, "route-eth0", `${gateway}/32 dev eth0\ndefault via ${gateway} dev eth0\n`);
-    } else {
-      await fs.rm(path.join(ifcfgDir, "route-eth0"), { force: true }).catch(() => {});
-    }
+    await withRootfsDir(name, "etc/sysconfig/network-scripts", async (dir) => {
+      await writeGuestFile(dir, "ifcfg-eth0", ifcfgLines.join("\n") + "\n");
+      if (!isDhcp && gateway && !onLink) {
+        await writeGuestFile(dir, "route-eth0", `${gateway}/32 dev eth0\ndefault via ${gateway} dev eth0\n`);
+      } else {
+        await fs.rm(`${dir}/route-eth0`, { force: true }).catch(() => {});
+      }
+    });
   } catch { /* best-effort */ }
 
   // ── 4. ifupdown (Debian/Ubuntu without NM, Alpine) ────────────────────────
@@ -1299,9 +1322,10 @@ async function configureContainerNetwork(name: string, ipv4?: string, gateway?: 
     block = lines.join("\n") + "\n";
   }
   try {
-    const netIfacesDir = await resolveRootfsDir(name, "etc/network");
-    const existingIfaces = (await readRootfsFile(netIfacesDir, "interfaces")) ?? "";
-    await writeRootfsFile(netIfacesDir, "interfaces", replaceIfupdownEth0Config(existingIfaces, block));
+    await withRootfsDir(name, "etc/network", async (dir) => {
+      const existingIfaces = (await readGuestRegularFile(`${dir}/interfaces`)) ?? "";
+      await writeGuestFile(dir, "interfaces", replaceIfupdownEth0Config(existingIfaces, block));
+    });
   } catch { /* best-effort */ }
 
   // ── 5. systemd-networkd (Ubuntu Server / Debian without NM) ──────────────
@@ -1349,14 +1373,10 @@ async function configureContainerNetwork(name: string, ipv4?: string, gateway?: 
 
   // ── 7. Boot-time fallback for DHCP inside systemd-based containers ───────
   try {
-    const systemdDir = await resolveRootfsDir(name, "etc/systemd/system");
-    const servicePath = path.join(systemdDir, "auxinux-eth0-bootstrap.service");
+    const removeFrom = (relDir: string, file: string) => withRootfsDir(name, relDir, (dir) => fs.rm(`${dir}/${file}`, { force: true })).catch(() => {});
 
     if (isDhcp) {
-      const binDir = await resolveRootfsDir(name, "usr/local/sbin");
-      const wantsDir = await resolveRootfsDir(name, "etc/systemd/system/multi-user.target.wants");
-      const wantsLink = path.join(wantsDir, "auxinux-eth0-bootstrap.service");
-      await writeRootfsFile(binDir, "auxinux-eth0-bootstrap.sh", `#!/bin/sh
+      await withRootfsDir(name, "usr/local/sbin", (dir) => writeGuestFile(dir, "auxinux-eth0-bootstrap.sh", `#!/bin/sh
 set -eu
 [ -e /sys/class/net/eth0 ] || exit 0
 ip link set eth0 up || true
@@ -1386,8 +1406,8 @@ if command -v udhcpc >/dev/null 2>&1; then
   udhcpc -i eth0 -q -n >/dev/null 2>&1 || true
 fi
 exit 0
-`, 0o755);
-      await writeRootfsFile(systemdDir, "auxinux-eth0-bootstrap.service", `[Unit]
+`, 0o755));
+      await withRootfsDir(name, "etc/systemd/system", (dir) => writeGuestFile(dir, "auxinux-eth0-bootstrap.service", `[Unit]
 Description=AuxiNux LXC eth0 DHCP bootstrap
 After=network-pre.target
 Wants=network-pre.target
@@ -1399,20 +1419,28 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-`);
-      await fs.rm(wantsLink, { force: true }).catch(() => {});
-      await fs.symlink("../auxinux-eth0-bootstrap.service", wantsLink).catch(() => {});
+`));
+      await withRootfsDir(name, "etc/systemd/system/multi-user.target.wants", async (dir) => {
+        await fs.rm(`${dir}/auxinux-eth0-bootstrap.service`, { force: true });
+        await fs.symlink("../auxinux-eth0-bootstrap.service", `${dir}/auxinux-eth0-bootstrap.service`);
+      }).catch(() => {});
     } else {
-      const wantsDir = await resolveRootfsDir(name, "etc/systemd/system/multi-user.target.wants");
-      const binDir = await resolveRootfsDir(name, "usr/local/sbin");
-      await fs.rm(path.join(wantsDir, "auxinux-eth0-bootstrap.service"), { force: true }).catch(() => {});
-      await fs.rm(servicePath, { force: true }).catch(() => {});
-      await fs.rm(path.join(binDir, "auxinux-eth0-bootstrap.sh"), { force: true }).catch(() => {});
+      await removeFrom("etc/systemd/system/multi-user.target.wants", "auxinux-eth0-bootstrap.service");
+      await removeFrom("etc/systemd/system", "auxinux-eth0-bootstrap.service");
+      await removeFrom("usr/local/sbin", "auxinux-eth0-bootstrap.sh");
     }
   } catch { /* best-effort */ }
 }
 
-function parseContainerConfig(cfg: string, name?: string) {
+/**
+ * Written for a Proxmox container restored with a manual network: its own
+ * network files must survive every start, until an address is set in Virtua.
+ */
+const MANUAL_NETWORK_MARK = "# auxinux.net manual";
+const isManualNetwork = (cfg: string) => /^#\s*auxinux\.net\s+manual\s*$/im.test(cfg);
+const dropManualNetworkMark = (cfg: string) => cfg.replace(/^#\s*auxinux\.net\s+manual[ \t]*\n?/gim, "");
+
+function parseContainerConfig(cfg: string) {
   const cpuMax = getCfgValue(cfg, "lxc.cgroup2.cpu.max");
   const cpuQuota = cpuMax?.split(/\s+/)[0];
   const cpus = cpuQuota && cpuQuota !== "max" ? Math.max(1, Math.round(parseInt(cpuQuota, 10) / 100000)) : 1;
@@ -1462,7 +1490,9 @@ interface LxcNic {
   ipv4?: string;      // CIDR or undefined (DHCP)
   ipv4Gateway?: string;
   name?: string;      // in-guest interface name (eth0, eth1, …)
+  extra?: string[];   // other "key = value" settings (mtu, ipv6…), kept as they are
 }
+const LXC_NIC_KEYS = new Set(["type", "link", "flags", "hwaddr", "ipv4.address", "ipv4.gateway", "name"]);
 
 /** Parse every lxc.net.N.* block from a container config into ordered NICs. */
 function parseLxcNics(cfg: string): LxcNic[] {
@@ -1473,6 +1503,8 @@ function parseLxcNics(cfg: string): LxcNic[] {
     const get = (k: string) => getCfgValue(cfg, `lxc.net.${i}.${k}`);
     const ipv4 = get("ipv4.address");
     const gw = get("ipv4.gateway");
+    const extra = [...cfg.matchAll(new RegExp(`^[ \\t]*lxc\\.net\\.${i}\\.([a-z0-9_.]+)[ \\t]*=[ \\t]*(.*)$`, "gim"))]
+      .filter((m) => !LXC_NIC_KEYS.has(m[1].toLowerCase())).map((m) => `${m[1]} = ${m[2].trim()}`);
     nics.push({
       index: i,
       type: get("type") ?? "veth",
@@ -1482,6 +1514,7 @@ function parseLxcNics(cfg: string): LxcNic[] {
       ipv4: ipv4 && ipv4 !== "auto" ? ipv4 : undefined,
       ipv4Gateway: gw && gw !== "auto" ? gw : undefined,
       name: get("name") ?? undefined,
+      ...(extra.length > 0 ? { extra } : {}),
     });
   }
   return nics;
@@ -1510,21 +1543,24 @@ function renderLxcNic(i: number, nic: LxcNic): string {
       lines.push(`lxc.net.${i}.ipv4.gateway = ${nic.ipv4Gateway ?? "auto"}`);
     }
   }
+  // Dropping these would e.g. put a container restored from Proxmox back to
+  // MTU 1500 on a jumbo/VXLAN bridge the day another card is added.
+  for (const setting of nic.extra ?? []) lines.push(`lxc.net.${i}.${setting}`);
   return lines.join("\n");
 }
 
-/** Replace ALL net.* lines with a contiguously re-indexed (0..n-1) set. */
-async function writeLxcNics(name: string, nics: LxcNic[]): Promise<void> {
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = await fs.readFile(cfgPath, "utf8");
-  cfg = cfg.replace(/^\s*lxc\.net\.\d+\..*$/gim, "").replace(/\n{3,}/g, "\n\n").trim();
-  const section = nics.map((n, idx) => renderLxcNic(idx, n)).join("\n");
-  await fs.writeFile(cfgPath, `${cfg}\n${section}\n`);
+/** Change the NIC list; ALL net.* lines are rewritten as a contiguous (0..n-1) set. */
+async function editLxcNics(name: string, change: (nics: LxcNic[]) => LxcNic[]): Promise<void> {
+  await editConfig(name, (cfg) => {
+    const nics = change(parseLxcNics(cfg));
+    const rest = cfg.replace(/^\s*lxc\.net\.\d+\..*$/gim, "").replace(/\n{3,}/g, "\n\n").trim();
+    return `${rest}\n${nics.map((n, idx) => renderLxcNic(idx, n)).join("\n")}\n`;
+  });
 }
 
 async function listLxcNics(name: string) {
   const cfg = await readConfig(name);
-  return parseLxcNics(cfg).map((n, idx) => ({ ...n, index: idx, primary: idx === 0 }));
+  return parseLxcNics(cfg).map(({ extra: _extra, ...n }, idx) => ({ ...n, index: idx, primary: idx === 0 }));
 }
 
 async function addLxcNic(p: Record<string, unknown>) {
@@ -1536,92 +1572,139 @@ async function addLxcNic(p: Record<string, unknown>) {
   const gateway = (p.ipv4Gateway as string | undefined)?.trim() || undefined;
   const hwaddr = (p.macAddress as string | undefined)?.trim() || generateRandomMac();
   await ensureHostBridgeReady(link);
-  const nics = parseLxcNics(await readConfig(name));
-  nics.push({ index: nics.length, type: "veth", link, flags: "up", hwaddr, ipv4: ipv4 || undefined, ipv4Gateway: gateway });
-  await writeLxcNics(name, nics);
-  return { ok: true, index: nics.length - 1 };
+  let index = 0;
+  await editLxcNics(name, (nics) => {
+    index = nics.length;
+    return [...nics, { index, type: "veth", link, flags: "up", hwaddr, ipv4: ipv4 || undefined, ipv4Gateway: gateway }];
+  });
+  return { ok: true, index };
 }
 
 async function updateLxcNic(p: Record<string, unknown>) {
   const name = p.name as string;
   const index = p.index as number;
-  const nics = parseLxcNics(await readConfig(name));
-  const nic = nics.find((n) => n.index === index);
-  if (!nic) throw new Error(`Network interface #${index} not found`);
-  if (p.bridge !== undefined) { nic.link = String(p.bridge).trim() || nic.link; await ensureHostBridgeReady(nic.link); }
-  if (p.macAddress !== undefined) nic.hwaddr = String(p.macAddress).trim() || undefined;
-  if (p.ipv4 !== undefined) {
-    const cidr = normalizeIpv4Cidr(p.ipv4 as string | undefined, 24);
-    nic.ipv4 = cidr || undefined;
-  }
-  if (p.ipv4Gateway !== undefined) nic.ipv4Gateway = String(p.ipv4Gateway).trim() || undefined;
-  await writeLxcNics(name, nics);
+  const bridge = p.bridge === undefined ? "" : String(p.bridge).trim();
+  if (bridge) await ensureHostBridgeReady(bridge);
+  await editLxcNics(name, (nics) => {
+    const nic = nics.find((n) => n.index === index);
+    if (!nic) throw new Error(`Network interface #${index} not found`);
+    if (bridge) nic.link = bridge;
+    if (p.macAddress !== undefined) nic.hwaddr = String(p.macAddress).trim() || undefined;
+    if (p.ipv4 !== undefined) nic.ipv4 = normalizeIpv4Cidr(p.ipv4 as string | undefined, 24) || undefined;
+    if (p.ipv4Gateway !== undefined) nic.ipv4Gateway = String(p.ipv4Gateway).trim() || undefined;
+    return nics;
+  });
   return { ok: true };
 }
 
 async function deleteLxcNic(name: string, index: number) {
   if (index === 0) throw new Error("The primary network interface (#0) cannot be removed");
-  const nics = parseLxcNics(await readConfig(name));
-  if (!nics.some((n) => n.index === index)) throw new Error(`Network interface #${index} not found`);
-  const remaining = nics.filter((n) => n.index !== index);
-  await writeLxcNics(name, remaining); // re-indexes contiguously
+  await editLxcNics(name, (nics) => {
+    if (!nics.some((n) => n.index === index)) throw new Error(`Network interface #${index} not found`);
+    return nics.filter((n) => n.index !== index); // re-indexes contiguously
+  });
   return { ok: true };
 }
 
 // Reads the guest OS name from the container's rootfs os-release (best-effort).
 async function readContainerOs(name: string): Promise<string | undefined> {
-  try {
-    const etcDir = await resolveRootfsDir(name, "etc");
-    const content = await readRootfsFile(etcDir, "os-release");
-    if (!content) return undefined;
-    const pretty = content.match(/^PRETTY_NAME\s*=\s*"?(.+?)"?\s*$/im)?.[1];
-    const nameMatch = content.match(/^NAME\s*=\s*"?(.+?)"?\s*$/im)?.[1];
-    return pretty ?? nameMatch ?? undefined;
-  } catch {
-    return undefined;
+  const rootfs = await containerRootfsPath(name);
+  // /etc/os-release is a symlink to ../usr/lib/os-release on most distributions.
+  const content = await readGuestFile(rootfs, "etc", "os-release") ?? await readGuestFile(rootfs, "usr/lib", "os-release");
+  if (!content) return undefined;
+  const pretty = content.match(/^PRETTY_NAME\s*=\s*"?(.+?)"?\s*$/im)?.[1];
+  const nameMatch = content.match(/^NAME\s*=\s*"?(.+?)"?\s*$/im)?.[1];
+  return pretty ?? nameMatch ?? undefined;
+}
+
+interface ContainerRuntime {
+  state: ReturnType<typeof normalizeState>;
+  pid?: number;
+  ip?: string;
+}
+
+/** Init pid of the running containers, with its start time: stats need no process while it lives. */
+const initPids = new Map<string, { pid: number; startTicks: number }>();
+
+async function rememberInitPid(name: string, pid: number | undefined): Promise<void> {
+  const startTicks = pid ? await processStartTicks(pid) : undefined;
+  if (pid && startTicks !== undefined) initPids.set(name, { pid, startTicks });
+  else initPids.delete(name);
+}
+
+/** One line per container: `web1 RUNNING 4242 10.0.3.5, 172.17.0.1 fd00::5`. */
+export function parseLxcLs(out: string): Map<string, ContainerRuntime> {
+  const runtimes = new Map<string, ContainerRuntime>();
+  for (const line of out.split("\n").slice(1)) {
+    const [name, state, pid, ipv4, ipv6] = line.trim().replace(/,\s+/g, ",").split(/\s+/);
+    if (!name || !state) continue;
+    const ips = [ipv4, ipv6].flatMap((list) => (list && list !== "-" ? list.split(",") : []));
+    runtimes.set(name, {
+      state: normalizeState(state),
+      pid: Number(pid) > 0 ? Number(pid) : undefined,
+      ip: parseContainerIP(ips.map((ip) => `IP: ${ip}`).join("\n")) ?? undefined,
+    });
   }
+  return runtimes;
+}
+
+/** State, init pid and address of every container, in one process. */
+async function containerRuntimes(): Promise<Map<string, ContainerRuntime>> {
+  return reads.get("runtimes", READ_TTL_MS, async () => {
+    const runtimes = parseLxcLs(await lxcCmd("lxc-ls", "--fancy", "--fancy-format", "NAME,STATE,PID,IPV4,IPV6"));
+    await Promise.all([...runtimes].map(([name, runtime]) => rememberInitPid(name, runtime.pid)));
+    return runtimes;
+  });
+}
+
+/** Containers on disk, including those whose config LXC cannot read any more (lxc-ls hides them). */
+async function definedContainers(): Promise<string[]> {
+  const entries = await fs.readdir(LXC_DIR, { withFileTypes: true }).catch(() => []);
+  const names = await Promise.all(entries
+    .filter((entry) => entry.isDirectory() && LXC_NAME_RE.test(entry.name))
+    .map((entry) => fs.access(path.join(LXC_DIR, entry.name, "config")).then(() => entry.name, () => "")));
+  return names.filter(Boolean);
+}
+
+async function describeContainer(name: string, runtime: ContainerRuntime) {
+  const parsed = parseContainerConfig(await readConfig(name));
+  // The config decides the MAC at every start. The one seen inside the guest
+  // is only asked for when the config has none: a guest changing its own MAC
+  // must not rewrite the host's config, nor undo a change made in the UI.
+  let macAddress = parsed.macAddress;
+  if (runtime.state === "running" && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(macAddress ?? "")) {
+    const liveMac = await runtimeMac(name);
+    if (liveMac) {
+      macAddress = liveMac;
+      await editConfig(name, (cfg) => (/^lxc\.net\.0\.hwaddr\s*=/im.test(cfg)
+        ? cfg.replace(/^lxc\.net\.0\.hwaddr\s*=.*$/im, `lxc.net.0.hwaddr = ${liveMac}`)
+        : `${cfg.trimEnd()}\nlxc.net.0.hwaddr = ${liveMac}\n`)).catch(() => {});
+    }
+  }
+  const [dns, os] = await Promise.all([readContainerDns(name), readContainerOs(name)]);
+  return {
+    name,
+    state: runtime.state,
+    ...parsed,
+    os,
+    ipAddress: runtime.ip ?? parsed.ipAddress,
+    macAddress,
+    dns,
+  };
 }
 
 async function listContainers() {
-  const out = await lxcCmd("lxc-ls", "-1").catch(() => "");
-  const names = out.trim().split("\n").filter(Boolean);
+  const [runtimes, defined] = await Promise.all([
+    containerRuntimes().catch((error) => {
+      console.error("[lxc] lxc-ls failed:", errorMessage(error));
+      return new Map<string, ContainerRuntime>();
+    }),
+    definedContainers(),
+  ]);
+  const names = [...new Set([...runtimes.keys(), ...defined])].sort();
   return Promise.all(names.map(async (name) => {
     try {
-      const [info, cfg] = await Promise.all([lxcCmd("lxc-info", "-n", name), readConfig(name)]);
-      const parsed = parseContainerConfig(cfg);
-      const dns = await readContainerDns(name);
-      const runtimeIp = parseContainerIP(info);
-      const state = normalizeState(parseField(info, "State") ?? "unknown");
-      const os = await readContainerOs(name);
-
-      // For running containers, read the live MAC and persist if it differs from config
-      let effectiveMac = parsed.macAddress;
-      if (state === "running") {
-        const liveMac = await runtimeMac(name);
-        if (liveMac) {
-          effectiveMac = liveMac;
-          if (liveMac !== parsed.macAddress) {
-            const cfgPath = path.join(LXC_DIR, name, "config");
-            let rawCfg = await fs.readFile(cfgPath, "utf8");
-            if (/^lxc\.net\.0\.hwaddr\s*=/im.test(rawCfg)) {
-              rawCfg = rawCfg.replace(/^lxc\.net\.0\.hwaddr\s*=.*$/im, `lxc.net.0.hwaddr = ${liveMac}`);
-            } else {
-              rawCfg += `\nlxc.net.0.hwaddr = ${liveMac}\n`;
-            }
-            await fs.writeFile(cfgPath, rawCfg).catch(() => {});
-          }
-        }
-      }
-
-      return {
-        name,
-        state,
-        ...parsed,
-        os,
-        ipAddress: runtimeIp ?? parsed.ipAddress,
-        macAddress: effectiveMac,
-        dns,
-      };
+      return await describeContainer(name, runtimes.get(name) ?? { state: "unknown" });
     } catch {
       return {
         name,
@@ -1675,7 +1758,7 @@ async function ensureUnprivileged(name: string): Promise<{ converted: boolean; c
   for (const candidate of usernsIncludeFor(cfg, LXC_TEMPLATE_CONFIG_DIR)) {
     if (await fs.access(candidate).then(() => true, () => false)) { include = candidate; break; }
   }
-  await fs.writeFile(cfgPath, applyUnprivilegedConfig(cfg, base, include));
+  await writeFileAtomic(cfgPath, applyUnprivilegedConfig(cfg, base, include));
   // Container root must be able to reach its rootfs through the container
   // directory (lxc-create sets the same ownership, mode 0770).
   await fs.lchown(containerDir, base, base).catch(() => {});
@@ -1703,11 +1786,24 @@ async function unprivilegedCreateConfig(base: number): Promise<string> {
   return `${kept ? `${kept}\n` : ""}lxc.idmap = u 0 ${base} ${IDMAP_SIZE}\nlxc.idmap = g 0 ${base} ${IDMAP_SIZE}\n`;
 }
 
+/** Through stdin: on a command line the password is readable by every user of the host (ps). */
+function setContainerRootPassword(name: string, password: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = execFile("lxc-attach", ["-n", name, "--", "sh", "-lc", "chpasswd"], { timeout: LXC_ATTACH_TIMEOUT_MS, killSignal: "SIGKILL" }, (error, _stdout, stderr) => {
+      if (error) reject(new Error(`Could not set the root password of ${name}: ${stderr.trim() || error.message}`));
+      else resolve();
+    });
+    child.stdin?.on("error", () => { /* reported by the exit code */ });
+    child.stdin?.end(`root:${password}\n`);
+  });
+}
+
 async function createContainer(p: Record<string, unknown>) {
   const name = p.name as string;
   const template = normalizeTemplateSpec(p.dist, p.release, p.arch, p.variant);
   const { dist, release, arch, variant } = template;
-  const password = p.password as string;
+  const password = p.password;
+  if (typeof password !== "string" || !password) throw new Error("A root password is required");
   const cpuCores = (p.cpuCores as number) ?? 1;
   const memoryMb = (p.memoryMb as number) ?? 512;
   const diskGb = (p.diskGb as number) ?? 8;
@@ -1762,6 +1858,11 @@ async function createContainer(p: Record<string, unknown>) {
   if (dirExists || await hasUsableContainer(name)) {
     throw Object.assign(new Error(`Container ${name} already exists (${containerDir} is present; delete the container first)`), { code: "EXISTS" });
   }
+  // `mv` below would put the new rootfs INSIDE one left on the pool (container
+  // of another node, failed deletion) and start the new tenant on the old data.
+  if (storagePoolPath && await isPopulatedDir(path.join(storagePoolPath, name))) {
+    throw Object.assign(new Error(`${path.join(storagePoolPath, name)} already exists on the storage pool: pick another name`), { code: "EXISTS" });
+  }
   // Orphaned snapshots of a previously deleted container with this name
   // (pre-B9 deletions) must not be inherited by the new tenant.
   await removeContainerSnapshots(name);
@@ -1790,88 +1891,97 @@ async function createContainer(p: Record<string, unknown>) {
     await fs.rm(createConfDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  // Apply the disk size as a REAL ZFS quota — only if the container was actually
-  // created on its own dataset (guarded by existence so a dir fallback is a no-op).
-  if (zfsRoot && diskGb > 0) {
-    const dataset = `${zfsRoot}/${name}`;
-    const exists = await execFileAsync("zfs", ["list", "-H", "-o", "name", dataset]).then(() => true).catch(() => false);
-    if (exists) {
-      await execFileAsync("zfs", ["set", `quota=${diskGb}G`, dataset]).catch(() => {});
-      await execFileAsync("zfs", ["set", `refquota=${diskGb}G`, dataset]).catch(() => {});
-    }
-  }
-
-  // Relocate the rootfs onto the requested storage pool. lxc-create placed it at
-  // /var/lib/lxc/<name>/rootfs; move it to <pool>/<name>/rootfs and point
-  // lxc.rootfs.path there so the container's data lives on the dedicated pool
-  // instead of the boot disk. The config stays in /var/lib/lxc/<name>/config.
-  let relocatedRootfsPath: string | undefined;
-  if (storagePoolPath) {
-    const legacyRootfs = path.join(containerDir, "rootfs");
-    const poolContainerDir = path.join(storagePoolPath, name);
-    const poolRootfs = path.join(poolContainerDir, "rootfs");
-    await fs.mkdir(poolContainerDir, { recursive: true });
-    // Use `mv` (not fs.rename): the pool is typically on a DIFFERENT filesystem
-    // than /var/lib/lxc (that's the whole point), and fs.rename fails with EXDEV
-    // across devices. `mv` transparently copies+deletes in that case.
-    await execFileAsync("mv", [legacyRootfs, poolRootfs]);
-    relocatedRootfsPath = poolRootfs;
-  }
-
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  await sanitizeInvalidDhcpConfig(name);
-
   // Always persist a MAC so config and runtime stay in sync across restarts.
   const effectiveMac = macAddress || generateRandomMac();
 
-  const createdRootfsPath = getCfgValue(await fs.readFile(cfgPath, "utf8"), "lxc.rootfs.path") ?? undefined;
-  const netSection = ipv4
-    ? `lxc.net.0.ipv4.address = ${ipv4}\nlxc.net.0.ipv4.gateway = ${gateway ?? "auto"}`
-    : "";
-  const extraConfig = [
-    `lxc.cgroup2.cpu.max = ${cpuCores * 100000} 100000`,
-    `lxc.cgroup2.memory.max = ${memoryMb}M`,
-    `lxc.cgroup2.memory.swap.max = 0`,
-    `lxc.net.0.type = veth`,
-    `lxc.net.0.link = ${bridge}`,
-    `lxc.net.0.flags = up`,
-    `lxc.net.0.hwaddr = ${effectiveMac}`,
-    netSection,
-    `lxc.rootfs.options = size=${diskGb}G`,
-    // Always explicit: without it an unprivileged container cannot mount its
-    // /dev, and a zfs:/btrfs: backing written by lxc-create must survive.
-    `lxc.rootfs.path = ${relocatedRootfsPath ? `dir:${relocatedRootfsPath}` : (createdRootfsPath ?? `dir:${path.join(containerDir, "rootfs")}`)}`,
-    autostart ? "lxc.start.auto = 1" : "",
-    // Container nesting (run Docker/LXC inside this container) — opt-in, NEW containers only.
-    nesting ? "lxc.apparmor.allow_nesting = 1" : "",
-  ].filter(Boolean).join("\n");
+  let relocatedRootfsPath: string | undefined;
+  try {
+    // Apply the disk size as a REAL ZFS quota — only if the container was actually
+    // created on its own dataset (guarded by existence so a dir fallback is a no-op).
+    if (zfsRoot && diskGb > 0) {
+      const dataset = `${zfsRoot}/${name}`;
+      const exists = await execFileAsync("zfs", ["list", "-H", "-o", "name", dataset]).then(() => true).catch(() => false);
+      if (exists) {
+        await execFileAsync("zfs", ["set", `quota=${diskGb}G`, dataset]).catch(() => {});
+        await execFileAsync("zfs", ["set", `refquota=${diskGb}G`, dataset]).catch(() => {});
+      }
+    }
 
-  // Remove keys we are about to rewrite — lxc-create copies /etc/lxc/default.conf
-  // which often already defines lxc.net.0.{type,link,flags,...}.  Duplicate keys
-  // cause LXC to create a second veth interface (eth1) instead of configuring eth0
-  // properly, which is why DHCP never gets an IP.
-  let existingCfg = stripInvalidDhcpAutoLines(await fs.readFile(cfgPath, "utf8"));
-  existingCfg = existingCfg
-    .replace(/^lxc\.net\.\d+\.[^\n]*$/gim, "")
-    .replace(/^lxc\.cgroup2?\.[^\n]*$/gim, "")
-    .replace(/^lxc\.rootfs\.options\s*=.*$/gim, "")
-    .replace(/^lxc\.rootfs\.path\s*=.*$/gim, "")
-    .replace(/^lxc\.start\.auto\s*=.*$/gim, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  await fs.writeFile(cfgPath, `${existingCfg}\n${extraConfig}\n`);
-  // Native lxc-create already produced a mapped rootfs (no-op then); the direct
-  // downloader unpacked it as host root and gets shifted here.
-  await ensureUnprivileged(name);
-  await writeContainerHostname(name, name);
+    // Relocate the rootfs onto the requested storage pool. lxc-create placed it at
+    // /var/lib/lxc/<name>/rootfs; move it to <pool>/<name>/rootfs and point
+    // lxc.rootfs.path there so the container's data lives on the dedicated pool
+    // instead of the boot disk. The config stays in /var/lib/lxc/<name>/config.
+    if (storagePoolPath) {
+      const legacyRootfs = path.join(containerDir, "rootfs");
+      const poolContainerDir = path.join(storagePoolPath, name);
+      const poolRootfs = path.join(poolContainerDir, "rootfs");
+      await assertFreeSpace(storagePoolPath, await treeSizeBytes(legacyRootfs) ?? 0, `container '${name}'`);
+      await fs.mkdir(poolContainerDir, { recursive: true });
+      // Use `mv` (not fs.rename): the pool is typically on a DIFFERENT filesystem
+      // than /var/lib/lxc (that's the whole point), and fs.rename fails with EXDEV
+      // across devices. `mv` transparently copies+deletes in that case.
+      relocatedRootfsPath = poolRootfs;
+      await execFileAsync("mv", ["-T", "--", legacyRootfs, poolRootfs]);
+    }
 
-  // Écrire les fichiers de config réseau dans le rootfs AVANT le premier démarrage
-  // → NetworkManager / systemd-networkd / ifupdown / netplan configurent eth0 automatiquement
-  await configureContainerNetwork(name, ipv4, gateway);
+    const cfgPath = path.join(LXC_DIR, name, "config");
+    await sanitizeInvalidDhcpConfig(name);
 
-  // Optionally repoint apt at the AuxiNux DEB mirror + VIRTUA KERNEL repo (Debian).
-  if (overwriteSources) {
-    await overwriteAptSources(name, dist, release, debRepoUrl, kernelRepoUrl).catch(() => {});
+    const createdRootfsPath = getCfgValue(await fs.readFile(cfgPath, "utf8"), "lxc.rootfs.path") ?? undefined;
+    const netSection = ipv4
+      ? `lxc.net.0.ipv4.address = ${ipv4}\nlxc.net.0.ipv4.gateway = ${gateway ?? "auto"}`
+      : "";
+    const extraConfig = [
+      `lxc.cgroup2.cpu.max = ${cpuCores * 100000} 100000`,
+      `lxc.cgroup2.memory.max = ${memoryMb}M`,
+      `lxc.cgroup2.memory.swap.max = 0`,
+      `lxc.net.0.type = veth`,
+      `lxc.net.0.link = ${bridge}`,
+      `lxc.net.0.flags = up`,
+      `lxc.net.0.hwaddr = ${effectiveMac}`,
+      netSection,
+      `lxc.rootfs.options = size=${diskGb}G`,
+      // Always explicit: without it an unprivileged container cannot mount its
+      // /dev, and a zfs:/btrfs: backing written by lxc-create must survive.
+      `lxc.rootfs.path = ${relocatedRootfsPath ? `dir:${relocatedRootfsPath}` : (createdRootfsPath ?? `dir:${path.join(containerDir, "rootfs")}`)}`,
+      autostart ? "lxc.start.auto = 1" : "",
+      // Container nesting (run Docker/LXC inside this container) — opt-in, NEW containers only.
+      nesting ? "lxc.apparmor.allow_nesting = 1" : "",
+    ].filter(Boolean).join("\n");
+
+    // Remove keys we are about to rewrite — lxc-create copies /etc/lxc/default.conf
+    // which often already defines lxc.net.0.{type,link,flags,...}.  Duplicate keys
+    // cause LXC to create a second veth interface (eth1) instead of configuring eth0
+    // properly, which is why DHCP never gets an IP.
+    let existingCfg = stripInvalidDhcpAutoLines(await fs.readFile(cfgPath, "utf8"));
+    existingCfg = existingCfg
+      .replace(/^lxc\.net\.\d+\.[^\n]*$/gim, "")
+      .replace(/^lxc\.cgroup2?\.[^\n]*$/gim, "")
+      .replace(/^lxc\.rootfs\.options\s*=.*$/gim, "")
+      .replace(/^lxc\.rootfs\.path\s*=.*$/gim, "")
+      .replace(/^lxc\.start\.auto\s*=.*$/gim, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    await writeFileAtomic(cfgPath, `${existingCfg}\n${extraConfig}\n`);
+    // Native lxc-create already produced a mapped rootfs (no-op then); the direct
+    // downloader unpacked it as host root and gets shifted here.
+    await ensureUnprivileged(name);
+    await writeContainerHostname(name, name);
+
+    // Écrire les fichiers de config réseau dans le rootfs AVANT le premier démarrage
+    // → NetworkManager / systemd-networkd / ifupdown / netplan configurent eth0 automatiquement
+    await configureContainerNetwork(name, ipv4, gateway);
+
+    // Optionally repoint apt at the AuxiNux DEB mirror + VIRTUA KERNEL repo (Debian).
+    if (overwriteSources) {
+      await overwriteAptSources(name, dist, release, debRepoUrl, kernelRepoUrl).catch(() => {});
+    }
+  } catch (error) {
+    // Nothing usable yet: do not leave a half-made container that keeps the
+    // name taken and its rootfs on the pool.
+    await cleanupContainerArtifacts(name);
+    if (relocatedRootfsPath) await fs.rm(path.dirname(relocatedRootfsPath), { recursive: true, force: true }).catch(() => {});
+    throw error;
   }
 
   let startedForBootstrap = false;
@@ -1913,16 +2023,13 @@ async function createContainer(p: Record<string, unknown>) {
       void hasIpv4;
     }
 
-    const encodedPassword = Buffer.from(`root:${password}\n`, "utf8").toString("base64");
-    await lxcCmd("lxc-attach", "-n", name, "--", "sh", "-lc", `printf '%s' '${encodedPassword}' | base64 -d | chpasswd`);
+    await setContainerRootPassword(name, password);
     await writeContainerDns(name, dns);
 
     // Persist the actual runtime MAC in case LXC overrode our value
     const actualMac = await runtimeMac(name);
     if (actualMac && actualMac !== effectiveMac) {
-      let cfg = await fs.readFile(cfgPath, "utf8");
-      cfg = cfg.replace(/^lxc\.net\.0\.hwaddr\s*=.*$/im, `lxc.net.0.hwaddr = ${actualMac}`);
-      await fs.writeFile(cfgPath, cfg);
+      await editConfig(name, (cfg) => cfg.replace(/^lxc\.net\.0\.hwaddr\s*=.*$/im, `lxc.net.0.hwaddr = ${actualMac}`));
     }
   } finally {
     if (startedForBootstrap) {
@@ -1950,36 +2057,122 @@ async function renameContainer(name: string, newName: string) {
   }
   if (name === newName) return { ok: true, name };
   if (!(await hasUsableContainer(name))) throw Object.assign(new Error("Container not found"), { code: "NOT_FOUND" });
-  if (await hasUsableContainer(newName)) throw Object.assign(new Error(`A container named '${newName}' already exists`), { code: "EXISTS" });
-  const state = normalizeState((await lxcCmd("lxc-info", "-n", name, "-sH").catch(() => "")).trim());
-  if (state === "running" || state === "frozen") {
+  const targetExists = await fs.lstat(path.join(LXC_DIR, newName)).then(() => true, () => false);
+  if (targetExists || await hasUsableContainer(newName)) throw Object.assign(new Error(`A container named '${newName}' already exists`), { code: "EXISTS" });
+  if ((await getLxcState(name)) !== "STOPPED") {
     throw Object.assign(new Error("Container must be stopped before rename"), { code: "RUNNING" });
+  }
+  const spec = getCfgValue(await readConfig(name), "lxc.rootfs.path") ?? "";
+  if (spec.startsWith("dir:") || spec === path.join(LXC_DIR, name, "rootfs")) {
+    await renameDirContainer(name, newName);
+    return { ok: true, name: newName };
   }
   try {
     // lxc-copy -R renames (moves) the container in place.
-    await execFileAsync("lxc-copy", ["-n", name, "-N", newName, "-R"], { maxBuffer: 20 * 1024 * 1024, timeout: 10 * 60_000 });
+    await execFileAsync("lxc-copy", ["-n", name, "-N", newName, "-R"], { maxBuffer: 20 * 1024 * 1024 });
   } catch (err) {
     throw Object.assign(new Error(`lxc-copy rename failed: ${errorMessage(err)}`), { code: "RENAME_FAILED" });
   }
   if (!(await hasUsableContainer(newName)) || (await hasUsableContainer(name))) {
     throw Object.assign(new Error("Rename did not take effect cleanly"), { code: "RENAME_FAILED" });
   }
+  await moveManualSnapshots(name, newName, {}).catch((error) => console.error(`[lxc] snapshots of ${name} not renamed:`, errorMessage(error)));
   await writeContainerHostname(newName, newName).catch(() => {});
   return { ok: true, name: newName };
 }
 
-async function deleteContainer(name: string) {
+/**
+ * Rename a directory-backed container by moving its directories. `lxc-copy -R`
+ * copies the whole rootfs to /var/lib/lxc/<new> instead: a container living on
+ * a storage pool landed on the system disk, and its snapshots kept the old name
+ * (to be wiped with the next container created under it).
+ */
+async function renameDirContainer(name: string, newName: string): Promise<void> {
+  const fromDir = path.join(LXC_DIR, name);
+  const toDir = path.join(LXC_DIR, newName);
+  const oldCfg = await readConfig(name);
+  const rootfs = await externalRootfsPath(name);
+  // Virtua's layout is <pool>/<name>/rootfs. Any other place stays where it is.
+  const poolFrom = rootfs && path.basename(rootfs) === "rootfs" && path.basename(path.dirname(rootfs)) === name ? path.dirname(rootfs) : undefined;
+  const poolTo = poolFrom && path.join(path.dirname(poolFrom), newName);
+  if (poolTo && await fs.lstat(poolTo).then(() => true, () => false)) {
+    throw Object.assign(new Error(`${poolTo} already exists on the storage pool: pick another name`), { code: "EXISTS" });
+  }
+  const move = {
+    from: fromDir, to: toDir, name: newName,
+    ...(rootfs && poolTo ? { rootfsFrom: rootfs, rootfsTo: path.join(poolTo, "rootfs") } : {}),
+  };
+  const undo: Array<() => Promise<unknown>> = [];
   try {
-    try {
-      await lxcCmd("lxc-stop", "-n", name, "-k");
-    } catch {}
-    await lxcCmd("lxc-destroy", "-n", name);
-  } catch {
-    await cleanupContainerArtifacts(name);
+    if (poolFrom && poolTo) {
+      await fs.rename(poolFrom, poolTo);
+      undo.push(() => fs.rename(poolTo, poolFrom));
+    }
+    await fs.rename(fromDir, toDir);
+    undo.push(() => fs.rename(toDir, fromDir));
+    await writeFileAtomic(path.join(toDir, "config"), retargetContainerConfig(oldCfg, move));
+    undo.push(() => writeFileAtomic(path.join(toDir, "config"), oldCfg));
+    if (!(await hasUsableContainer(newName))) throw new Error("LXC does not recognise the renamed container");
+    await moveManualSnapshots(name, newName, move);
+  } catch (error) {
+    for (const step of undo.reverse()) await step().catch((e) => console.error(`[lxc] undoing the rename of ${name}:`, errorMessage(e)));
+    throw Object.assign(new Error(`Rename failed, the container keeps its name: ${errorMessage(error)}`), { code: "RENAME_FAILED" });
+  }
+  await writeContainerHostname(newName, newName).catch(() => {});
+}
+
+/** The snapshots follow their container: directory, recorded names and the saved configs. */
+async function moveManualSnapshots(name: string, newName: string, move: { rootfsFrom?: string; rootfsTo?: string }): Promise<void> {
+  const from = path.join(LXC_MANUAL_SNAPSHOT_DIR, name);
+  const to = path.join(LXC_MANUAL_SNAPSHOT_DIR, newName);
+  if (!(await fs.lstat(from).then(() => true, () => false))) return;
+  await fs.rm(to, { recursive: true, force: true }); // orphans of an earlier container (B9)
+  await fs.rename(from, to);
+  for (const snap of await fs.readdir(to)) {
+    const metadataPath = path.join(to, snap, "metadata.json");
+    const metadata = await fs.readFile(metadataPath, "utf8").then((raw) => JSON.parse(raw) as ManualLxcSnapshotMetadata, () => null);
+    if (!metadata || metadata.containerName !== name) continue;
+    metadata.containerName = newName;
+    if (move.rootfsFrom && metadata.externalRootfsPath === move.rootfsFrom) metadata.externalRootfsPath = move.rootfsTo;
+    await writeFileAtomic(metadataPath, JSON.stringify(metadata, null, 2));
+    const cfgPath = path.join(to, snap, "container", "config");
+    const cfg = await fs.readFile(cfgPath, "utf8").catch(() => null);
+    if (cfg !== null) {
+      await writeFileAtomic(cfgPath, retargetContainerConfig(cfg, { from: path.join(LXC_DIR, name), to: path.join(LXC_DIR, newName), name: newName, ...move }));
+    }
+  }
+}
+
+/**
+ * Another container whose config names this container's root filesystem:
+ * overlay clones of it, or a restore that kept the path of its origin.
+ */
+async function rootfsSharedWith(name: string): Promise<string | undefined> {
+  const mine = path.resolve(await containerRootfsPath(name));
+  const all = await listLxcRootfs(LXC_DIR);
+  return all.find((entry) => entry.container !== name && entry.paths.includes(mine))?.container;
+}
+
+async function deleteContainer(name: string) {
+  // lxc-destroy removes the directory named by lxc.rootfs.path, whatever it is.
+  const rootfs = await externalRootfsPath(name);
+  const shared = await rootfsSharedWith(name);
+  if (shared && !rootfs) {
+    throw new Error(`The root filesystem of container '${name}' is also used by container '${shared}': delete '${shared}' first`);
+  }
+  // Someone else's files (or the host's): only this container's definition goes.
+  const keepRootfs = shared !== undefined || (rootfs !== undefined && isProtectedHostDir(rootfs));
+  await lxcCmd("lxc-stop", "-n", name, "-k").catch(() => {});
+  const state = await getLxcState(name);
+  if (state && state !== "STOPPED") throw new Error(`Container '${name}' could not be stopped (${state.toLowerCase()}): nothing was deleted`);
+  if (!keepRootfs) {
+    await execFileAsync("lxc-destroy", ["-n", name], { maxBuffer: 5 * 1024 * 1024 }).catch(() => {});
+    // lxc-destroy leaves the empty <pool>/<name> behind.
+    if (rootfs && path.basename(path.dirname(rootfs)) === name) await fs.rmdir(path.dirname(rootfs)).catch(() => {});
   }
 
   // Force-clean any leftover artifacts (config dir, ZFS dataset, snapshots).
-  await cleanupContainerArtifacts(name);
+  await cleanupContainerArtifacts(name, keepRootfs);
   // B9: snapshots live outside /var/lib/lxc/<name> (manual snapshots under the
   // Virtua data dir, lxc-snapshot's lxcsnaps): delete them too, or the next
   // container created with the same name inherits the old tenant's data.
@@ -2005,14 +2198,21 @@ async function removeContainerSnapshots(name: string): Promise<void> {
 }
 
 async function containerAction(name: string, action: string) {
-  if (action === "start" || action === "restart" || action === "reboot") {
-    const cfg = await readConfig(name).catch(() => "");
+  // A start waits for (or is refused by) an operation on the container's files;
+  // stopping is never blocked.
+  if (action !== "start" && action !== "restart" && action !== "reboot") return applyContainerAction(name, action);
+  return withGuestOp("ct", name, "start", async () => {
+    // Throws for an unknown container: nothing may be written for a name that has no config.
+    const cfg = await readConfig(name);
     const parsed = parseContainerConfig(cfg);
-    const bridge = parsed.bridge ?? "lxcbr0";
-    await ensureHostBridgeReady(bridge);
-    await configureContainerNetwork(name, parsed.ipAddress, parsed.gateway);
+    await ensureHostBridgeReady(parsed.bridge);
+    if (!isManualNetwork(cfg)) await configureContainerNetwork(name, parsed.ipAddress, parsed.gateway);
     await refreshUsbPassthrough(name);
-  }
+    return applyContainerAction(name, action);
+  }, { starting: true });
+}
+
+async function applyContainerAction(name: string, action: string) {
   switch (action) {
     case "start": await lxcCmd("lxc-start", "-n", name, "-d"); break;
     case "stop": await lxcCmd("lxc-stop", "-n", name); break;
@@ -2031,42 +2231,14 @@ async function containerAction(name: string, action: string) {
 }
 
 async function getContainerInfo(name: string) {
-  const [info, cfg] = await Promise.all([lxcCmd("lxc-info", "-n", name), readConfig(name)]);
-  const parsed = parseContainerConfig(cfg);
-  const dns = await readContainerDns(name);
-  const runtimeIp = parseContainerIP(info);
-  const state = normalizeState(parseField(info, "State") ?? "unknown");
-  const os = await readContainerOs(name);
-
-  // If the container is running, read the actual runtime MAC from inside the container
-  // and persist it to config if it differs (keeps UI in sync)
-  let effectiveMac = parsed.macAddress;
-  if (state === "running") {
-    const liveMac = await runtimeMac(name);
-    if (liveMac) {
-      effectiveMac = liveMac;
-      if (liveMac !== parsed.macAddress) {
-        const cfgPath = path.join(LXC_DIR, name, "config");
-        let rawCfg = await fs.readFile(cfgPath, "utf8");
-        if (/^lxc\.net\.0\.hwaddr\s*=/im.test(rawCfg)) {
-          rawCfg = rawCfg.replace(/^lxc\.net\.0\.hwaddr\s*=.*$/im, `lxc.net.0.hwaddr = ${liveMac}`);
-        } else {
-          rawCfg += `\nlxc.net.0.hwaddr = ${liveMac}\n`;
-        }
-        await fs.writeFile(cfgPath, rawCfg).catch(() => {});
-      }
-    }
-  }
-
-  return {
-    name,
-    state,
-    ...parsed,
-    os,
-    ipAddress: runtimeIp ?? parsed.ipAddress,
-    macAddress: effectiveMac,
-    dns,
-  };
+  const info = await lxcCmd("lxc-info", "-n", name);
+  const pid = Number(parseField(info, "PID")) || undefined;
+  await rememberInitPid(name, pid);
+  return describeContainer(name, {
+    state: normalizeState(parseField(info, "State") ?? "unknown"),
+    pid,
+    ip: parseContainerIP(info) ?? undefined,
+  });
 }
 
 /**
@@ -2100,45 +2272,43 @@ async function readCgroupPath(pid: number): Promise<string | null> {
   }
 }
 
+const EMPTY_STATS = { cpuPercent: 0, memUsedBytes: 0, memTotalBytes: 0, diskRdBytes: 0, diskWrBytes: 0, netRxBytes: 0, netTxBytes: 0 };
+
+/** Last CPU reading per container: the next poll measures since then instead of waiting. */
+const cpuSamples = new Map<string, { pid: number; usageUsec: number; atMs: number }>();
+
+async function runningInitPid(name: string): Promise<number | undefined> {
+  const known = initPids.get(name);
+  if (known && await processStartTicks(known.pid) === known.startTicks) return known.pid;
+  return (await containerRuntimes()).get(name)?.pid;
+}
+
 async function getContainerStats(name: string) {
   try {
-    const info = await lxcCmd("lxc-info", "-n", name);
-    const state = normalizeState(parseField(info, "State") ?? "unknown");
-    const pid = parseInt(parseField(info, "PID") ?? "0", 10);
+    const pid = await runningInitPid(name);
     if (!pid) {
-      return { cpuPercent: 0, memUsedBytes: 0, memTotalBytes: 0, diskRdBytes: 0, diskWrBytes: 0, netRxBytes: 0, netTxBytes: 0 };
+      cpuSamples.delete(name);
+      return { ...EMPTY_STATS };
     }
 
     // The init pid's cgroup (v2) is usually the container's `.../init.scope`
     // leaf, which only accounts the init process (~3 MB) and has no memory.max.
     // Walk up to the CONTAINER cgroup (parent of init.scope) which aggregates
     // ALL container processes and carries the limits we set (memory.max/cpu.max).
-    const cgPath = await readCgroupPath(pid);
-    let containerCg = cgPath;
-    if (containerCg && containerCg.endsWith("/init.scope")) {
-      containerCg = containerCg.slice(0, -"/init.scope".length);
-    }
-    const cgBase = containerCg ? path.join("/sys/fs/cgroup", containerCg) : null;
-
-    const readCgRaw = async (file: string): Promise<string | null> => {
-      if (!cgBase) return null;
-      try {
-        return (await fs.readFile(path.join(cgBase, file), "utf8")).trim();
-      } catch {
-        return null;
-      }
-    };
+    const cgBase = path.join(CGROUP_ROOT, (await readCgroupPath(pid) ?? "").replace(/\/init\.scope$/, ""));
+    const readCgRaw = (file: string) => fs.readFile(path.join(cgBase, file), "utf8").then((text) => text.trim(), () => null);
     const readCgNumber = async (file: string) => {
       const value = await readCgRaw(file);
       if (value === null || value === "max") return 0;
       return parseInt(value, 10) || 0;
     };
 
-    // ── CPU% : sample cpu.stat usage_usec twice, normalize to allocated cores ──
-    const parseUsageUsec = (raw: string | null): number => {
-      if (!raw) return 0;
-      return parseInt(raw.match(/usage_usec\s+(\d+)/)?.[1] ?? "0", 10) || 0;
-    };
+    // ── CPU% : cpu.stat usage_usec between two readings, normalized to allocated cores ──
+    const readUsage = async () => ({
+      pid,
+      usageUsec: parseInt((await readCgRaw("cpu.stat"))?.match(/usage_usec\s+(\d+)/)?.[1] ?? "0", 10) || 0,
+      atMs: Date.now(),
+    });
     const cpuMaxRaw = await readCgRaw("cpu.max"); // "<quota> <period>" or "max <period>"
     let allowedCores = 1;
     if (cpuMaxRaw) {
@@ -2151,67 +2321,73 @@ async function getContainerStats(name: string) {
         allowedCores = os.cpus().length || 1; // unlimited → host cores
       }
     }
-    const u1 = parseUsageUsec(await readCgRaw("cpu.stat"));
-    const t1 = Date.now();
-    await sleep(250);
-    const u2 = parseUsageUsec(await readCgRaw("cpu.stat"));
-    const t2 = Date.now();
-    const wallUsec = Math.max(1, (t2 - t1) * 1000);
-    const cpuPercent = u2 > u1
-      ? Math.min(100, Math.round(((u2 - u1) / wallUsec) * 100 / allowedCores * 10) / 10)
+    let last = await readUsage();
+    let previous = cpuSamples.get(name);
+    if (!previous || previous.pid !== pid || last.atMs - previous.atMs < 500 || last.atMs - previous.atMs > 60_000) {
+      previous = last;
+      await sleep(250);
+      last = await readUsage();
+    }
+    cpuSamples.set(name, last);
+    const wallUsec = Math.max(1, (last.atMs - previous.atMs) * 1000);
+    const cpuPercent = last.usageUsec > previous.usageUsec
+      ? Math.min(100, Math.round(((last.usageUsec - previous.usageUsec) / wallUsec) * 100 / allowedCores * 10) / 10)
       : 0;
 
-    const [memoryCurrent, memoryMax] = await Promise.all([
+    const [memoryCurrent, memoryMax, events, ioStat] = await Promise.all([
       readCgNumber("memory.current"),
       readCgNumber("memory.max"),
+      readCgRaw("cgroup.events"),
+      readCgRaw("io.stat"),
     ]);
 
+    // io.stat counts the whole container; /proc/<pid>/io only its init process.
     let diskRdBytes = 0;
     let diskWrBytes = 0;
-    try {
-      const ioContent = await fs.readFile(`/proc/${pid}/io`, "utf8");
+    if (ioStat !== null) {
+      for (const m of ioStat.matchAll(/\brbytes=(\d+)\s+wbytes=(\d+)/g)) {
+        diskRdBytes += Number(m[1]);
+        diskWrBytes += Number(m[2]);
+      }
+    } else {
+      const ioContent = await fs.readFile(`/proc/${pid}/io`, "utf8").catch(() => "");
       diskRdBytes = parseInt(ioContent.match(/^read_bytes:\s+(\d+)/m)?.[1] ?? "0", 10);
       diskWrBytes = parseInt(ioContent.match(/^write_bytes:\s+(\d+)/m)?.[1] ?? "0", 10);
-    } catch {}
+    }
 
     let netRxBytes = 0;
     let netTxBytes = 0;
     try {
       const netContent = await fs.readFile(`/proc/${pid}/net/dev`, "utf8");
       for (const line of netContent.split("\n").slice(2)) {
-        const parts = line.trim().split(/\s+/);
-        if (!parts[0] || parts[0].startsWith("lo:")) continue;
-        netRxBytes += parseInt(parts[1] ?? "0", 10) || 0;
-        netTxBytes += parseInt(parts[9] ?? "0", 10) || 0;
+        // "eth0:123" has no space once the counter is wide enough.
+        const [iface, counters] = line.split(":");
+        if (!counters || iface.trim() === "lo") continue;
+        const parts = counters.trim().split(/\s+/);
+        netRxBytes += parseInt(parts[0] ?? "0", 10) || 0;
+        netTxBytes += parseInt(parts[8] ?? "0", 10) || 0;
       }
     } catch {}
 
-    const uptimeSeconds = state === "running" ? await processUptimeSeconds(pid) : undefined;
-
+    const state = /^frozen 1$/m.test(events ?? "") ? "frozen" as const : "running" as const;
     return {
       state,
       cpuPercent,
       memUsedBytes: memoryCurrent,
       memTotalBytes: memoryMax,
-      uptimeSeconds,
+      uptimeSeconds: state === "running" ? await processUptimeSeconds(pid) : undefined,
       diskRdBytes,
       diskWrBytes,
       netRxBytes,
       netTxBytes,
     };
   } catch {
-    return { cpuPercent: 0, memUsedBytes: 0, memTotalBytes: 0, diskRdBytes: 0, diskWrBytes: 0, netRxBytes: 0, netTxBytes: 0 };
+    return { ...EMPTY_STATS };
   }
 }
 
-async function getContainerLogs(name: string, tail: number) {
-  const logPath = `/var/log/lxc/${name}.log`;
-  try {
-    const content = await fs.readFile(logPath, "utf8");
-    return content.split("\n").slice(-tail).join("\n");
-  } catch {
-    return "";
-  }
+async function getContainerLogs(name: string, tail: unknown) {
+  return readFileTail(path.join(LXC_LOG_DIR, `${name}.log`), clampTail(tail)).catch(() => "");
 }
 
 async function updateContainerConfig(p: Record<string, unknown>) {
@@ -2219,8 +2395,26 @@ async function updateContainerConfig(p: Record<string, unknown>) {
   if (p.bridge !== undefined) {
     await ensureHostBridgeReady(String(p.bridge));
   }
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = stripInvalidDhcpAutoLines(await fs.readFile(cfgPath, "utf8"));
+  const cfg = await editConfig(name, (before) => applyConfigChanges(before, p));
+  if (p.dnsServers !== undefined) {
+    await writeContainerDns(name, p.dnsServers as string[]);
+  }
+
+  // Si des paramètres réseau ont changé, réécrire les fichiers de config réseau
+  // dans le rootfs (pour les conteneurs existants qui n'ont pas ces fichiers)
+  if (!isManualNetwork(cfg) && (p.ipv4 !== undefined || p.ipv4Gateway !== undefined || p.bridge !== undefined || p.macAddress !== undefined)) {
+    const effectiveIpv4 = normalizeIpv4Cidr(getCfgValue(cfg, "lxc.net.0.ipv4.address") ?? undefined);
+    const rawGateway = getCfgValue(cfg, "lxc.net.0.ipv4.gateway") ?? undefined;
+    const effectiveGateway = rawGateway && rawGateway !== "auto" ? rawGateway : undefined;
+    await configureContainerNetwork(name, effectiveIpv4, effectiveGateway);
+  }
+
+  return { ok: true };
+}
+
+function applyConfigChanges(before: string, p: Record<string, unknown>): string {
+  let cfg = stripInvalidDhcpAutoLines(before);
+  if (p.ipv4 !== undefined || p.ipv4Gateway !== undefined) cfg = dropManualNetworkMark(cfg);
 
   const setOrAdd = (key: string, value: string) => {
     // Use 'g' flag to replace ALL occurrences (lxc-create may add duplicates via default.conf)
@@ -2274,21 +2468,7 @@ async function updateContainerConfig(p: Record<string, unknown>) {
   }
   if (p.autostart !== undefined) setOrAdd("lxc.start.auto", p.autostart ? "1" : "0");
 
-  await fs.writeFile(cfgPath, `${cfg.trim()}\n`);
-  if (p.dnsServers !== undefined) {
-    await writeContainerDns(name, p.dnsServers as string[]);
-  }
-
-  // Si des paramètres réseau ont changé, réécrire les fichiers de config réseau
-  // dans le rootfs (pour les conteneurs existants qui n'ont pas ces fichiers)
-  if (p.ipv4 !== undefined || p.ipv4Gateway !== undefined || p.bridge !== undefined || p.macAddress !== undefined) {
-    const effectiveIpv4 = normalizeIpv4Cidr(getCfgValue(cfg, "lxc.net.0.ipv4.address") ?? undefined);
-    const rawGateway = getCfgValue(cfg, "lxc.net.0.ipv4.gateway") ?? undefined;
-    const effectiveGateway = rawGateway && rawGateway !== "auto" ? rawGateway : undefined;
-    await configureContainerNetwork(name, effectiveIpv4, effectiveGateway);
-  }
-
-  return { ok: true };
+  return `${cfg.trim()}\n`;
 }
 
 async function existingCharacterDevices(dir: string, pattern: RegExp) {
@@ -2356,12 +2536,8 @@ async function attachGpuDevice(p: Record<string, unknown>) {
   const name = p.name as string;
   validateSafePart(name, "name");
   const id = normalizeGpuId(p.id);
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = await fs.readFile(cfgPath, "utf8");
   const lines = await gpuConfigLines(id);
-  if (!new RegExp(`^#\\s*auxinux\\.gpu\\s+${id}\\b`, "im").test(cfg)) {
-    await fs.writeFile(cfgPath, `${cfg.trim()}\n${lines.join("\n")}\n`);
-  }
+  await editConfig(name, (cfg) => (new RegExp(`^#\\s*auxinux\\.gpu\\s+${id}\\b`, "im").test(cfg) ? cfg : `${cfg.trim()}\n${lines.join("\n")}\n`));
   await restartLxcIfRunning(name);
   return { ok: true, id };
 }
@@ -2370,13 +2546,12 @@ async function detachGpuDevice(p: Record<string, unknown>) {
   const name = p.name as string;
   validateSafePart(name, "name");
   const id = normalizeGpuId(p.id);
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = await fs.readFile(cfgPath, "utf8");
-  const before = cfg;
   const markerRe = new RegExp(`^#\\s*auxinux\\.gpu\\s+${id}\\b\\n(?:lxc\\.cgroup2\\.devices\\.allow\\s*=\\s*c\\s+\\d+:\\*\\s+rwm\\n)*(?:lxc\\.mount\\.entry\\s*=.*\\n)*`, "gim");
-  cfg = cfg.replace(markerRe, "");
-  if (cfg === before) throw new Error(`GPU ${id} is not attached to LXC ${name}`);
-  await fs.writeFile(cfgPath, `${cfg.trim()}\n`);
+  await editConfig(name, (cfg) => {
+    const after = cfg.replace(markerRe, "");
+    if (after === cfg) throw new Error(`GPU ${id} is not attached to LXC ${name}`);
+    return `${after.trim()}\n`;
+  });
   await restartLxcIfRunning(name);
   return { ok: true };
 }
@@ -2397,19 +2572,12 @@ async function attachUsbDevice(p: Record<string, unknown>) {
   // Audit §6: only the selected device is exposed — one device node and one
   // cgroup rule for its exact minor — in both modes. "Persistent" re-resolves
   // the device by vendor:product before each start (refreshUsbPassthrough).
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = await fs.readFile(cfgPath, "utf8");
-  cfg = removeUsbBlocks(cfg, vendorId, productId);
-  cfg = `${cfg.trim()}\n${buildUsbConfigBlock({ vendorId, productId, bus, device, persistent })}\n`;
-  // Converts any legacy whole-bus block of other devices too.
-  cfg = rewriteUsbBlocks(cfg, () => undefined);
-  await fs.writeFile(cfgPath, cfg);
-
-  const state = normalizeState((await lxcCmd("lxc-info", "-n", name, "-sH").catch(() => "")).trim());
-  if (state === "running") {
-    await lxcCmd("lxc-stop", "-n", name);
-    await lxcCmd("lxc-start", "-n", name, "-d");
-  }
+  // The last step converts any legacy whole-bus block of other devices too.
+  await editConfig(name, (cfg) => rewriteUsbBlocks(
+    `${removeUsbBlocks(cfg, vendorId, productId).trim()}\n${buildUsbConfigBlock({ vendorId, productId, bus, device, persistent })}\n`,
+    () => undefined,
+  ));
+  await restartLxcIfRunning(name);
   return { ok: true, devPath: hostPath, currentDevPath: hostPath, stablePath, persistent };
 }
 
@@ -2420,8 +2588,7 @@ async function attachUsbDevice(p: Record<string, unknown>) {
  */
 async function refreshUsbPassthrough(name: string): Promise<void> {
   try {
-    const cfgPath = path.join(LXC_DIR, name, "config");
-    const cfg = await fs.readFile(cfgPath, "utf8");
+    const cfg = await readConfig(name);
     const markers = parseUsbMarkers(cfg);
     if (markers.length === 0) return;
     const resolved = new Map<string, { bus: string; device: string }>();
@@ -2431,8 +2598,7 @@ async function refreshUsbPassthrough(name: string): Promise<void> {
       const found = await resolveUsbBusDevice(m.vendorId, m.productId).catch(() => undefined);
       if (found) resolved.set(key, found);
     }
-    const next = rewriteUsbBlocks(cfg, (v, pr) => resolved.get(`${v}:${pr}`));
-    if (next !== cfg) await fs.writeFile(cfgPath, next);
+    await editConfig(name, (current) => rewriteUsbBlocks(current, (v, pr) => resolved.get(`${v}:${pr}`)));
   } catch {
     /* best effort */
   }
@@ -2445,24 +2611,18 @@ async function detachUsbDevice(p: Record<string, unknown>) {
   const productId = normalizeUsbId(p.productId, "productId");
   const bus = normalizeUsbAddress(p.bus, "bus");
   const device = normalizeUsbAddress(p.device, "device");
-  const cfgPath = path.join(LXC_DIR, name, "config");
-  let cfg = await fs.readFile(cfgPath, "utf8");
-  const before = cfg;
-  cfg = removeUsbBlocks(cfg, vendorId, productId, bus, device);
-  if (cfg === before) throw new Error(`USB device ${vendorId}:${productId} is not attached to LXC ${name}`);
+  const cfg = await editConfig(name, (before) => {
+    let after = removeUsbBlocks(before, vendorId, productId, bus, device);
+    if (after === before) throw new Error(`USB device ${vendorId}:${productId} is not attached to LXC ${name}`);
+    if (!/^#\s*auxinux\.usb\s+/im.test(after)) {
+      after = after.replace(/^lxc\.cgroup2\.devices\.allow\s*=\s*c\s+189:\*\s+rwm\s*$/gim, "");
+    }
+    return `${after.trim()}\n`;
+  });
   if (!new RegExp(`^#\\s*auxinux\\.usb\\s+${vendorId}:${productId}\\b`, "im").test(cfg)) {
     await fs.rm(stableUsbHostPath(vendorId, productId), { force: true }).catch(() => {});
   }
-  if (!/^#\s*auxinux\.usb\s+/im.test(cfg)) {
-    cfg = cfg.replace(/^lxc\.cgroup2\.devices\.allow\s*=\s*c\s+189:\*\s+rwm\s*$/gim, "");
-  }
-  await fs.writeFile(cfgPath, `${cfg.trim()}\n`);
-
-  const state = normalizeState((await lxcCmd("lxc-info", "-n", name, "-sH").catch(() => "")).trim());
-  if (state === "running") {
-    await lxcCmd("lxc-stop", "-n", name);
-    await lxcCmd("lxc-start", "-n", name, "-d");
-  }
+  await restartLxcIfRunning(name);
   return { ok: true };
 }
 
@@ -2501,7 +2661,8 @@ async function getTemplates(refresh: boolean) {
       cached: cached.has(templateKey(entry)) || cached.has(`${entry.dist}/${entry.release}`),
     })).sort((a, b) => a.name.localeCompare(b.name));
     // Cache all architectures; filtering happens at read time based on current arch
-    await fs.writeFile(TEMPLATE_CACHE_FILE, JSON.stringify(templates));
+    await fs.mkdir(path.dirname(TEMPLATE_CACHE_FILE), { recursive: true });
+    await writeFileAtomic(TEMPLATE_CACHE_FILE, JSON.stringify(templates));
     return templates.filter((t) => allowedArchs.includes(t.arch));
   } catch (error) {
     const cached = await listCache();
@@ -2653,12 +2814,12 @@ async function stopForSnapshot(name: string) {
   await lxcCmd("lxc-stop", "-n", name, "-t", "30").catch(async () => {
     await lxcCmd("lxc-stop", "-n", name, "-k");
   });
+  // Frozen, stopping or unreadable is not stopped: its files are still in use.
   for (let attempt = 0; attempt < 30; attempt += 1) {
-    const state = await getLxcState(name);
-    if (state && state !== "RUNNING") return;
+    if (await getLxcState(name) === "STOPPED") return;
     await sleep(1000);
   }
-  throw new Error(`Container ${name} did not stop before snapshot`);
+  throw new Error(`Container ${name} did not stop`);
 }
 
 function manualSnapshotDir(name: string, snapName: string) {
@@ -2706,6 +2867,18 @@ async function hasManualSnapshot(name: string, snapName: string) {
   return fs.stat(manualSnapshotContainerDir(name, snapName)).then((stat) => stat.isDirectory()).catch(() => false);
 }
 
+/** Start again a container stopped for an operation; the operation's own result stands. */
+async function restartAfter(name: string): Promise<string[]> {
+  try {
+    await lxcCmd("lxc-start", "-n", name, "-d");
+    return [];
+  } catch (error) {
+    const message = `Container ${name} was stopped for this operation and could not be started again: ${errorMessage(error)}`;
+    console.error(`[lxc] ${message}`);
+    return [message];
+  }
+}
+
 async function readSnapshotEntries(name: string) {
   const candidates = [
     path.join(LXC_DIR, name, "snaps"),
@@ -2733,37 +2906,42 @@ async function readSnapshotEntries(name: string) {
   return [...snapshots.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function createManualSnapshot(name: string, snapName: string, description?: string, emit?: ProgressEmitter) {
+async function createManualSnapshot(name: string, snapName: string, live: boolean, description?: string, emit?: ProgressEmitter) {
   const safeSnapName = validateSnapshotName(snapName);
   const sourceDir = path.join(LXC_DIR, name);
   const finalDir = manualSnapshotDir(name, safeSnapName);
   const parentDir = path.dirname(finalDir);
   const tmpDir = path.join(parentDir, `.tmp-${safeSnapName}-${Date.now()}`);
 
-  if (await hasManualSnapshot(name, safeSnapName)) {
+  if (await fs.lstat(finalDir).then(() => true, () => false)) {
     throw new Error(`Snapshot ${safeSnapName} already exists`);
   }
 
   await fs.mkdir(parentDir, { recursive: true });
-  await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-  await fs.rm(finalDir, { recursive: true, force: true }).catch(() => {});
+  // One operation at a time per container: any other temporary copy was left by a crash.
+  for (const stale of (await fs.readdir(parentDir)).filter((entry) => entry.startsWith(".tmp-"))) {
+    await fs.rm(path.join(parentDir, stale), { recursive: true, force: true }).catch(() => {});
+  }
 
   // A relocated rootfs is NOT under sourceDir, so copying sourceDir alone
   // produces a snapshot holding just the config — which is why rolling one back
   // changed nothing.
   const externalRootfs = await externalRootfsPath(name);
+  await assertRootfsAvailable(name);
 
   // A manual snapshot is a full copy of the rootfs (tens of GB is common), so
   // report real progress: bytes consumed on the destination filesystem vs the
   // source size. statfs is O(1) — no tree walk while cp is hammering the disk.
-  const sourceBytes = await directorySizeBytes(sourceDir);
-  const externalBytes = externalRootfs ? await directorySizeBytes(externalRootfs) : 0;
+  const sourceBytes = await treeSizeBytes(sourceDir);
+  const externalBytes = externalRootfs ? await treeSizeBytes(externalRootfs) : 0;
   const totalBytes = sourceBytes !== undefined && externalBytes !== undefined ? sourceBytes + externalBytes : undefined;
+  // The copy lands on the system disk by default: filling it stops the host.
+  await assertFreeSpace(parentDir, totalBytes ?? 0, `the snapshot of container '${name}'`);
   const freeAtStart = await freeBytes(parentDir);
-  const progressTimer = emit && totalBytes && freeAtStart !== undefined
+  const progressTimer = emit && totalBytes && freeAtStart !== null
     ? setInterval(() => {
         void freeBytes(parentDir).then((free) => {
-          if (free === undefined) return;
+          if (free === null) return;
           const copied = Math.max(0, Math.min(totalBytes, freeAtStart - free));
           emit({ percent: Math.floor((copied / totalBytes) * 100), bytesCurrent: copied, bytesTotal: totalBytes, message: "Copying container filesystem" });
         });
@@ -2771,12 +2949,9 @@ async function createManualSnapshot(name: string, snapName: string, description?
     : undefined;
 
   try {
-    const copiedContainerDir = path.join(tmpDir, "container");
-    await fs.mkdir(tmpDir, { recursive: true });
-    await execFileAsync("cp", ["-a", sourceDir, copiedContainerDir]);
-    if (externalRootfs) {
-      await execFileAsync("cp", ["-a", externalRootfs, path.join(tmpDir, "rootfs")]);
-    }
+    await fs.mkdir(tmpDir, { recursive: true, mode: 0o700 });
+    await copyContainerTree(sourceDir, path.join(tmpDir, "container"), live);
+    if (externalRootfs) await copyContainerTree(externalRootfs, path.join(tmpDir, "rootfs"), live);
     const metadata: ManualLxcSnapshotMetadata = {
       format: "auxinux-lxc-snapshot-v2",
       containerName: name,
@@ -2796,33 +2971,31 @@ async function createManualSnapshot(name: string, snapName: string, description?
   }
 }
 
-/** Bytes available on the filesystem holding `dir` (undefined if statfs fails). */
-async function freeBytes(dir: string): Promise<number | undefined> {
-  try {
-    const st = await fs.statfs(dir);
-    return Number(st.bavail) * Number(st.bsize);
-  } catch {
-    return undefined;
+/** An empty rootfs means its storage is not mounted: a copy of it would be a backup of nothing. */
+async function assertRootfsAvailable(name: string): Promise<string> {
+  const rootfs = await containerRootfsPath(name);
+  if (!(await isPopulatedDir(rootfs))) {
+    throw new Error(`The root filesystem of container '${name}' is missing or empty at ${rootfs} (storage not mounted?)`);
   }
+  return rootfs;
 }
 
-async function createSnapshot(name: string, snapName: string, description?: string, freeze = false, emit?: ProgressEmitter) {
+async function createSnapshot(name: string, snapName: string, op: GuestOp, description?: string, freeze = false, emit?: ProgressEmitter) {
   const safeSnapName = validateSnapshotName(snapName);
-  const wasRunning = (await getLxcState(name)) === "RUNNING";
+  const state = await getLxcState(name);
   // Hot snapshot by default: production containers keep running. We only stop
   // the container when the caller explicitly asks for an app-consistent
   // snapshot (freeze). The crash-consistent copy of a synced rootfs is the
   // same guarantee as a live VM snapshot.
-  const stopDuringSnapshot = freeze && wasRunning;
+  const stopDuringSnapshot = freeze && state === "RUNNING";
+  op.allowStart = !stopDuringSnapshot;
 
   // Flush dirty pages before copying the live rootfs.
   await execFileAsync("sync").catch(() => {});
 
-  try {
-    if (stopDuringSnapshot) {
-      await stopForSnapshot(name);
-    }
-
+  const take = async (): Promise<Record<string, unknown>> => {
+    // Unless it was stopped here, the container may be started during the copy.
+    const live = !stopDuringSnapshot;
     if (LXC_SNAPSHOT_MODE === "native") {
       let nativeError: unknown;
       try {
@@ -2836,20 +3009,31 @@ async function createSnapshot(name: string, snapName: string, description?: stri
         nativeError = error;
       }
 
-      const result = await createManualSnapshot(name, safeSnapName, description, emit);
+      const result = await createManualSnapshot(name, safeSnapName, live, description, emit);
       return { ...result, nativeError: errorMessage(nativeError) };
     }
 
-    return createManualSnapshot(name, safeSnapName, description, emit);
+    return createManualSnapshot(name, safeSnapName, live, description, emit);
+  };
+
+  if (!stopDuringSnapshot) return take();
+  let warnings: string[] = [];
+  let result: Record<string, unknown>;
+  try {
+    await stopForSnapshot(name);
+    // Awaited here: the container used to be started again as soon as the copy
+    // began, which defeated the point of stopping it.
+    result = await take();
   } finally {
-    if (stopDuringSnapshot) {
-      await lxcCmd("lxc-start", "-n", name, "-d").catch(() => {});
-    }
+    warnings = await restartAfter(name);
   }
+  return warnings.length > 0 ? { ...result, warnings } : result;
 }
 
 async function listSnapshots(name: string) {
-  const out = await lxcCmd("lxc-snapshot", "-n", name, "-L").catch(() => "");
+  // Native snapshots live in one of these two directories: without either there is nothing to ask LXC.
+  const hasNative = (await Promise.all([path.join(LXC_DIR, name, "snaps"), path.join(LXC_SNAPSHOT_DIR, name)].map(isPopulatedDir))).some(Boolean);
+  const out = hasNative ? await lxcCmd("lxc-snapshot", "-n", name, "-L").catch(() => "") : "";
   const snaps = new Map<string, { name: string; createdAt: string; description: string }>();
   for (const line of out.split("\n")) {
     const trimmed = line.trim();
@@ -2873,59 +3057,89 @@ async function listSnapshots(name: string) {
 
 async function rollbackSnapshot(name: string, snapName: string) {
   const safeSnapName = validateSnapshotName(snapName);
-  const wasRunning = (await getLxcState(name)) === "RUNNING";
-  try {
-    if (wasRunning) {
-      await stopForSnapshot(name);
+  if (!(await hasManualSnapshot(name, safeSnapName))) {
+    const known = await listSnapshots(name);
+    if (!known.some((snapshot) => snapshot.name === safeSnapName)) throw new Error(`Snapshot ${safeSnapName} not found`);
+    const wasRunning = await stopForRollback(name);
+    let warnings: string[] = [];
+    try {
+      await lxcCmd("lxc-snapshot", "-n", name, "-r", safeSnapName);
+    } finally {
+      if (wasRunning) warnings = await restartAfter(name);
     }
-    if (await hasManualSnapshot(name, safeSnapName)) {
-      const metadata = await readManualSnapshotMetadata(name, safeSnapName);
-      const currentDir = path.join(LXC_DIR, name);
-      const snapshotContainerDir = manualSnapshotContainerDir(name, safeSnapName);
-      const snapshotRootfsDir = manualSnapshotRootfsDir(name, safeSnapName);
-      const rollbackBackupDir = path.join(LXC_DIR, `.rollback-${name}-${Date.now()}`);
+    return { ok: true, ...(warnings.length > 0 ? { warnings } : {}) };
+  }
 
-      // The snapshot's own record of where the rootfs lived wins: the current
-      // config may have been edited since.
-      const targetRootfs = metadata?.externalRootfsPath;
-      const hasSnapshotRootfs = targetRootfs
-        ? await fs.stat(snapshotRootfsDir).then((st) => st.isDirectory()).catch(() => false)
-        : false;
-      const restorable = checkSnapshotRestorable(safeSnapName, targetRootfs, hasSnapshotRootfs);
-      if (!restorable.ok) throw new Error(restorable.reason);
+  const metadata = await readManualSnapshotMetadata(name, safeSnapName);
+  const currentDir = path.join(LXC_DIR, name);
+  const snapshotContainerDir = manualSnapshotContainerDir(name, safeSnapName);
+  const snapshotRootfsDir = manualSnapshotRootfsDir(name, safeSnapName);
 
-      const rootfsBackupDir = targetRootfs ? `${targetRootfs}.rollback-${Date.now()}` : undefined;
-      await fs.rename(currentDir, rollbackBackupDir);
-      try {
-        await execFileAsync("cp", ["-a", snapshotContainerDir, currentDir]);
-        if (targetRootfs && rootfsBackupDir) {
-          await fs.mkdir(path.dirname(targetRootfs), { recursive: true });
-          // Move the live rootfs aside first so a failed copy can be undone.
-          await fs.rename(targetRootfs, rootfsBackupDir).catch(() => {});
-          try {
-            await execFileAsync("cp", ["-a", snapshotRootfsDir, targetRootfs]);
-          } catch (error) {
-            await fs.rm(targetRootfs, { recursive: true, force: true }).catch(() => {});
-            await fs.rename(rootfsBackupDir, targetRootfs).catch(() => {});
-            throw error;
-          }
-          await fs.rm(rootfsBackupDir, { recursive: true, force: true }).catch(() => {});
-        }
-        await fs.rm(rollbackBackupDir, { recursive: true, force: true });
-      } catch (error) {
-        await fs.rm(currentDir, { recursive: true, force: true }).catch(() => {});
-        await fs.rename(rollbackBackupDir, currentDir).catch(() => {});
-        throw error;
-      }
-      return { ok: true };
-    }
-    await lxcCmd("lxc-snapshot", "-n", name, "-r", safeSnapName);
-  } finally {
-    if (wasRunning) {
-      await lxcCmd("lxc-start", "-n", name, "-d").catch(() => {});
+  // The snapshot's own record of where the rootfs lived wins: the current
+  // config may have been edited since.
+  const targetRootfs = metadata?.externalRootfsPath;
+  const restorable = checkSnapshotRestorable(safeSnapName, targetRootfs, targetRootfs !== undefined && await isPopulatedDir(snapshotRootfsDir));
+  if (!restorable.ok) throw new Error(restorable.reason);
+  if (targetRootfs) {
+    if (!path.isAbsolute(targetRootfs) || isProtectedHostDir(targetRootfs)) throw new Error(`Snapshot ${safeSnapName} names an invalid rootfs location: ${targetRootfs}`);
+    if (!(await fs.stat(path.dirname(targetRootfs)).then((st) => st.isDirectory(), () => false))) {
+      throw new Error(`${path.dirname(targetRootfs)} is not available (storage not mounted?): rolling back would fill the system disk instead`);
     }
   }
-  return { ok: true };
+
+  // Everything is copied beside its final place first: the container keeps
+  // running meanwhile, and a full disk or a failed copy changes nothing.
+  const stamp = Date.now();
+  const newDir = path.join(LXC_DIR, `.rollback-new-${name}-${stamp}`);
+  const oldDir = path.join(LXC_DIR, `.rollback-${name}-${stamp}`);
+  const newRootfs = targetRootfs && `${targetRootfs}.rollback-new-${stamp}`;
+  const oldRootfs = targetRootfs && `${targetRootfs}.rollback-${stamp}`;
+  const discard = (dir: string | undefined) => (dir ? fs.rm(dir, { recursive: true, force: true }).catch(() => {}) : undefined);
+  let warnings: string[] = [];
+  try {
+    await assertFreeSpace(LXC_DIR, await treeSizeBytes(snapshotContainerDir) ?? 0, `the rollback of container '${name}'`);
+    await copyContainerTree(snapshotContainerDir, newDir, false);
+    if (targetRootfs && newRootfs) {
+      await assertFreeSpace(path.dirname(targetRootfs), await treeSizeBytes(snapshotRootfsDir) ?? 0, `the rollback of container '${name}'`);
+      await copyContainerTree(snapshotRootfsDir, newRootfs, false);
+    }
+    const wasRunning = await stopForRollback(name);
+    const undo: Array<() => Promise<unknown>> = [];
+    try {
+      const swap = async (current: string, old: string, next: string) => {
+        const hadCurrent = await fs.rename(current, old).then(() => true, (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        });
+        if (hadCurrent) undo.push(() => fs.rename(old, current));
+        await fs.rename(next, current);
+        undo.push(() => fs.rename(current, next));
+      };
+      if (targetRootfs && oldRootfs && newRootfs) await swap(targetRootfs, oldRootfs, newRootfs);
+      await swap(currentDir, oldDir, newDir);
+      undo.length = 0;
+    } finally {
+      for (const step of undo.reverse()) await step().catch((error) => console.error(`[lxc] undoing the rollback of ${name}:`, errorMessage(error)));
+      if (wasRunning) warnings = await restartAfter(name);
+    }
+    await discard(oldRootfs);
+    await discard(oldDir);
+  } finally {
+    await discard(newRootfs);
+    await discard(newDir);
+  }
+  return { ok: true, ...(warnings.length > 0 ? { warnings } : {}) };
+}
+
+/** Stop the container whatever its state; true when it was running (to be started again). */
+async function stopForRollback(name: string): Promise<boolean> {
+  const state = await getLxcState(name);
+  if (state === "STOPPED") return false;
+  if (!state) throw new Error(`The state of container ${name} cannot be read: not touching its files`);
+  // A frozen container only stops once thawed.
+  if (state === "FROZEN") await lxcCmd("lxc-unfreeze", "-n", name).catch(() => {});
+  await stopForSnapshot(name);
+  return true;
 }
 
 async function deleteSnapshot(name: string, snapName: string) {
@@ -2942,12 +3156,16 @@ async function deleteSnapshot(name: string, snapName: string) {
     await fs.rm(path.join(LXC_DIR, name, "snaps", safeSnapName), { recursive: true, force: true }).catch(() => {});
     await fs.rm(path.join(LXC_SNAPSHOT_DIR, name, safeSnapName), { recursive: true, force: true }).catch(() => {});
   });
+  // A manual snapshot whose metadata is damaged is listed too, and must be deletable.
+  await fs.rm(manualSnapshotDir(name, safeSnapName), { recursive: true, force: true });
   return { ok: true };
 }
 
 async function backupContainer(p: Record<string, unknown>, emit?: ProgressEmitter) {
   const name = p.name as string;
-  const storagePool = p.storagePool as string;
+  const storagePool = p.storagePool;
+  if (typeof storagePool !== "string" || !path.isAbsolute(storagePool)) throw new Error("Invalid storagePool: must be an absolute path");
+  if (p.filename !== undefined && (typeof p.filename !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,250}$/.test(p.filename))) throw new Error("Invalid file name");
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   // When the caller names the file, match the compressor to its extension so
   // contents and name agree; otherwise pick the best available compressor.
@@ -2962,6 +3180,9 @@ async function backupContainer(p: Record<string, unknown>, emit?: ProgressEmitte
   const destDir = path.join(storagePool, "backups");
   await fs.mkdir(destDir, { recursive: true });
   const destPath = path.join(destDir, filename);
+  // Never over an earlier backup: a failure would then delete it.
+  if (await fs.lstat(destPath).then(() => true, () => false)) throw new Error(`${filename} already exists`);
+  await assertRootfsAvailable(name);
   const state = (await lxcCmd("lxc-info", "-n", name, "-sH").catch(() => "")).trim().toUpperCase();
   // Hot backup by default: a running production container must keep serving.
   // Opt-in `freeze` gives an application-consistent snapshot at the cost of a
@@ -2984,11 +3205,13 @@ async function backupContainer(p: Record<string, unknown>, emit?: ProgressEmitte
   // (bytes archived / total), instead of a fictional ticking bar.
   // Keep the "unknown size" semantics: a partial total would make pv report a
   // wildly optimistic percentage, since the rootfs is the bulk of the archive.
-  const containerBytes = await directorySizeBytes(containerDir);
-  const rootfsBytes = externalRootfs ? await directorySizeBytes(externalRootfs) : 0;
+  const containerBytes = await treeSizeBytes(containerDir);
+  const rootfsBytes = externalRootfs ? await treeSizeBytes(externalRootfs) : 0;
   const totalBytes = containerBytes !== undefined && rootfsBytes !== undefined
     ? containerBytes + rootfsBytes
     : undefined;
+  // Compressed size unknown: refuse what cannot fit even at a 10:1 ratio.
+  await assertFreeSpace(destDir, (totalBytes ?? 0) * 0.1, `the backup of container '${name}'`);
   // tar streams the archive to stdout (`-cf -`); it tolerates files that change
   // while a running container is read (otherwise it exits 1 and "fails").
   const tarArgs = buildBackupTarArgs(containerDir, externalRootfs);
@@ -3012,22 +3235,15 @@ async function backupContainer(p: Record<string, unknown>, emit?: ProgressEmitte
   return { ok: true, filename, sizeBytes: stat.size, destPath };
 }
 
-/** Sum of file sizes under a directory (best-effort, for backup progress totals). */
-async function directorySizeBytes(dir: string): Promise<number | undefined> {
-  try {
-    const { stdout } = await execFileAsync("du", ["-sb", dir]);
-    const bytes = parseInt(stdout.trim().split(/\s+/)[0], 10);
-    return Number.isFinite(bytes) && bytes > 0 ? bytes : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function restoreContainerBackup(p: Record<string, unknown>) {
-  const sourcePath = p.sourcePath as string;
+  const sourcePath = p.sourcePath;
+  if (typeof sourcePath !== "string" || !path.isAbsolute(sourcePath)) throw new Error("Invalid backup path: must be absolute");
+  const archiveStat = await fs.stat(sourcePath);
+  if (!archiveStat.isFile()) throw new Error("Invalid backup: not a regular file");
   const name = p.name as string;
   const bridge = (p.bridge as string | undefined) ?? "lxcbr0";
-  const macAddress = (p.macAddress as string | undefined)?.trim() || undefined;
+  // Always one in the config: without it the container gets a new address at every start.
+  const macAddress = (p.macAddress as string | undefined)?.trim() || generateRandomMac();
   const ipv4 = (p.ipv4 as string | undefined)?.trim() || undefined;
   const ipv4Gateway = (p.ipv4Gateway as string | undefined)?.trim() || undefined;
   const dnsServers = ((p.dnsServers as string[] | undefined) ?? []).filter(Boolean);
@@ -3045,6 +3261,7 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
   if (destExists || await hasUsableContainer(name)) {
     throw Object.assign(new Error(`LXC container ${name} already exists`), { code: "EXISTS" });
   }
+  await assertFreeSpace(LXC_DIR, archiveStat.size, `the restore of container '${name}'`);
   // Orphaned snapshots of an earlier container with this name (B9).
   await removeContainerSnapshots(name);
 
@@ -3057,7 +3274,7 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
     // Decompress by extension so both legacy .tar.gz and new .tar.zst restore.
     // --numeric-owner: container uids/gids come from the archive as-is, never
     // through the host's user names (older archives store names).
-    await execFileAsync("tar", ["--use-compress-program", decompressorFor(sourcePath), "--numeric-owner", "-xf", sourcePath, "-C", tempDir]);
+    await execFileAsync("tar", ["--use-compress-program", decompressorFor(sourcePath), "--numeric-owner", ...XATTR_ARGS, "-xf", sourcePath, "-C", tempDir], { maxBuffer: 64 * 1024 * 1024 });
     // Prefer a top-level "<container>/config": the recursive search below would
     // otherwise happily match something like rootfs/etc/config and treat a
     // guest directory as the container definition.
@@ -3078,18 +3295,20 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
       throw new Error("Unable to locate extracted LXC container data");
     }
 
-    await execFileAsync("cp", ["-a", sourceDir, destDir]);
+    // Moved, not copied: same filesystem, and a copy needed twice the space.
+    await fs.rename(sourceDir, destDir);
+    await fs.chmod(destDir, 0o770);
 
     // An archive produced from a container whose rootfs was relocated carries it
     // as a sibling `rootfs/` member. Put it back inside the restored container
     // so the result is self-contained.
     const archivedRootfs = path.join(tempDir, "rootfs");
     const hasArchivedRootfs = path.resolve(archivedRootfs) !== path.resolve(sourceDir)
-      && await fs.stat(archivedRootfs).then((st) => st.isDirectory()).catch(() => false);
+      && await fs.lstat(archivedRootfs).then((st) => st.isDirectory()).catch(() => false);
     if (hasArchivedRootfs) {
       const restoredRootfs = path.join(destDir, "rootfs");
       await fs.rm(restoredRootfs, { recursive: true, force: true }).catch(() => {});
-      await execFileAsync("cp", ["-a", archivedRootfs, restoredRootfs]);
+      await fs.rename(archivedRootfs, restoredRootfs);
     }
 
     // H2: the archive is untrusted. Its rootfs must be a real directory (a
@@ -3106,7 +3325,7 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
     if (sanitized.dropped.length > 0) {
       console.warn(`[lxc] restore ${name}: dropped ${sanitized.dropped.length} unsafe config line(s): ${sanitized.dropped.join(" | ").slice(0, 2000)}`);
     }
-    let cfg = sanitized.config;
+    let cfg = dropManualNetworkMark(sanitized.config);
     const originalName = path.basename(sourceDir);
 
     cfg = cfg.replace(new RegExp(`/var/lib/lxc/${escapeRegExp(originalName)}/rootfs`, "g"), `/var/lib/lxc/${name}/rootfs`);
@@ -3145,7 +3364,10 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
       setOrRemove("lxc.cgroup2.memory.max", `${p.memoryMb as number}M`);
     }
     cfg = `${stripInvalidDhcpAutoLines(cfg)}\n`;
-    await fs.writeFile(path.join(destDir, "config"), cfg);
+    // Restored beside its origin, the secondary cards would share their MAC.
+    const usedMacs = await macsOfOtherContainers(name);
+    cfg = cfg.replace(/^(lxc\.net\.[1-9]\d*\.hwaddr\s*=\s*)(\S+)$/gim, (line, key: string, mac: string) => (usedMacs.has(mac.toLowerCase()) ? `${key}${generateRandomMac()}` : line));
+    await writeFileAtomic(path.join(destDir, "config"), cfg);
     // Archives of privileged containers (or from a host with another id range)
     // come back unprivileged, mapped on this host's range.
     await ensureUnprivileged(name);
@@ -3159,6 +3381,15 @@ async function restoreContainerBackup(p: Record<string, unknown>) {
     // per B10) container directory behind. destDir did not exist before.
     if (!restored) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+async function macsOfOtherContainers(name: string): Promise<Set<string>> {
+  const macs = new Set<string>();
+  for (const other of await definedContainers()) {
+    if (other === name) continue;
+    for (const nic of parseLxcNics(await readConfig(other).catch(() => ""))) if (nic.hwaddr) macs.add(nic.hwaddr.toLowerCase());
+  }
+  return macs;
 }
 
 /**
@@ -3193,8 +3424,12 @@ async function restoreContainerFromPbs(p: Record<string, unknown>, emit?: Progre
   // Same layout as lxc_create: config in /var/lib/lxc, rootfs optionally on a pool.
   const rootfsPath = storagePoolPath ? path.join(storagePoolPath, name, "rootfs") : path.join(containerDir, "rootfs");
   for (const dir of new Set([containerDir, path.dirname(rootfsPath)])) {
-    if (await fs.access(dir).then(() => true, () => false)) throw new Error(`${dir} already exists — pick another name`);
+    const free = await fs.lstat(dir).then(() => false, () => true) || (dir !== containerDir && !(await isPopulatedDir(dir)));
+    if (!free) throw new Error(`${dir} already exists — pick another name`);
   }
+  await assertFreeSpace(storagePoolPath ?? LXC_DIR, totalBytes ?? 0, `the restore of container '${name}'`);
+  // Orphaned snapshots of an earlier container with this name (B9).
+  await removeContainerSnapshots(name);
 
   emit?.({ percent: 2, message: "Reading Proxmox configuration" });
   const spec = parsePveCtConfig(await readPbsBlob(conn, snapshot, "pct.conf.blob"));
@@ -3214,9 +3449,8 @@ async function restoreContainerFromPbs(p: Record<string, unknown>, emit?: Progre
       onTick: async () => {
         // du walks the whole tree: only every ~15 s.
         if (!totalBytes || ticks++ % 5 !== 0) return;
-        const { stdout } = await execFileAsync("du", ["-sb", rootfsPath]).catch(() => ({ stdout: "" }));
-        const current = parseInt(stdout, 10);
-        if (Number.isFinite(current)) emit?.({ percent: 5 + Math.min(85, (85 * current) / totalBytes), bytesCurrent: current, bytesTotal: totalBytes });
+        const current = await treeSizeBytes(rootfsPath);
+        if (current !== undefined) emit?.({ percent: 5 + Math.min(85, (85 * current) / totalBytes), bytesCurrent: current, bytesTotal: totalBytes });
       },
     });
 
@@ -3225,7 +3459,10 @@ async function restoreContainerFromPbs(p: Record<string, unknown>, emit?: Progre
     for (const candidate of lxcIncludeCandidates(spec.ostype)) {
       if (await fs.access(candidate).then(() => true, () => false)) { include = candidate; break; }
     }
-    const cfg = buildPveLxcConfig(spec, {
+    const nic0 = spec.nics[0];
+    // ip=manual means the guest manages its own network — leave its files alone.
+    const manualNetwork = !nic0 || !nic0.ip || nic0.ip === "manual";
+    const cfg = `${manualNetwork ? `${MANUAL_NETWORK_MARK}\n` : ""}${buildPveLxcConfig(spec, {
       name,
       rootfsPath,
       include,
@@ -3233,16 +3470,14 @@ async function restoreContainerFromPbs(p: Record<string, unknown>, emit?: Progre
       defaultBridge,
       autostart,
       generateMac: generateRandomMac,
-    });
-    await fs.writeFile(path.join(containerDir, "config"), cfg);
+    })}`;
+    await writeFileAtomic(path.join(containerDir, "config"), cfg);
     // pxar archives hold in-container ids (Proxmox stores unprivileged CTs that
     // way, and privileged ones are 0-based anyway): shift them onto our range.
     emit?.({ percent: 94, message: "Mapping file ownership for an unprivileged container" });
     await ensureUnprivileged(name);
     await writeContainerHostname(name, name);
-    const nic0 = spec.nics[0];
-    // ip=manual means the guest manages its own network — leave its files alone.
-    if (nic0 && nic0.ip && nic0.ip !== "manual") {
+    if (!manualNetwork) {
       await configureContainerNetwork(name, ctNicIpv4(nic0), nic0.gw);
     }
     await writeContainerDns(name, spec.nameservers);
@@ -3267,23 +3502,16 @@ async function backupContainerToPbs(p: Record<string, unknown>, emit?: ProgressE
   const keep = (p.keep ?? {}) as PruneKeep;
 
   const cfg = await readConfig(name);
-  const parsed = parseContainerConfig(cfg, name);
-  const rootfs = await containerRootfsPath(name);
-  if (!(await fs.stat(rootfs).then((st) => st.isDirectory(), () => false))) {
-    throw new Error(`Root filesystem of ${name} not found at ${rootfs}`);
-  }
+  const parsed = parseContainerConfig(cfg);
+  // Also what protects the older backups: they are pruned after this one.
+  const rootfs = await assertRootfsAvailable(name);
   const idmap = parseIdmap(cfg);
   const cpuQuota = getCfgValue(cfg, "lxc.cgroup2.cpu.max")?.split(/\s+/)[0];
   const swapRaw = getCfgValue(cfg, "lxc.cgroup2.memory.swap.max");
   const swapMb = swapRaw && swapRaw !== "max" ? parseInt(swapRaw.replace(/[^\d]/g, ""), 10) || 0 : 512;
 
-  let osRelease = "";
-  for (const rel of ["etc/os-release", "usr/lib/os-release"]) {
-    const full = path.join(rootfs, rel);
-    // Never follow a guest-controlled symlink nor block on a FIFO (B16).
-    osRelease = (await readGuestRegularFile(full)) ?? "";
-    if (osRelease) break;
-  }
+  // Never follow a guest-controlled symlink nor block on a FIFO (B16).
+  const osRelease = await readGuestFile(rootfs, "etc", "os-release") ?? await readGuestFile(rootfs, "usr/lib", "os-release") ?? "";
 
   // Proxmox allocates the rootfs from this size on restore: take the
   // configured size, or the used space plus headroom.

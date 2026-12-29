@@ -47,6 +47,27 @@ export const DANGEROUS_BIND_ROOTS: readonly string[] = [
   "/opt/auxinux-vdm",
   "/opt/auxinuxvirtual",
   "/home",
+  // Writing there is running code as root on the host (cron and at jobs,
+  // packages, units, cloud-init), reading there is the secrets of other guests.
+  "/var/spool",
+  "/var/backups",
+  "/var/log",
+  "/var/cache/apt",
+  "/var/cache/lxc",
+  "/var/cache/debconf",
+  "/var/lib/apt",
+  "/var/lib/dpkg",
+  "/var/lib/systemd",
+  "/var/lib/cloud",
+  "/var/lib/sudo",
+  "/var/lib/polkit-1",
+  "/var/lib/containers",
+  "/var/lib/lxcsnaps",
+  "/var/lib/NetworkManager",
+  "/var/lib/auxinux-virtua-setup",
+  ...["/var/lib/auxinuxvirtual", "/var/lib/auxinux"].flatMap((base) => (
+    ["ssl", "rdp", "firewall", "compose", "snapshots", "usb", "initial-admin-password"].map((name) => `${base}/${name}`)
+  )),
 ];
 
 /** Structural validation: absolute, no traversal, no control chars. Returns the normalized path. */

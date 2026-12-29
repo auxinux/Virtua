@@ -30,6 +30,11 @@ import { MAX_PENDING_BYTES, parseRunnerRequestLine } from "./runnerProtocol";
   process.on("unhandledRejection", onUncaught("unhandled rejection"));
 }
 
+// Messages and dates of the tools run by the handlers are parsed: always in
+// English, whatever the language of the host.
+process.env.LC_ALL = "C.UTF-8";
+delete process.env.LANGUAGE;
+
 const SOCK_PATH = process.env.AUXINUX_RUNNER_SOCK ?? "/run/auxinuxvirtual.sock";
 
 interface RunnerResponse {
@@ -65,6 +70,8 @@ function startServer() {
 
   const server = net.createServer((socket) => {
     let buffer = "";
+    // Decoded across chunks: an accent cut in two by the socket became "\ufffd\ufffd".
+    socket.setEncoding("utf8");
     const send = (payload: unknown): boolean => {
       if (!socket.writable) return false;
       try {
@@ -76,8 +83,8 @@ function startServer() {
       }
     };
 
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString();
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       if (buffer.length > MAX_PENDING_BYTES) {

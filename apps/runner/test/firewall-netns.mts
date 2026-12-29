@@ -152,6 +152,15 @@ check("T1f", "AUXINUX_INPUT mirror is first in INPUT (IPv4 + IPv6) and never dro
   sh("iptables -S INPUT").split("\n")[1] === "-A INPUT -j AUXINUX_INPUT" && sh("ip6tables -S INPUT").split("\n")[1] === "-A INPUT -j AUXINUX_INPUT"
   && !/-j DROP/.test(sh("iptables -S AUXINUX_INPUT") + sh("ip6tables -S AUXINUX_INPUT")));
 check("T1g", "third-party chains untouched (DOCKER-USER, DOCKER-FORWARD, LIBVIRT_INP, nat DOCKER, FORWARD policy, nft table netbird)", thirdPartySnapshot() === thirdPartyBefore);
+{
+  // Traffic that only crosses the host (guest → Internet) on a forwarded port number.
+  children.push(spawn("nsenter", ["-t", String(B), "-n", "python3", "-c", LISTENER, "4", "8080"], { stdio: "ignore" }));
+  sh(`iptables -A FORWARD -i gh -j ACCEPT; iptables -A FORWARD -o gh -j ACCEPT; nsenter -t ${B} -n ip route add 10.99.1.0/24 via 10.99.0.1`);
+  await sleep(500);
+  check("T1h", "a guest going out to someone else's port 8080 is not redirected to the forward target",
+    shOk(`nsenter -t ${C} -n python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('10.99.0.2',8080))==0 else 1)"`));
+  sh(`iptables -D FORWARD -i gh -j ACCEPT; iptables -D FORWARD -o gh -j ACCEPT; nsenter -t ${B} -n ip route del 10.99.1.0/24`);
+}
 
 // ── T2: bypass attempts ─────────────────────────────────────────────────────
 sh(`iptables -I INPUT 1 -p tcp --dport 3389 -j ACCEPT

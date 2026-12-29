@@ -43,6 +43,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import * as net from "net";
 import { startSshGuard } from "./sshGuard";
+import { writeFileAtomic as writeFileDurable } from "./atomicFile";
 
 const execFileAsync = promisify(execFile);
 
@@ -648,7 +649,10 @@ export function buildIptablesRestore(cfg: FirewallConfig, family: 4 | 6): string
     for (const r of forwards) {
       const src = r.sourceCidr ? `-s ${r.sourceCidr} ` : "";
       const c = iptComment(`virtua:${r.key}`);
-      out.push(`-A ${IPT_NAT_PREROUTING_CHAIN} ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
+      // Only what is addressed to this host: traffic that merely crosses it (a
+      // guest going to someone else's port 8080, or a bridged VM with its own
+      // address once Docker enables br_netfilter) must not be redirected.
+      out.push(`-A ${IPT_NAT_PREROUTING_CHAIN} -m addrtype --dst-type LOCAL ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
       out.push(`-A ${IPT_NAT_OUTPUT_CHAIN} -m addrtype --dst-type LOCAL ${src}-p ${r.protocol} --dport ${r.hostPort} ${c} -j DNAT --to-destination ${r.targetIp}:${r.targetPort}`);
     }
   }
@@ -826,11 +830,10 @@ async function commandExists(bin: string): Promise<boolean> {
   return (await tryRun("sh", ["-c", `command -v ${bin}`])) !== null;
 }
 
+/** Flushed to disk: an empty ruleset after a power cut would boot without a firewall. */
 async function writeFileAtomic(file: string, content: string, mode = 0o600) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, content, { mode });
-  await fs.rename(tmp, file);
+  await writeFileDurable(file, content, { mode });
 }
 
 async function nftLoad(script: string, checkOnly = false) {
@@ -987,7 +990,7 @@ async function ensureBootUnit(): Promise<void> {
   const want = buildBootUnit();
   const have = await fs.readFile(BOOT_UNIT_PATH, "utf8").catch(() => "");
   if (have !== want) {
-    await fs.writeFile(BOOT_UNIT_PATH, want, { mode: 0o644 });
+    await writeFileDurable(BOOT_UNIT_PATH, want, { mode: 0o644 });
     await tryRun("systemctl", ["daemon-reload"]);
   }
   if ((await tryRun("systemctl", ["is-enabled", BOOT_UNIT_NAME]))?.trim() !== "enabled") {
@@ -1202,6 +1205,9 @@ export function parseSsSshPorts(ssOutput: string): number[] {
   for (const line of ssOutput.split("\n")) {
     if (!/users:\(\("sshd"/.test(line)) continue;
     const local = line.trim().split(/\s+/)[3] ?? "";
+    // `ssh -R` / X11 forwards of a logged-in user also listen as "sshd", on
+    // loopback: they are not SSH ports, and must not be opened to the Internet.
+    if (/^(127\.|\[::1\]|\[::ffff:127\.)/.test(local)) continue;
     const port = Number(local.slice(local.lastIndexOf(":") + 1));
     if (Number.isInteger(port) && port > 0 && port < 65536) ports.push(port);
   }
