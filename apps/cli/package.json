@@ -6,7 +6,8 @@
     "virtua": "./dist/cli.js"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "test": "vitest run src"
   },
   "dependencies": {
     "@auxinux/shared": "*",

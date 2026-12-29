@@ -5,12 +5,14 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
-import * as readline from "readline";
 import pc from "picocolors";
 import Table from "cli-table3";
 import ora from "ora";
 import argon2 from "argon2";
 import Database from "better-sqlite3";
+import { CreateUserSchema, validatePassword } from "@auxinux/shared";
+import { resolveAdminDbPath, storeResetPassword } from "./adminDb.js";
+import { prompt } from "./prompt.js";
 
 type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 type ResourceKind = "vm" | "lxc" | "docker";
@@ -288,41 +290,11 @@ function clearSession() {
   if (fs.existsSync(SESSION_PATH)) fs.unlinkSync(SESSION_PATH);
 }
 
-async function prompt(question: string, hidden = false) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  if (!hidden) {
-    return await new Promise<string>((resolve) => rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    }));
-  }
-
-  const mutableStdout = new (class {
-    muted = false;
-    write(chunk: string | Uint8Array) {
-      if (!this.muted) {
-        process.stdout.write(chunk);
-      }
-    }
-  })();
-
-  // @ts-expect-error custom output object for muted prompt
-  const hiddenRl = readline.createInterface({ input: process.stdin, output: mutableStdout, terminal: true });
-  mutableStdout.muted = false;
-  return await new Promise<string>((resolve) => {
-    hiddenRl.question(question, (answer) => {
-      hiddenRl.close();
-      process.stdout.write("\n");
-      resolve(answer.trim());
-    });
-    mutableStdout.muted = true;
-  });
-}
-
 async function callRunner<T = unknown>(action: string, params?: unknown, timeoutMs = RUNNER_TIMEOUT_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const id = randomUUID();
     const socket = net.createConnection(RUNNER_SOCK_PATH);
+    socket.setEncoding("utf8"); // a character may be cut between two chunks
     let buffer = "";
     let settled = false;
 
@@ -338,8 +310,9 @@ async function callRunner<T = unknown>(action: string, params?: unknown, timeout
       socket.write(JSON.stringify({ id, action, params: params ?? {} }) + "\n");
     });
 
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString();
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      if (!chunk.includes("\n")) return;
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
 
@@ -453,6 +426,8 @@ async function getCsrfAndCookies(baseUrl: string) {
   return { csrfToken: data.token, cookies };
 }
 
+type LoginAnswer = { error?: string; mfaRequired?: boolean; sentTo?: string; user?: { username: string; mustChangePassword?: boolean } };
+
 async function login(args: string[]) {
   const baseUrl = getArgValue(args, "--url") ?? DEFAULT_BASE_URL;
   const username = getArgValue(args, "--username") ?? process.env.VIRTUA_USERNAME ?? await prompt("Username: ");
@@ -468,12 +443,26 @@ async function login(args: string[]) {
     },
     body: JSON.stringify({ username, password }),
   });
-  const payload = await response.json().catch(() => ({})) as { error?: string; user?: { username: string } };
+  const payload = await response.json().catch(() => ({})) as LoginAnswer;
   if (!response.ok) throw new Error(payload.error ?? "Login failed");
 
-  const mergedCookies = [toCookieHeader(getSetCookies(response.headers)), cookies]
+  let mergedCookies = [toCookieHeader(getSetCookies(response.headers)), cookies]
     .filter(Boolean)
     .join("; ");
+
+  // The password alone does not sign in an account with a second factor.
+  if (payload.mfaRequired) {
+    const code = getArgValue(args, "--code") ?? await prompt(L(`Verification code sent to ${payload.sentTo ?? "you"}: `, `Code de vérification envoyé à ${payload.sentTo ?? "vous"} : `));
+    const verify = await fetch(`${baseUrl}/api/auth/mfa/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-csrf-token": csrfToken, cookie: mergedCookies },
+      body: JSON.stringify({ code }),
+    });
+    const verified = await verify.json().catch(() => ({})) as LoginAnswer;
+    if (!verify.ok) throw new Error(verified.error ?? "Verification failed");
+    payload.user = verified.user;
+    mergedCookies = [toCookieHeader(getSetCookies(verify.headers)), mergedCookies].filter(Boolean).join("; ");
+  }
 
   saveSession({
     baseUrl,
@@ -680,7 +669,23 @@ function handleKernel(raw = false) {
 }
 
 // ── Admin (local DB access — requires root) ─────────────────────────────────
-const ADMIN_DB_PATH = process.env.AUXINUX_DB ?? "/var/lib/auxinux/db/auxinux.sqlite";
+const ADMIN_DB_PATH = resolveAdminDbPath();
+
+/** Same policy as the web panel; asked twice because nothing is shown. */
+async function promptNewPassword(): Promise<string> {
+  const password = await prompt(L("New password: ", "Nouveau mot de passe : "), true);
+  const policy = validatePassword(password);
+  if (!policy.ok) {
+    throw new Error(L(
+      policy.error,
+      "Le mot de passe doit faire entre 12 et 128 caractères et contenir une lettre et un chiffre.",
+    ));
+  }
+  if (process.stdin.isTTY && await prompt(L("Repeat it: ", "Répétez-le : "), true) !== password) {
+    throw new Error(L("The two passwords differ: nothing was changed.", "Les deux mots de passe diffèrent : rien n'a été changé."));
+  }
+  return password;
+}
 
 function requireRootForAdmin() {
   if (!isRootUser()) {
@@ -737,20 +742,15 @@ async function resetAdminPassword(username: string) {
         `Utilisateur "${target}" introuvable. Utilisez : sudo virtua admin list`,
       ));
     }
-    const password = await prompt(L("New password: ", "Nouveau mot de passe : "), true);
-    if (!password) throw new Error(L("Password cannot be empty.", "Le mot de passe ne peut pas être vide."));
-    if (password.length < 12) {
-      throw new Error(L(
-        "Password must be at least 12 characters, contain a letter and a digit.",
-        "Le mot de passe doit faire au moins 12 caractères, contenir une lettre et un chiffre.",
-      ));
-    }
+    const password = await promptNewPassword();
     const hash = await argon2.hash(password);
     // Recovery path from SSH/console: also lift a suspension and any lockout.
-    db.prepare("UPDATE users SET password_hash = ?, must_change_password = 1, suspended = 0, failed_login_count = 0, failed_login_window_start = NULL, locked_until = NULL WHERE id = ?").run(hash, row.id);
+    storeResetPassword(db, row.id, hash);
+    // The generated password of the installation no longer opens anything.
+    if (target === "admin") fs.rmSync(path.join(path.dirname(ADMIN_DB_PATH), "..", "initial-admin-password"), { force: true });
     console.log(pc.green(L(
-      `Password for "${target}" reset. It must be changed at next login.`,
-      `Mot de passe de "${target}" réinitialisé. Il devra être changé à la prochaine connexion.`,
+      `Password for "${target}" reset, its sessions and Virtua Desktop devices signed out. It must be changed at next login.`,
+      `Mot de passe de "${target}" réinitialisé, ses sessions et ses appareils Virtua Desktop déconnectés. Il devra être changé à la prochaine connexion.`,
     )));
   } finally {
     db.close();
@@ -760,6 +760,9 @@ async function resetAdminPassword(username: string) {
 async function createAdminUser(username: string) {
   requireRootForAdmin();
   const target = username || "admin";
+  if (!CreateUserSchema.shape.username.safeParse(target).success) {
+    throw new Error(L("Username: 3 to 32 letters, digits, - or _.", "Nom d'utilisateur : 3 à 32 lettres, chiffres, - ou _."));
+  }
   const db = openAdminDb();
   try {
     const existing = db.prepare("SELECT id FROM users WHERE username = ?").get(target) as { id: number } | undefined;
@@ -769,13 +772,7 @@ async function createAdminUser(username: string) {
         `L'utilisateur "${target}" existe déjà. Utilisez : sudo virtua admin reset <username>`,
       ));
     }
-    const password = await prompt(L("New password: ", "Nouveau mot de passe : "), true);
-    if (!password || password.length < 12) {
-      throw new Error(L(
-        "Password must be at least 12 characters, contain a letter and a digit.",
-        "Le mot de passe doit faire au moins 12 caractères, contenir une lettre et un chiffre.",
-      ));
-    }
+    const password = await promptNewPassword();
     const hash = await argon2.hash(password);
     db.prepare("INSERT INTO users (username, password_hash, role, display_name, must_change_password) VALUES (?, ?, 'ADMIN', ?, 0)").run(target, hash, target);
     console.log(pc.green(L(
@@ -1228,6 +1225,7 @@ async function handleLocalResource(kind: ResourceKind, args: string[]) {
     return;
   }
 
+  if (!identifier && ["info", "start", "stop", "restart"].includes(subcommand)) throw new Error(`Usage: virtua ${kind} ${subcommand} <id>`);
   if (["start", "stop", "restart"].includes(subcommand)) {
     spinner.text = `${subcommand} ${identifier}...`;
     spinner.start();
@@ -1264,7 +1262,8 @@ async function handleLocalResource(kind: ResourceKind, args: string[]) {
         throw new Error(`Unknown command: ${subcommand}`);
     }
   } catch (e) {
-    spinner.fail(pc.red(String(e)));
+    spinner.fail(pc.red(e instanceof Error ? e.message : String(e)));
+    process.exitCode = 1; // scripts rely on it: `virtua vm start x && ...`
   }
 }
 
@@ -1297,10 +1296,11 @@ async function handleResource(session: SessionFile, kind: ResourceKind, args: st
     return;
   }
 
+  if (!identifier && ["info", "start", "stop", "restart"].includes(subcommand)) throw new Error(`Usage: virtua ${kind} ${subcommand} <id>`);
   const config = {
-    vm: { list: "/api/vms", info: (id: string) => `/api/vms/${id}`, action: (id: string, a: string) => `/api/vms/${id}/${a}` },
-    lxc: { list: "/api/lxc", info: (id: string) => `/api/lxc/${id}`, action: (id: string, a: string) => `/api/lxc/${id}/${a}` },
-    docker: { list: "/api/docker/containers", info: (id: string) => `/api/docker/containers/${id}`, action: (id: string, a: string) => `/api/docker/containers/${id}/${a}` },
+    vm: { list: "/api/vms", info: (id: string) => `/api/vms/${encodeURIComponent(id)}`, action: (id: string, a: string) => `/api/vms/${encodeURIComponent(id)}/${a}` },
+    lxc: { list: "/api/lxc", info: (id: string) => `/api/lxc/${encodeURIComponent(id)}`, action: (id: string, a: string) => `/api/lxc/${encodeURIComponent(id)}/${a}` },
+    docker: { list: "/api/docker/containers", info: (id: string) => `/api/docker/containers/${encodeURIComponent(id)}`, action: (id: string, a: string) => `/api/docker/containers/${encodeURIComponent(id)}/${a}` },
   }[kind];
 
   switch (subcommand) {
