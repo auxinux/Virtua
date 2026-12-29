@@ -32,7 +32,7 @@ import {
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { callRunner, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
-import { desktopVmCreateInput, registerDesktopApi, type DesktopResourceRow } from "./desktop.js";
+import { desktopVmCreateInput, registerDesktopApi, revokeDesktopDevicesOfUser, type DesktopResourceRow } from "./desktop.js";
 import { registerVirtuaOsApi } from "./virtuaos.js";
 import { ApiError, createDisposableService, registerDisposableRoutes, type ApiActor, type DisposableRouteDeps } from "./disposable.js";
 import { createQuickCreateService, nodeQemuArch, registerQuickCreateRoutes, type QuickCreateDeps } from "./quickCreate.js";
@@ -1243,8 +1243,12 @@ function resolveSessionUser(req: FastifyRequest): { id: number; username: string
   return { id: row.id, username: row.username, role: row.role };
 }
 
-/** Invalidate every existing session of a user (suspension, password reset). */
+/**
+ * Invalidate every existing session of a user (suspension, password change or
+ * reset), web and Virtua Desktop: whoever held the old password is out.
+ */
 function revokeUserSessions(userId: number): number {
+  revokeDesktopDevicesOfUser(db, userId);
   db.prepare("UPDATE users SET session_version = session_version + 1 WHERE id = ?").run(userId);
   return (db.prepare("SELECT session_version FROM users WHERE id = ?").get(userId) as { session_version: number } | undefined)?.session_version ?? 0;
 }
@@ -5084,7 +5088,9 @@ app.post("/api/auth/login", {
     return reply.status(423).send({ error: "Too many failed attempts from your address. Try again later.", retryAfterSec });
   }
 
-  if (!user || !await argon2.verify(user.password_hash, password)) {
+  // Always one argon2 pass: an instant refusal told which usernames exist.
+  const passwordOk = user ? await argon2.verify(user.password_hash, password) : await argon2.hash(password).then(() => false);
+  if (!user || !passwordOk) {
     recordLoginFailure(req, username);
     logFailedAuth(req, { userId: user?.id ?? null, username, ip: getClientIp(req), action: "auth.login", result: "error", details: "Invalid credentials" });
     return reply.status(401).send({ error: "Invalid credentials" });
@@ -5098,8 +5104,9 @@ app.post("/api/auth/login", {
   // hold the session in a "pending" state and send a one-time code. The session
   // is NOT authenticated until POST /api/auth/mfa/verify succeeds.
   const mfaUser = getMfaUser(user.id);
-  const smsActive = !!mfaUser?.mfa_sms_enabled && !!mfaUser?.phone_verified && mfaSmsGloballyEnabled() && !!getSetting("mfa.twilio.accountSid");
-  const emailActive = !!mfaUser?.mfa_email_enabled && !!mfaUser?.email_verified && mfaEmailGloballyEnabled() && !!getSetting("mfa.smtp.host");
+  const mfaMethods = activeMfaMethods(user.id);
+  const smsActive = mfaMethods.includes("sms");
+  const emailActive = mfaMethods.includes("email");
   if (smsActive || emailActive) {
     const method: "sms" | "email" = smsActive ? "sms" : "email";
     const destination = method === "sms" ? (mfaUser!.phone_number ?? "") : (mfaUser!.email ?? "");
@@ -5259,6 +5266,15 @@ interface MfaUserRow {
 }
 function getMfaUser(userId: number): MfaUserRow | undefined {
   return db.prepare("SELECT id, username, email, phone_number, phone_verified, email_verified, mfa_sms_enabled, mfa_email_enabled FROM users WHERE id = ?").get(userId) as MfaUserRow | undefined;
+}
+
+/** Second-factor channels a web sign-in to this account must go through. */
+function activeMfaMethods(userId: number): Array<"sms" | "email"> {
+  const u = getMfaUser(userId);
+  const methods: Array<"sms" | "email"> = [];
+  if (u?.mfa_sms_enabled && u.phone_verified && mfaSmsGloballyEnabled() && getSetting("mfa.twilio.accountSid")) methods.push("sms");
+  if (u?.mfa_email_enabled && u.email_verified && mfaEmailGloballyEnabled() && getSetting("mfa.smtp.host")) methods.push("email");
+  return methods;
 }
 
 /** Generate a code, store its hash, and deliver it over the requested channel. */
@@ -13213,10 +13229,19 @@ registerDesktopApi({
   hasResourcePermission: (userId, role, type, name, perm) => hasResourcePermission(userId, role, type, name, perm),
   userCanCreate: (userId, role, type) => userCanCreateResource(userId, role, type),
   getCreateOptions: (type, ctx) => buildDesktopCreateOptions(type, ctx),
-  getWebSessionUser: (req) =>
-    req.session?.userId
-      ? { userId: req.session.userId, role: (req.session.role as "ADMIN" | "USER") ?? "USER", username: req.session.username ?? "" }
-      : null,
+  // The same live check as every web route: a session killed by a suspension or
+  // a password reset must not mint a pairing code (a lasting desktop access).
+  getWebSessionUser: (req) => {
+    if (!req.session?.userId) return null;
+    try {
+      const user = resolveSessionUser(req);
+      if (req.session.mustChangePassword) return null;
+      return { userId: user.id, role: user.role as "ADMIN" | "USER", username: user.username };
+    } catch {
+      return null;
+    }
+  },
+  requiresSecondFactor: (userId) => activeMfaMethods(userId).length > 0,
 
   // Aggregate VM/LXC/Docker across all enabled nodes (deduplicated) with live
   // metrics (CPU%/RAM%), IP, uptime, image, owner and assigned users.

@@ -337,6 +337,7 @@ function migrate(db: Database.Database) {
       token_hash TEXT NOT NULL UNIQUE,
       expires_at TEXT NOT NULL,
       revoked INTEGER NOT NULL DEFAULT 0,
+      rotated_at TEXT,                          -- set by a rotation only: start of the reuse grace
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -631,6 +632,12 @@ function migrate(db: Database.Database) {
   // At most ONE device row per (user, installation). Partial so legacy rows
   // (installation_id IS NULL) are exempt and never collide.
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_desktop_devices_user_installation ON desktop_devices(user_id, installation_id) WHERE installation_id IS NOT NULL");
+
+  // When a refresh token was rotated (NULL = never, or killed on purpose).
+  const refreshTokenColumns = db.prepare("PRAGMA table_info(desktop_refresh_tokens)").all() as Array<{ name: string }>;
+  if (!refreshTokenColumns.some((column) => column.name === "rotated_at")) {
+    db.exec("ALTER TABLE desktop_refresh_tokens ADD COLUMN rotated_at TEXT");
+  }
 
   const firewallEnabled = db.prepare("SELECT value FROM settings WHERE key = 'firewall.enabled'").get() as { value?: string } | undefined;
   if (!firewallEnabled) {
