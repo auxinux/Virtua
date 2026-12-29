@@ -34,6 +34,19 @@ export function assertNotOptionLike(value: unknown, field: string): void {
   }
 }
 
+/**
+ * Name of an existing guest, whatever tool created it. It ends up in paths
+ * (`<data>/rdp/<name>`, logs, NVRAM): "..", "" or a slash would make a delete
+ * remove a whole directory tree.
+ */
+export function assertGuestName(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value || value.length > 255 || value === "." || value === ".."
+    || value.startsWith("-") || /[/\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`Invalid ${field}: must not be empty, start with '-' or contain '/' or control characters`);
+  }
+  return value;
+}
+
 /** Trim, drop control characters (except tab), cap the length. */
 export function sanitizeSnapshotDescription(value: unknown): string {
   if (typeof value !== "string") return "";

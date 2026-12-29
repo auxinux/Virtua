@@ -44,8 +44,12 @@ export interface QemuImgInfoJson {
 /** Host locations that are never VM disks (a raw "image" there is a host file). */
 const SYSTEM_PATH_ROOTS = [
   "/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run", "/usr", "/bin", "/sbin",
-  "/lib", "/lib32", "/lib64", "/libx32", "/var/lib/auxinux", "/var/lib/auxinuxvirtual/db",
+  "/lib", "/lib32", "/lib64", "/libx32",
   "/var/lib/auxinux-vdm", "/opt/auxinux-virtua", "/opt/auxinux-vdm", "/opt/auxinuxvirtual", "/var/log",
+  "/var/spool", "/var/lib/libvirt/qemu", "/var/lib/lxc",
+  // Virtua's own secrets — not the whole data directory: it holds storage pools too.
+  ...["/var/lib/auxinux", "/var/lib/auxinuxvirtual", process.env.AUXINUX_DATA_DIR ?? "/var/lib/auxinuxvirtual"]
+    .flatMap((dir) => ["db", "ssl", "rdp", "firewall", "initial-admin-password"].map((name) => `${dir}/${name}`)),
 ];
 
 /** True for a path inside a system directory (pure, for tests). */
@@ -116,6 +120,18 @@ export async function assertSafeDiskImage(imagePath: string, use: DiskImageUse):
 }
 
 /**
+ * An ISO, floppy, kernel… handed to a VM: a regular file outside the system
+ * directories. The runner makes it readable by QEMU (chown/chmod), so
+ * "/etc/shadow" here meant changing the owner of the host's password file.
+ */
+export async function assertUsableMediaFile(file: string, what: string): Promise<void> {
+  const real = await fs.realpath(file).catch(() => null);
+  if (!real) throw new Error(`${what} not found: ${file}`);
+  if (isSystemPath(real)) throw new Error(`Refusing to use a system file as ${what}: ${file}`);
+  if (!(await fs.stat(real)).isFile()) throw new Error(`${what} is not a regular file: ${file}`);
+}
+
+/**
  * B2 — never let `qemu-img create`/`convert` overwrite an existing file. The
  * name is reserved atomically (O_EXCL) so two concurrent creates cannot both
  * pass the check; qemu-img then writes into our own empty placeholder.
@@ -136,7 +152,7 @@ export async function reserveNewDiskPath(diskPath: string): Promise<void> {
  * An image found inside an extracted archive must really live there: a tar
  * member can be a symlink to a host file or another VM's disk.
  */
-export async function assertSafeExtractedImage(imagePath: string, extractDir: string): Promise<void> {
+export async function assertSafeExtractedImage(imagePath: string, extractDir: string): Promise<string> {
   const st = await fs.lstat(imagePath);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Archive member ${path.basename(imagePath)} is not a regular file — refused`);
@@ -146,5 +162,5 @@ export async function assertSafeExtractedImage(imagePath: string, extractDir: st
   if (!real.startsWith(`${realDir}/`)) {
     throw new Error(`Archive member ${path.basename(imagePath)} resolves outside the extraction directory — refused`);
   }
-  await assertSafeDiskImage(real, "convert");
+  return assertSafeDiskImage(real, "convert");
 }

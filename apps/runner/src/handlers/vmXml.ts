@@ -71,6 +71,8 @@ export interface VmDomainSpec {
   disk?: {
     path: string;
     bus: string;
+    /** Real format of the image; a raw file declared qcow2 never boots. */
+    format?: "qcow2" | "raw";
     /** Strict sandbox: libvirt drops every write when the VM stops. */
     transient?: boolean;
   };
@@ -142,7 +144,7 @@ export function buildVmDomainXml(spec: VmDomainSpec): string {
     `    <emulator>/usr/bin/qemu-system-${xmlEscape(spec.arch)}</emulator>`,
     spec.disk ? [
       `    <disk type="file" device="disk">`,
-      `      <driver name="qemu" type="qcow2" cache="none" io="native" discard="unmap"/>`,
+      `      <driver name="qemu" type="${spec.disk.format ?? "qcow2"}" cache="none" io="native" discard="unmap"/>`,
       `      <source file="${xmlEscape(spec.disk.path)}"/>`,
       `      <target dev="${primaryDiskDevice(spec.disk.bus)}" bus="${xmlEscape(spec.disk.bus)}"/>`,
       spec.disk.transient ? `      <transient/>` : "",

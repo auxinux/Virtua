@@ -116,11 +116,11 @@ export function writeVirtuaMetadata(xml: string, meta: VirtuaMetadata): string {
   out = out.replace(/\n?[ \t]*<metadata>\s*<\/metadata>/i, "").replace(/\n?[ \t]*<metadata\/>/i, "");
   const element = buildVirtuaMetadataElement(meta);
   if (!element) return out;
-  if (/<metadata>/i.test(out)) return out.replace(/<metadata>/i, `<metadata>\n${element}`);
+  if (/<metadata>/i.test(out)) return out.replace(/<metadata>/i, () => `<metadata>\n${element}`);
   const block = `  <metadata>\n${element}\n  </metadata>`;
   // libvirt reads by XPath, any position works; next to <name> keeps it readable.
-  if (/<\/name>/i.test(out)) return out.replace(/(<\/name>)/i, `$1\n${block}`);
-  return out.replace(/(<domain\b[^>]*>)/i, `$1\n${block}`);
+  if (/<\/name>/i.test(out)) return out.replace(/<\/name>/i, (tag) => `${tag}\n${block}`);
+  return out.replace(/<domain\b[^>]*>/i, (tag) => `${tag}\n${block}`);
 }
 
 export function mergeVirtuaMetadata(xml: string, patch: Partial<VirtuaMetadata>): string {

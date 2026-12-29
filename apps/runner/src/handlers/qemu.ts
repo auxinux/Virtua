@@ -7,10 +7,16 @@ import { parseVirtuaConfig, isUnsafeArchivePath } from "@auxinux/shared";
 import { resolveCompressor, resolveCompressorForFilename, retargetArchiveExt, decompressorFor, runTarPipeline } from "./compression.js";
 import type { ProgressEmitter } from "../runner.js";
 import { assertOutsideLxcRootfs, isProtectedHostDir } from "./lxcRootfsGuard.js";
-import { assertSafeDiskImage, assertSafeExtractedImage, reserveNewDiskPath } from "./diskImageSafety.js";
+import { assertSafeDiskImage, assertSafeExtractedImage, assertUsableMediaFile, diskImageProblem, reserveNewDiskPath, type QemuImgInfoJson } from "./diskImageSafety.js";
+import { canonicalizeXml } from "./strictXml.js";
+import { domainExists, listDomainNames, virsh, virshBatch } from "./virshCli.js";
+import { withGuestOp, withKeyedLock, type GuestOp } from "./guestOps.js";
+import { ReadCache } from "./readCache.js";
+import { assertFreeSpace } from "./diskSpace.js";
+import { writeFileAtomic } from "./atomicFile.js";
 import { sanitizeRestoredDomainXml } from "./restoredDomainXml.js";
 import { runnerTmpFile } from "./privateTmp.js";
-import { assertNotOptionLike, buildSnapshotXml, sanitizeSnapshotDescription, validateSnapshotName } from "./snapshotXml.js";
+import { assertGuestName, assertNotOptionLike, buildSnapshotXml, sanitizeSnapshotDescription, validateSnapshotName } from "./snapshotXml.js";
 import { buildPveQemuConf, buildPveVmXml, parseLibvirtForPve, parsePveVmConfig, parseSnapshotRef, validatePbsConnection, type PruneKeep } from "./pbsConfig.js";
 import { backupToPbs, prunePbsGroup, readPbsBlob, restorePbsArchive } from "./pbsClient.js";
 import {
@@ -69,12 +75,14 @@ import { createReadStream } from "fs";
 
 const execFileAsync = promisify(execFile);
 
-/** Elapsed running time (seconds) of a host process, via `ps -o etimes=`. */
+/** Elapsed running time (seconds) of a host process, from /proc (no `ps` per poll). */
 async function processUptimeSeconds(pid: number): Promise<number | undefined> {
   if (!Number.isFinite(pid) || pid <= 0) return undefined;
   try {
-    const { stdout } = await execFileAsync("ps", ["-o", "etimes=", "-p", String(pid)]);
-    const secs = parseInt(stdout.trim(), 10);
+    const [stat, uptime] = await Promise.all([fs.readFile(`/proc/${pid}/stat`, "utf8"), fs.readFile("/proc/uptime", "utf8")]);
+    // Field 22 (starttime, in USER_HZ = 100); the command name may contain spaces.
+    const startTicks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+    const secs = Math.floor(parseFloat(uptime) - startTicks / 100);
     return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
   } catch {
     return undefined;
@@ -100,24 +108,35 @@ async function pingGuestAgent(name: string): Promise<boolean> {
   }
 }
 
-/** Discover a running domain's IPv4 addresses, agent first then DHCP lease then ARP. */
-async function getVmIpAddresses(name: string, agentRunning: boolean): Promise<string[]> {
-  const sources = agentRunning ? ["agent", "lease", "arp"] : ["lease", "arp"];
-  for (const source of sources) {
-    try {
-      const { stdout } = await execFileAsync("virsh", ["domifaddr", name, "--source", source, "--full"], { timeout: 5000 });
-      const ips: string[] = [];
-      for (const line of stdout.split("\n")) {
-        // Columns: Name MAC Protocol Address(CIDR). Keep IPv4, drop loopback/link-local.
-        const m = line.match(/\s(ipv4)\s+(\d{1,3}(?:\.\d{1,3}){3})\/\d+/i);
-        if (m && m[2] !== "127.0.0.1") ips.push(m[2]);
-      }
-      if (ips.length > 0) return [...new Set(ips)];
-    } catch {
-      /* try next source */
-    }
+/** IPv4 addresses in `virsh domifaddr --full` output (Name MAC Protocol Address/CIDR), without loopback. */
+function parseDomIfAddr(stdout: string): string[] {
+  const ips: string[] = [];
+  for (const line of stdout.split("\n")) {
+    const m = line.match(/\s(ipv4)\s+(\d{1,3}(?:\.\d{1,3}){3})\/\d+/i);
+    if (m && m[2] !== "127.0.0.1") ips.push(m[2]);
   }
-  return [];
+  return [...new Set(ips)];
+}
+
+/**
+ * Guest agent reachability and IPv4 addresses of a running VM: one agent call
+ * answers both. The ping is only needed when the agent has no addresses to
+ * give, and none is sent when nobody listens on the guest side of the channel.
+ */
+async function probeRunningGuest(name: string, agentReachable: boolean): Promise<{ agentOk: boolean; ipAddresses: string[] }> {
+  let agentOk = false;
+  if (agentReachable) {
+    const fromAgent = await execFileAsync("virsh", ["domifaddr", name, "--source", "agent", "--full"], { timeout: 5000 })
+      .then(({ stdout }) => parseDomIfAddr(stdout), () => null);
+    if (fromAgent?.length) return { agentOk: true, ipAddresses: fromAgent };
+    agentOk = fromAgent !== null || await pingGuestAgent(name);
+  }
+  const [lease = "", arp = ""] = await virshBatch([
+    ["domifaddr", name, "--source", "lease", "--full"],
+    ["domifaddr", name, "--source", "arp", "--full"],
+  ]).catch(() => [] as string[]);
+  const leased = parseDomIfAddr(lease);
+  return { agentOk, ipAddresses: leased.length > 0 ? leased : parseDomIfAddr(arp) };
 }
 
 /** Resolve a running domain's QEMU pid from libvirt's pidfile. */
@@ -279,6 +298,8 @@ async function ensureLibvirtIsoDirAccess(dirPath: string): Promise<void> {
 }
 
 async function ensureLibvirtIsoAccess(filePath: string): Promise<void> {
+  // chown/chmod follow symlinks: judge the file they would really land on.
+  await assertUsableMediaFile(filePath, "media file");
   await ensureLibvirtIsoDirAccess(path.dirname(filePath));
   const identity = await getLibvirtQemuIdentity();
   if (identity) {
@@ -297,71 +318,109 @@ function validatePositiveInt(value: unknown, field: string, min: number, max: nu
   return n;
 }
 
+const reads = new ReadCache();
+/** Long enough to absorb several browsers and the watchers, short enough to go unnoticed. */
+const READ_TTL_MS = 1000;
+
+const READ_ACTIONS = new Set([
+  "qemu_vms", "qemu_info", "qemu_stats", "qemu_logs", "qemu_stop_reason", "qemu_rdp_console_info",
+  "qemu_snapshot_list", "qemu_bridges", "qemu_machine_types", "qemu_isos_list", "qemu_bases_list",
+]);
+/** Actions that do not work on one existing (or new) VM given by `name`. */
+const NAMELESS_ACTIONS = new Set([
+  "qemu_vms", "qemu_bridges", "qemu_machine_types", "qemu_isos_list", "qemu_iso_delete", "qemu_bases_list",
+  "qemu_base_delete", "qemu_base_import", "qemu_disposable_launch", "qemu_autoinstall_tick",
+]);
+
 export async function handleQemu(action: string, params: unknown, emit?: ProgressEmitter): Promise<unknown> {
   const p = (params ?? {}) as Record<string, unknown>;
-  // Names are passed to virsh as positional arguments: one starting with "-"
-  // would be parsed as an option (audit §6).
-  assertNotOptionLike(p.name, "VM name");
-  assertNotOptionLike(p.newName, "VM name");
+  // Names are positional virsh arguments and path components: refuse "-x",
+  // "..", "" and anything with a slash whatever the caller (audit §6).
+  if (!NAMELESS_ACTIONS.has(action) || p.name !== undefined) assertGuestName(p.name, "VM name");
+  if (p.newName !== undefined) assertGuestName(p.newName, "VM name");
   assertNotOptionLike(p.snapName, "snapshot name");
+  if (p.name !== undefined) await assertNameIsNotAnId(p.name as string);
+  if (READ_ACTIONS.has(action)) return runQemuAction(action, p, emit);
+  reads.invalidate();
+  try {
+    return await runQemuAction(action, p, emit);
+  } finally {
+    reads.invalidate();
+  }
+}
+
+/**
+ * virsh takes a domain "name, id or uuid", id first: `virsh destroy 3` stops
+ * the running domain number 3, not a VM named "3". Refuse a name virsh would
+ * understand as another VM.
+ */
+async function assertNameIsNotAnId(name: string): Promise<void> {
+  if (!/^\d+$/.test(name) && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(name)) return;
+  const resolved = await virsh("domname", name).then((out) => out.trim(), () => name);
+  if (resolved !== name) throw new Error(`Ambiguous VM name '${name}': libvirt reads it as the id of VM '${resolved}'. Rename the VM with virt-manager or 'virsh domrename' while it is stopped.`);
+}
+
+/** Run an operation that owns the VM's disks/definition until it ends (see guestOps.ts). */
+function exclusive<T>(names: unknown | unknown[], label: string, fn: (op: GuestOp) => Promise<T>): Promise<T> {
+  return withGuestOp("vm", (Array.isArray(names) ? names : [names]) as string[], label, fn);
+}
+
+async function runQemuAction(action: string, p: Record<string, unknown>, emit?: ProgressEmitter): Promise<unknown> {
+  const name = p.name as string;
   switch (action) {
-    case "qemu_vms": return listVms();
-    case "qemu_create": return createVm(p);
-    case "qemu_delete": return deleteVm(p.name as string, p.deleteDisks === undefined ? true : p.deleteDisks === true || p.deleteDisks === "true");
-    case "qemu_action": return vmAction(p.name as string, p.action as string);
-    case "qemu_info": return getVmInfo(p.name as string);
-    case "qemu_ensure_spice": return ensureSpiceConsole(p.name as string);
-    case "qemu_vnc_password": return { password: await ensureVncPassword(p.name as string) };
-    case "qemu_rdp_console_info": return getRdpConsoleInfo(p.name as string);
-    case "qemu_rdp_prepare": return prepareRdpConsole(p.name as string);
+    case "qemu_vms": return reads.get("vms", READ_TTL_MS, listVms);
+    case "qemu_create": return exclusive(name, "creation", () => createVm(p));
+    case "qemu_delete": return exclusive(name, "deletion", () => deleteVm(name, p.deleteDisks === undefined ? true : p.deleteDisks === true || p.deleteDisks === "true"));
+    case "qemu_action": return vmAction(name, p.action as string);
+    case "qemu_info": return reads.get(`info:${name}`, READ_TTL_MS, () => getVmInfo(name));
+    case "qemu_ensure_spice": return ensureSpiceConsole(name);
+    case "qemu_vnc_password": return { password: await ensureVncPassword(name) };
+    case "qemu_rdp_console_info": return getRdpConsoleInfo(name);
+    case "qemu_rdp_prepare": return prepareRdpConsole(name);
     case "qemu_update_config": return updateVmConfig(p);
-    case "qemu_stats": return getVmStats(p.name as string);
-    case "qemu_logs": return getVmLogs(p.name as string, (p.tail as number) ?? 100);
-    case "qemu_stop_reason": return getDomainStopReason(p.name as string);
-    case "qemu_attach_disk": return attachDisk(p);
-    case "qemu_detach_disk": return detachDisk(p.name as string, p.device as string);
-    case "qemu_resize_disk": return resizeDisk(p.name as string, p.device as string, p.sizeGb as number);
+    case "qemu_stats": return reads.get(`stats:${name}`, READ_TTL_MS, () => getVmStats(name));
+    case "qemu_logs": return getVmLogs(name, (p.tail as number) ?? 100);
+    case "qemu_stop_reason": return getDomainStopReason(name);
+    case "qemu_attach_disk": return exclusive(name, "disk attach", () => attachDisk(p));
+    case "qemu_detach_disk": return exclusive(name, "disk detach", () => detachDisk(name, p.device as string));
+    case "qemu_resize_disk": return exclusive(name, "disk resize", () => resizeDisk(name, p.device as string, p.sizeGb as number));
     case "qemu_attach_network": return attachNetwork(p);
-    case "qemu_detach_network": return detachNetwork(p.name as string, p.mac as string);
+    case "qemu_detach_network": return detachNetwork(name, p.mac as string);
     case "qemu_update_network": return updateNetwork(p);
-    case "qemu_attach_iso": return attachIso(p.name as string, p.isoPath as string);
-    case "qemu_eject_iso": return ejectIso(p.name as string);
-    case "qemu_attach_floppy": return attachFloppy(p.name as string, p.floppyPath as string, (p.readonly as boolean | undefined) ?? true);
-    case "qemu_eject_floppy": return ejectFloppy(p.name as string, (p.remove as boolean | undefined) ?? false);
+    case "qemu_attach_iso": return attachIso(name, p.isoPath as string);
+    case "qemu_eject_iso": return ejectIso(name);
+    case "qemu_attach_floppy": return attachFloppy(name, p.floppyPath as string, (p.readonly as boolean | undefined) ?? true);
+    case "qemu_eject_floppy": return ejectFloppy(name, (p.remove as boolean | undefined) ?? false);
     case "qemu_usb_attach": return attachUsbDevice(p);
     case "qemu_usb_detach": return detachUsbDevice(p);
-    case "qemu_snapshot_create": return createSnapshot(p.name as string, p.snapName as string, p.description as string);
-    case "qemu_snapshot_list": return listSnapshots(p.name as string);
-    case "qemu_snapshot_rollback": return rollbackSnapshot(p.name as string, p.snapName as string);
-    case "qemu_snapshot_delete": return deleteSnapshot(p.name as string, p.snapName as string);
-    case "qemu_backup": return backupVm(p, emit);
-    case "qemu_restore_backup": return restoreVmBackup(p);
-    case "qemu_restore_pbs": return restoreVmFromPbs(p, emit);
-    case "qemu_backup_pbs": return backupVmToPbs(p, emit);
-    case "qemu_create_from_template": return createVmFromTemplate(p);
-    case "qemu_repair_disk": return repairVmDisk(p);
-    case "qemu_rename": return renameVm(p.name as string, p.newName as string);
-    case "qemu_clone": return cloneVm(p.name as string, p.newName as string);
-    case "qemu_export_template": return exportVmAsTemplate(p.name as string, p.templateName as string, (p.description as string) ?? "", p.outputDir as string, emit);
+    case "qemu_snapshot_create": return exclusive(name, "snapshot", () => createSnapshot(name, p.snapName as string, p.description as string));
+    case "qemu_snapshot_list": return listSnapshots(name);
+    case "qemu_snapshot_rollback": return exclusive(name, "snapshot rollback", () => rollbackSnapshot(name, p.snapName as string));
+    case "qemu_snapshot_delete": return exclusive(name, "snapshot deletion", () => deleteSnapshot(name, p.snapName as string));
+    case "qemu_backup": return exclusive(name, "backup", (op) => backupVm(p, op, emit));
+    case "qemu_restore_backup": return exclusive(name, "restore", () => restoreVmBackup(p));
+    case "qemu_restore_pbs": return exclusive(name, "restore", () => restoreVmFromPbs(p, emit));
+    case "qemu_backup_pbs": return exclusive(name, "backup", (op) => backupVmToPbs(p, op, emit));
+    case "qemu_create_from_template": return exclusive(name, "creation", () => createVmFromTemplate(p));
+    case "qemu_repair_disk": return exclusive(name, "disk repair", () => repairVmDisk(p));
+    case "qemu_rename": return exclusive([name, p.newName], "rename", () => renameVm(name, p.newName as string));
+    case "qemu_clone": return exclusive([name, p.newName], "clone", () => cloneVm(name, p.newName as string));
+    case "qemu_export_template": return exclusive(name, "template export", () => exportVmAsTemplate(name, p.templateName as string, (p.description as string) ?? "", p.outputDir as string, emit));
     case "qemu_bridges": return listBridges();
     case "qemu_machine_types": return listMachineTypes(p.arch as string);
     case "qemu_isos_list": return listIsos();
     case "qemu_iso_delete": return deleteIso(p.filename as string);
     case "qemu_bases_list": return listBases();
-    case "qemu_base_create": return createBaseFromVm(p, emit);
-    case "qemu_base_delete": return deleteBase(p.id as string);
+    case "qemu_base_create": return exclusive(name, "base creation", () => createBaseFromVm(p, emit));
+    case "qemu_base_delete": return withKeyedLock("vm-bases", () => deleteBase(p.id as string));
     case "qemu_base_import": return importBaseArchive(p.archivePath as string, emit);
-    case "qemu_disposable_launch": return launchDisposable(p);
-    case "qemu_disposable_action": return disposableAction(p.name as string, p.action as string);
-    case "qemu_quick_create": return quickCreateVm(p);
+    // Not while a base is being deleted: the new disk would point at nothing.
+    case "qemu_disposable_launch": return withKeyedLock("vm-bases", () => launchDisposable(p));
+    case "qemu_disposable_action": return exclusive(name, "disposable VM operation", () => disposableAction(name, p.action as string));
+    case "qemu_quick_create": return exclusive(name, "creation", () => quickCreateVm(p));
     case "qemu_autoinstall_tick": return autoInstallTick();
     default: throw new Error(`Unknown qemu action: ${action}`);
   }
-}
-
-async function virsh(...args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("virsh", args, { maxBuffer: 10 * 1024 * 1024 });
-  return stdout;
 }
 
 // Serializes "dumpxml -> modify -> virsh define" read-modify-write cycles per
@@ -370,16 +429,8 @@ async function virsh(...args: string[]): Promise<string> {
 // same base XML, and whichever `virsh define` finishes last silently drops
 // the other's change (lost update). Every function that redefines a domain
 // after reading its current XML must go through this lock.
-const vmDefineLocks = new Map<string, Promise<unknown>>();
 function withVmDefineLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  const prev = vmDefineLocks.get(name) ?? Promise.resolve();
-  const run = prev.then(fn, fn);
-  const tail = run.then(() => undefined, () => undefined);
-  vmDefineLocks.set(name, tail);
-  void tail.then(() => {
-    if (vmDefineLocks.get(name) === tail) vmDefineLocks.delete(name);
-  });
-  return run;
+  return withKeyedLock(`vm-define:${name}`, fn);
 }
 
 async function getDomainState(name: string) {
@@ -413,33 +464,32 @@ async function resumeIfUnexpectedlyPaused(name: string, initialState: string) {
 }
 
 async function listVms() {
-  const out = await virsh("list", "--all", "--name");
-  const names = out.trim().split("\n").filter(Boolean);
-  const vms = await Promise.all(names.map(async (name) => {
-    try {
-      const [info, xml] = await Promise.all([virsh("dominfo", name), virsh("dumpxml", name)]);
-      const state = parseField(info, "State") ?? "unknown";
-      const vcpus = parseXmlNumberTag(xml, "vcpu") || parseInt(parseField(info, "CPU(s)") ?? "0", 10);
-      const maxMem = parseMemoryKiB(xml, "memory") || parseInt(parseField(info, "Max memory") ?? "0", 10);
-      const usedMem = parseMemoryKiB(xml, "currentMemory") || parseInt(parseField(info, "Used memory") ?? "0", 10);
-      const uuid = parseField(info, "UUID") ?? "";
-      const autostart = parseField(info, "Autostart") === "enable";
-      const qemuAgentEnabled = hasGuestAgentChannel(xml);
-      return {
-        name, state: normalizeState(state), vcpus,
-        maxMemoryKiB: maxMem, usedMemoryKiB: usedMem,
-        memoryMb: Math.round(maxMem / 1024), usedMemoryMb: Math.round(usedMem / 1024),
-        uuid, autostart, qemuAgentEnabled,
-        disposable: readVirtuaMetadata(xml).disposable ?? null,
-        // machine, cpuModel, periodSpeed, diskBus, mountedFloppy
-        ...domainListHardware(xml),
-        autoInstall: await readAutoInstallSummary(name),
-      };
-    } catch {
+  const names = await listDomainNames();
+  const outputs = await virshBatch(names.flatMap((name) => [["dominfo", name], ["dumpxml", name]]));
+  return Promise.all(names.map(async (name, i) => {
+    const [info, xml] = [outputs[2 * i], outputs[2 * i + 1]];
+    // The domain vanished (or cannot be read) between the list and the dump.
+    if (!info || !xml || parseField(info, "Name") !== name) {
       return { name, state: "unknown", vcpus: 0, maxMemoryKiB: 0, usedMemoryKiB: 0, memoryMb: 0, usedMemoryMb: 0, uuid: "", autostart: false, qemuAgentEnabled: false };
     }
+    const state = parseField(info, "State") ?? "unknown";
+    const vcpus = parseXmlNumberTag(xml, "vcpu") || parseInt(parseField(info, "CPU(s)") ?? "0", 10);
+    const maxMem = parseMemoryKiB(xml, "memory") || parseInt(parseField(info, "Max memory") ?? "0", 10);
+    const usedMem = parseMemoryKiB(xml, "currentMemory") || parseInt(parseField(info, "Used memory") ?? "0", 10);
+    const uuid = parseField(info, "UUID") ?? "";
+    const autostart = parseField(info, "Autostart") === "enable";
+    const qemuAgentEnabled = hasGuestAgentChannel(xml);
+    return {
+      name, state: normalizeState(state), vcpus,
+      maxMemoryKiB: maxMem, usedMemoryKiB: usedMem,
+      memoryMb: Math.round(maxMem / 1024), usedMemoryMb: Math.round(usedMem / 1024),
+      uuid, autostart, qemuAgentEnabled,
+      disposable: readVirtuaMetadata(xml).disposable ?? null,
+      // machine, cpuModel, periodSpeed, diskBus, mountedFloppy
+      ...domainListHardware(xml),
+      autoInstall: await readAutoInstallSummary(name),
+    };
   }));
-  return vms;
 }
 
 function parseField(text: string, field: string): string | null {
@@ -477,10 +527,11 @@ function parseDiskBlocks(xml: string) {
     .map((match) => {
       const block = match[0];
       const deviceType = block.match(/device=['"]([^'"]+)['"]/)?.[1] ?? "";
-      const source = block.match(/<source[^>]*file=['"]([^'"]+)['"]/)?.[1] ?? "";
+      const source = xmlUnescape(block.match(/<source[^>]*file=['"]([^'"]+)['"]/)?.[1] ?? "");
       const device = block.match(/<target[^>]*dev=['"]([^'"]+)['"]/)?.[1] ?? "";
       const bus = block.match(/bus=['"]([^'"]+)['"]/)?.[1] ?? "virtio";
-      const format = block.match(/<driver[^>]*type=['"]([^'"]+)['"]/)?.[1] ?? (deviceType === "cdrom" ? "raw" : "qcow2");
+      // Without a declared type libvirt opens the image as raw (it never probes).
+      const format = block.match(/<driver[^>]*type=['"]([^'"]+)['"]/)?.[1] ?? "raw";
       const readonly = /<readonly\s*\/?>/i.test(block) || deviceType === "cdrom";
       return { deviceType, source, device, bus, format, readonly };
     })
@@ -500,10 +551,13 @@ function parseDiskXmlBlocks(xml: string) {
     .filter((disk) => disk.device);
 }
 
-function nextDiskTarget(usedDevices: string[], bus: "sata" | "ide" = "sata") {
-  const prefix = bus === "ide" ? "hd" : "sd";
+const DISK_BUS_PREFIX = { virtio: "vd", sata: "sd", scsi: "sd", ide: "hd" } as const;
+type DiskBus = keyof typeof DISK_BUS_PREFIX;
+
+function nextDiskTarget(usedDevices: string[], bus: DiskBus = "sata") {
+  const prefix = DISK_BUS_PREFIX[bus];
   const used = new Set(usedDevices);
-  for (let i = 0; i < 26; i += 1) {
+  for (let i = 0; i < (bus === "ide" ? 4 : 26); i += 1) {
     const dev = `${prefix}${String.fromCharCode(97 + i)}`;
     if (!used.has(dev)) return dev;
   }
@@ -569,6 +623,10 @@ async function pathExists(filePath: string) {
   } catch {
     return false;
   }
+}
+
+function xmlUnescape(value: string): string {
+  return value.replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
 function sleep(ms: number) {
@@ -707,40 +765,51 @@ async function ensureVmInterfacesReady(xml: string) {
   }
 }
 
-async function getQemuImgInfo(filePath: string): Promise<{ format?: string; backingFile?: string; fullBackingFile?: string } | null> {
+/**
+ * `qemu-img info` of a VM disk, read with the format its definition declares.
+ * Never probe: the guest of a raw disk can write a qcow2 header naming
+ * /etc/shadow as backing file, and qemu-img (root) would follow it.
+ */
+async function diskImageInfo(disk: { source: string; format: string }): Promise<QemuImgInfoJson & { "virtual-size"?: number; "actual-size"?: number }> {
+  const { stdout } = await execFileAsync("qemu-img", ["info", "-U", "--output=json", "-f", disk.format, disk.source], { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+  return JSON.parse(stdout) as QemuImgInfoJson & { "virtual-size"?: number; "actual-size"?: number };
+}
+
+function backingFileOf(info: QemuImgInfoJson, source: string): string | undefined {
+  return info["full-backing-filename"]
+    ?? (info["backing-filename"] ? path.resolve(path.dirname(source), info["backing-filename"]) : undefined);
+}
+
+/** Bytes `qemu-img convert -O qcow2` may write for this disk (its whole backing chain included). */
+async function qcow2CopySize(disk: { source: string; format: string }): Promise<number> {
   try {
-    const { stdout } = await execFileAsync("qemu-img", ["info", "--output=json", filePath]);
-    const parsed = JSON.parse(stdout) as {
-      format?: string;
-      "backing-filename"?: string;
-      "full-backing-filename"?: string;
-    };
-    return {
-      format: parsed.format,
-      backingFile: parsed["backing-filename"],
-      fullBackingFile: parsed["full-backing-filename"],
-    };
+    const { stdout } = await execFileAsync("qemu-img", ["measure", "-U", "--output=json", "-O", "qcow2", "-f", disk.format, disk.source], { timeout: 120_000 });
+    return Number((JSON.parse(stdout) as { required?: number }).required ?? 0);
   } catch {
-    return null;
+    return fs.stat(disk.source).then((st) => st.blocks * 512, () => 0);
   }
 }
 
-function replaceDiskSource(xml: string, device: string, nextSource: string) {
-  const targetDisk = parseDiskXmlBlocks(xml).find((disk) => disk.device === device);
-  if (!targetDisk?.block) {
-    return xml;
-  }
-
-  let diskXml = targetDisk.block;
+/** Set the `<source file>` of one <disk> block (escaped, and safe with "$" or quotes in a file name). */
+function withSourceFile(diskXml: string, file: string): string {
+  const escaped = xmlEscape(file);
   if (/<source\b[^>]*file=['"][^'"]+['"][^>]*\/?>/i.test(diskXml)) {
-    diskXml = diskXml.replace(/(<source\b[^>]*file=['"])[^'"]+(['"][^>]*\/?>)/i, `$1${nextSource}$2`);
-  } else if (/<driver\b[^>]*\/>/i.test(diskXml)) {
-    diskXml = diskXml.replace(/(<driver\b[^>]*\/>)/i, `$1\n      <source file="${nextSource}"/>`);
-  } else {
-    diskXml = diskXml.replace(/<disk\b([^>]*)>/i, `<disk$1>\n      <source file="${nextSource}"/>`);
+    return diskXml.replace(/(<source\b[^>]*file=['"])[^'"]+(['"][^>]*\/?>)/i, (_m, head: string, tail: string) => `${head}${escaped}${tail}`);
   }
+  const source = `\n      <source file="${escaped}"/>`;
+  if (/<driver\b[^>]*\/>/i.test(diskXml)) return diskXml.replace(/<driver\b[^>]*\/>/i, (driver) => `${driver}${source}`);
+  return diskXml.replace(/<disk\b[^>]*>/i, (open) => `${open}${source}`);
+}
 
-  return xml.replace(targetDisk.block, diskXml);
+function replaceDiskSource(xml: string, device: string, nextSource: string, format?: string) {
+  const targetDisk = parseDiskXmlBlocks(xml).find((disk) => disk.device === device);
+  if (!targetDisk?.block) return xml;
+  let next = withSourceFile(targetDisk.block, nextSource)
+    // The recorded chain described the previous file.
+    .replace(/\s*<backingStore\b[^>]*\/>/gi, "")
+    .replace(/\s*<backingStore\b[\s\S]*<\/backingStore>/i, "");
+  if (format) next = next.replace(/(<driver\b[^>]*\btype=)(['"])[^'"]*\2/i, (_m, head: string, q: string) => `${head}${q}${format}${q}`);
+  return xml.replace(targetDisk.block, () => next);
 }
 
 function replaceXmlTag(xml: string, tag: string, value: string, attrs = "") {
@@ -1142,23 +1211,20 @@ async function defineBootOrder(name: string, primary: BootDevice) {
   });
 }
 
+/** Regular files only: in an extracted archive a symlink may point at any host file. */
 async function findFilesRecursive(root: string, matcher: (fullPath: string) => boolean, results: string[] = []): Promise<string[]> {
   const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const fullPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
       await findFilesRecursive(fullPath, matcher, results);
       continue;
     }
-    if (matcher(fullPath)) {
+    if (entry.isFile() && matcher(fullPath)) {
       results.push(fullPath);
     }
   }
   return results;
-}
-
-function escapeRegExp(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function stripDomainIdentity(xml: string) {
@@ -1394,12 +1460,13 @@ async function createVm(p: Record<string, unknown>) {
   const diskBus = ["virtio", "sata", "ide", "scsi"].includes(diskBusRaw) ? diskBusRaw : "virtio";
   const existingPathRaw = (p.existingPath as string | undefined)?.trim();
   const existingPath = existingPathRaw ? validatePath(existingPathRaw, "existingPath") : undefined;
+  if (isoFile) await assertUsableMediaFile(isoFile, "ISO image");
   const hasDisk = !!((diskGb && storagePool) || existingPath);
   // An IDE CD-ROM follows an IDE disk (a diskless VM gets a SATA CD-ROM).
   assertHardware({ arch, machine, cpuModel, periodSpeed, diskBus: hasDisk ? diskBus : undefined, networkModel, secureBoot });
 
   const firmwareLines = uefi
-    ? buildUefiLoaderLines(await resolveUefiFirmware(arch, secureBoot), secureBoot)
+    ? buildUefiLoaderLines(await resolveUefiFirmware(arch, secureBoot), secureBoot, await unusedNvramPath(name))
     : "";
 
   await ensureVmBridgeReady(bridge);
@@ -1411,6 +1478,7 @@ async function createVm(p: Record<string, unknown>) {
   }
 
   let diskPath: string | undefined;
+  let diskFormat: "qcow2" | "raw" = "qcow2";
   let createdDisk: string | undefined;
   if (diskGb && storagePool) {
     diskPath = `${storagePool}/${name}.qcow2`;
@@ -1427,7 +1495,8 @@ async function createVm(p: Record<string, unknown>) {
     }
   } else if (existingPath) {
     // H2: an existing/uploaded image must not carry a backing file.
-    await assertSafeDiskImage(existingPath, "direct");
+    diskFormat = (await assertSafeDiskImage(existingPath, "direct")) as "qcow2" | "raw";
+    await assertDiskNotInUse(existingPath);
     diskPath = existingPath;
     await ensureLibvirtDiskAccess(diskPath);
   }
@@ -1441,7 +1510,7 @@ async function createVm(p: Record<string, unknown>) {
     firmwareLines,
     secureBoot,
     bootDevice,
-    disk: diskPath ? { path: diskPath, bus: diskBus } : undefined,
+    disk: diskPath ? { path: diskPath, bus: diskBus, format: diskFormat } : undefined,
     // Without a disk the CD-ROM keeps the historical SATA placement.
     cdroms: isoFile ? [isoFile] : [],
     floppy: floppyFile ? { path: floppyFile, readonly: true } : undefined,
@@ -1462,14 +1531,45 @@ async function createVm(p: Record<string, unknown>) {
   return { ok: true, name };
 }
 
-/** True if a libvirt domain (still) exists. */
-async function domainExists(name: string): Promise<boolean> {
-  try {
-    await virsh("dominfo", name);
-    return true;
-  } catch {
-    return false;
+/**
+ * Every image file referenced by a VM (current and next-boot definitions,
+ * backing files included), by real path. Throws when a definition cannot be
+ * read: "I don't know" must never read as "nobody uses it".
+ */
+async function diskFileUsers(): Promise<Map<string, Set<string>>> {
+  const users = new Map<string, Set<string>>();
+  const names = await listDomainNames();
+  const outputs = await virshBatch(names.flatMap((name) => [["dumpxml", name], ["dumpxml", name, "--inactive"]]));
+  for (const [i, name] of names.entries()) {
+    const xml = `${outputs[2 * i]}\n${outputs[2 * i + 1]}`;
+    if (!xml.trim()) {
+      if (!(await domainExists(name))) continue;
+      throw new Error(`Unable to read the definition of VM '${name}'`);
+    }
+    for (const m of xml.matchAll(/<source\b[^>]*\bfile=(?:'([^']+)'|"([^"]+)")/gi)) {
+      const file = xmlUnescape(m[1] ?? m[2]);
+      const real = await fs.realpath(file).catch(() => file);
+      users.set(real, (users.get(real) ?? new Set<string>()).add(name));
+    }
   }
+  return users;
+}
+
+/** Two VMs writing one image destroy it, and deleting either would delete the other's disk. */
+async function assertDiskNotInUse(file: string): Promise<void> {
+  const real = await fs.realpath(file).catch(() => file);
+  const users = (await diskFileUsers()).get(real);
+  if (users?.size) throw new Error(`Disk ${file} is already used by VM ${[...users].map((n) => `'${n}'`).join(", ")}`);
+}
+
+/**
+ * NVRAM path for a new VM, or undefined to let libvirt use <name>_VARS.fd.
+ * That file may exist and belong to another VM (a renamed VM keeps its own):
+ * sharing it mixes the boot entries, and deleting one VM removes both stores.
+ */
+async function unusedNvramPath(name: string): Promise<string | undefined> {
+  if (!(await pathExists(path.join(NVRAM_DIR, `${name}_VARS.fd`)))) return undefined;
+  return path.join(NVRAM_DIR, `${name}-${randomBytes(4).toString("hex")}_VARS.fd`);
 }
 
 async function deleteVm(name: string, deleteDisks: boolean) {
@@ -1489,6 +1589,21 @@ async function deleteVm(name: string, deleteDisks: boolean) {
       .filter((disk) => disk.deviceType === "disk" && !disk.readonly && disk.source)
       .map((disk) => disk.source);
   } catch { /* domain may have no inspectable XML */ }
+
+  // A file also attached to another VM is that VM's disk too: keep it. Checked
+  // first, so a doubt stops the deletion before anything is destroyed.
+  const keptDisks: string[] = [];
+  if (deleteDisks && diskPaths.length > 0) {
+    const users = await diskFileUsers();
+    for (const dp of [...diskPaths]) {
+      const real = await fs.realpath(dp).catch(() => dp);
+      const others = [...(users.get(real) ?? [])].filter((other) => other !== name);
+      const st = await fs.stat(dp).catch(() => null);
+      if (others.length === 0 && !(st && !st.isFile()) && !real.startsWith(`${BASES_DIR}/`)) continue;
+      diskPaths = diskPaths.filter((entry) => entry !== dp);
+      keptDisks.push(dp);
+    }
+  }
 
   // Force the domain off (no-op error if already stopped).
   try { await virsh("destroy", name); } catch { /* not running */ }
@@ -1539,7 +1654,8 @@ async function deleteVm(name: string, deleteDisks: boolean) {
   if (failedDisks.length > 0) {
     throw new Error(`VM '${name}' deleted, but some disk files could not be removed: ${failedDisks.join(", ")}`);
   }
-  return { ok: true, deletedDisks };
+  vmCpuSamples.delete(name);
+  return { ok: true, deletedDisks, ...(keptDisks.length > 0 ? { keptDisks } : {}) };
 }
 
 async function vmAction(name: string, action: string) {
@@ -1561,19 +1677,11 @@ async function vmAction(name: string, action: string) {
         await refreshRdpGatewayIfPrepared(name);
         break;
       }
-      // B19: read-modify-define under the per-VM lock (lost-update race).
-      await withVmDefineLock(name, async () => {
-        const xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(await dumpDomainXmlForDefine(name, false))))));
-        await ensureVmInterfacesReady(xml);
-        const tmp = runnerTmpFile(`auxinux-start-vm-${name}-${Date.now()}.xml`);
-        await fs.writeFile(tmp, xml, { mode: 0o600 });
-        try {
-          await virsh("define", tmp);
-        } finally {
-          await fs.unlink(tmp).catch(() => {});
-        }
-      });
-      await virsh("start", name);
+      // Redefining a running VM from its live XML dropped the changes waiting
+      // for its next start.
+      if (rawState.includes("running")) throw new Error(`VM '${name}' is already running`);
+      // Not while its disks are being copied or rewritten (offline backup, clone, rollback…).
+      await withGuestOp("vm", name, "start", () => startStoppedVm(name), { starting: true });
       await refreshRdpGatewayIfPrepared(name);
       break;
     }
@@ -1603,6 +1711,22 @@ async function vmAction(name: string, action: string) {
   return { ok: true };
 }
 
+async function startStoppedVm(name: string) {
+  // B19: read-modify-define under the per-VM lock (lost-update race).
+  await withVmDefineLock(name, async () => {
+    const xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(await dumpDomainXmlForDefine(name, true))))));
+    await ensureVmInterfacesReady(xml);
+    const tmp = runnerTmpFile(`auxinux-start-vm-${name}-${Date.now()}.xml`);
+    await fs.writeFile(tmp, xml, { mode: 0o600 });
+    try {
+      await virsh("define", tmp);
+    } finally {
+      await fs.unlink(tmp).catch(() => {});
+    }
+    await virsh("start", name);
+  });
+}
+
 const STOP_GRACE_SECONDS = 30;
 const REBOOT_GRACE_SECONDS = 60;
 
@@ -1610,7 +1734,8 @@ async function waitForState(name: string, target: "running" | "stopped", timeout
   const deadline = Date.now() + timeoutSeconds * 1000;
   while (Date.now() < deadline) {
     const state = await getDomainState(name);
-    if (target === "stopped" && state !== "running" && state !== "paused" && state !== "suspended") return true;
+    // "unknown" (libvirt did not answer) is not "stopped".
+    if (target === "stopped" && state === "stopped") return true;
     if (target === "running" && state === "running") return true;
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -1635,30 +1760,41 @@ async function gracefulStop(name: string) {
   const stopped = await waitForState(name, "stopped", STOP_GRACE_SECONDS);
   if (!stopped) {
     // Guest never responded to ACPI within the grace period — power it off.
-    await virsh("destroy", name);
+    await virsh("destroy", name).catch(async (error) => {
+      // It finished shutting down between the last look and the destroy.
+      if ((await getDomainState(name)) !== "stopped") throw error;
+    });
   }
 }
 
+/**
+ * ACPI reboot, then a hard reset only for a guest that ignored it.
+ *
+ * The domain stays "running" for libvirt while its guest reboots, so watching
+ * the state never saw the reboot: every "Reboot" was followed, 60 s later, by
+ * a reset — a power cut on a guest that had just come back. libvirt announces
+ * the reboot itself with a `reboot` event; without that proof either way
+ * (event listener unavailable), leave the guest alone.
+ */
 async function gracefulReboot(name: string) {
-  // virsh reboot sends ACPI; if the guest never handles it the VM stays up.
-  // Fall back to a hard `reset` (cold-boot through the hypervisor) after the
-  // grace period — but only if the VM is still in `running` state, so we
-  // don't restart a VM the user simultaneously stopped.
-  await virsh("reboot", name).catch(() => {});
-  const stopped = await waitForState(name, "stopped", REBOOT_GRACE_SECONDS);
-  if (stopped) return; // ACPI reboot proceeded normally (state transitions through stopped→running on its own)
-  const state = await getDomainState(name);
-  if (state === "running") {
-    await virsh("reset", name);
-  }
+  const watcher = execFileAsync("virsh", ["event", "--domain", name, "--event", "reboot", "--timeout", String(REBOOT_GRACE_SECONDS)], { timeout: (REBOOT_GRACE_SECONDS + 15) * 1000 })
+    .then(() => "rebooted" as const, (error) => (/timed out/i.test(String((error as { stdout?: string }).stdout ?? "")) ? "ignored" as const : "unknown" as const));
+  // Let the listener register before the request that triggers the event.
+  await sleep(500);
+  await virsh("reboot", name);
+  if ((await watcher) !== "ignored") return;
+  if ((await getDomainState(name)) === "running") await virsh("reset", name);
 }
 
 async function getVmInfo(name: string) {
-  const [info, liveXml, inactiveXml] = await Promise.all([
-    virsh("dominfo", name),
-    virsh("dumpxml", name),
-    virsh("dumpxml", name, "--inactive").catch(() => ""),
+  const [info, liveXml, inactiveXml, vncDisplay] = await virshBatch([
+    ["dominfo", name], ["dumpxml", name], ["dumpxml", name, "--inactive"], ["vncdisplay", name],
   ]);
+  // Same error as before when the VM does not exist ("failed to get domain").
+  if (!info || !liveXml) {
+    await virsh("dumpxml", name);
+    throw new Error(`Unable to read VM '${name}'`);
+  }
   const xml = inactiveXml || liveXml;
   const state = normalizeState(parseField(info, "State") ?? "unknown");
   const vcpus = parseXmlNumberTag(xml, "vcpu") || parseInt(parseField(info, "CPU(s)") ?? "0", 10);
@@ -1707,11 +1843,10 @@ async function getVmInfo(name: string) {
   const usbDevices = parseUsbHostdevBlocks(xml).map(({ block: _block, ...device }) => device);
 
   let vncPort: number | undefined;
-  try {
-    const display = (await virsh("vncdisplay", name)).trim();
-    const displayMatch = display.match(/(?::|\.)(\d+)$/);
-    if (displayMatch) vncPort = 5900 + parseInt(displayMatch[1], 10);
-  } catch {
+  const displayMatch = vncDisplay.trim().match(/(?::|\.)(\d+)$/);
+  if (displayMatch) {
+    vncPort = 5900 + parseInt(displayMatch[1], 10);
+  } else {
     const vncM = liveXml.match(/type=['"]vnc['"][^>]*port=['"](\d+)['"]/);
     if (vncM) vncPort = parseInt(vncM[1], 10);
   }
@@ -1883,10 +2018,16 @@ async function loadRdpPorts(): Promise<Record<string, number>> {
 
 async function saveRdpPorts(ports: Record<string, number>): Promise<void> {
   await fs.mkdir(rdpBaseDir(), { recursive: true, mode: 0o700 });
-  await fs.writeFile(path.join(rdpBaseDir(), "ports.json"), JSON.stringify(ports, null, 2), { mode: 0o600 });
+  await writeFileAtomic(path.join(rdpBaseDir(), "ports.json"), JSON.stringify(ports, null, 2), { mode: 0o600 });
 }
 
-async function allocateRdpPort(name: string): Promise<number> {
+// One file for every VM: two consoles prepared together used to read the same
+// list and get the same port.
+function allocateRdpPort(name: string): Promise<number> {
+  return withKeyedLock("rdp-ports", () => allocateRdpPortLocked(name));
+}
+
+async function allocateRdpPortLocked(name: string): Promise<number> {
   const ports = await loadRdpPorts();
   if (ports[name]) return ports[name];
   const used = new Set(Object.values(ports));
@@ -2180,13 +2321,15 @@ async function refreshRdpGatewayIfPrepared(name: string): Promise<void> {
 
 /** Tear down the per-VM RDP gateway (VM deletion/rename). */
 async function removeRdpGateway(name: string): Promise<void> {
+  assertGuestName(name, "VM name"); // part of the path removed below
   await execFileAsync("systemctl", ["disable", "--now", rdpUnitName(name)], { timeout: 15_000 }).catch(() => {});
   await fs.rm(rdpVmDir(name), { recursive: true, force: true }).catch(() => {});
-  const ports = await loadRdpPorts();
-  if (ports[name]) {
+  await withKeyedLock("rdp-ports", async () => {
+    const ports = await loadRdpPorts();
+    if (!ports[name]) return;
     delete ports[name];
     await saveRdpPorts(ports).catch(() => {});
-  }
+  });
 }
 
 async function updateVmConfig(p: Record<string, unknown>) {
@@ -2200,11 +2343,12 @@ async function updateVmConfigLocked(p: Record<string, unknown>) {
   let xml = ensureSpiceAgentChannel(ensureGuestPmDisabled(ensureUsbTabletInput(ensurePerformanceDefaults(ensureSerialConsole(currentXml)))));
 
   if (typeof p.vcpus === "number") {
-    xml = replaceXmlTag(xml, "vcpu", String(p.vcpus));
+    xml = replaceXmlTag(xml, "vcpu", String(validatePositiveInt(p.vcpus, "vcpus", 1, 512)));
     xml = ensurePerformanceDefaults(xml);
   }
 
   if (typeof p.memoryMb === "number") {
+    validatePositiveInt(p.memoryMb, "memoryMb", 1, 4 * 1024 * 1024);
     xml = replaceXmlTag(xml, "memory", String(p.memoryMb), ` unit="MiB"`);
     xml = replaceXmlTag(xml, "currentMemory", String(p.memoryMb), ` unit="MiB"`);
   }
@@ -2298,9 +2442,13 @@ async function updateVmConfigLocked(p: Record<string, unknown>) {
   return { ok: true };
 }
 
+/** virDomainState numbers of `domstats`, in the words normalizeState() gives. */
+const DOMSTATS_STATES: Record<string, string> = { 1: "running", 2: "running", 3: "paused", 4: "stopped", 5: "stopped", 7: "suspended" };
+
 async function getVmStats(name: string) {
   try {
-    const out = await virsh("domstats", "--raw", name);
+    const [out, xml] = await virshBatch([["domstats", "--raw", name], ["dumpxml", name]]);
+    if (!out) throw new Error("domstats failed");
     const kv: Record<string, string> = {};
     for (const line of out.split("\n")) {
       const m = line.match(/^\s+(.+)=(.+)$/);
@@ -2315,7 +2463,6 @@ async function getVmStats(name: string) {
     const netTx = parseInt(kv["net.0.tx.bytes"] ?? "0");
     const blkRd = parseInt(kv["block.0.rd.bytes"] ?? "0");
     const blkWr = parseInt(kv["block.0.wr.bytes"] ?? "0");
-    const stateStr = await virsh("domstate", name);
     const nowMs = Date.now();
     const previous = vmCpuSamples.get(name);
     vmCpuSamples.set(name, { cpuTimeNs, sampledAtMs: nowMs });
@@ -2332,9 +2479,9 @@ async function getVmStats(name: string) {
       ? Math.max(0, Math.min(100, Math.round((memoryUsedKiB / balloonCur) * 100)))
       : 0;
 
-    const state = normalizeState(stateStr);
+    const state = DOMSTATS_STATES[kv["state.state"] ?? ""] ?? "unknown";
 
-    // Live (uncached) extras for running VMs: uptime, guest-agent reachability, IPs.
+    // Live extras for running VMs: uptime, guest-agent reachability, IPs.
     let uptimeSeconds: number | undefined;
     let guestAgentEnabled = false;
     let guestAgentConnected = false;
@@ -2343,7 +2490,6 @@ async function getVmStats(name: string) {
     let spiceAgentConnected = false;
     let ipAddresses: string[] = [];
     if (state === "running") {
-      const xml = await virsh("dumpxml", name).catch(() => "");
       guestAgentEnabled = xml ? hasGuestAgentChannel(xml) : false;
       // Live XML carries state="connected"/"disconnected" on virtio channel
       // targets: "connected" means the guest side has the channel OPEN — the
@@ -2353,13 +2499,11 @@ async function getVmStats(name: string) {
       const spiceChannel = xml.match(/<channel\b[^>]*type=['"]spicevmc['"][\s\S]*?<\/channel>/i)?.[0] ?? "";
       spiceAgentPresent = !!spiceChannel;
       spiceAgentConnected = /state=['"]connected['"]/i.test(spiceChannel);
-      const [pid, agentOk] = await Promise.all([
-        getVmPid(name),
-        guestAgentEnabled ? pingGuestAgent(name) : Promise.resolve(false),
-      ]);
-      guestAgentRunning = agentOk;
+      const agentReachable = guestAgentEnabled && !/state=['"]disconnected['"]/i.test(gaChannel);
+      const [pid, guest] = await Promise.all([getVmPid(name), probeRunningGuest(name, agentReachable)]);
+      guestAgentRunning = guest.agentOk;
       uptimeSeconds = pid ? await processUptimeSeconds(pid) : undefined;
-      ipAddresses = await getVmIpAddresses(name, agentOk);
+      ipAddresses = guest.ipAddresses;
     }
     const guestAgentStatus: "running" | "stopped" | "not-installed" | "unknown" = !guestAgentEnabled
       ? "not-installed"
@@ -2406,72 +2550,132 @@ async function getVmStats(name: string) {
 }
 
 async function getVmLogs(name: string, tail: number) {
-  const logPath = `/var/log/libvirt/qemu/${name}.log`;
+  const lines = Math.min(Math.max(1, Math.floor(Number(tail)) || 100), 10_000);
   try {
-    const content = await fs.readFile(logPath, "utf8");
-    const lines = content.split("\n");
-    return lines.slice(-tail).join("\n");
+    return await readFileTail(`/var/log/libvirt/qemu/${name}.log`, lines);
   } catch {
     return "";
   }
 }
 
-async function attachDisk(p: Record<string, unknown>) {
-  const name = p.name as string;
-  const sizeGb = p.sizeGb as number | undefined;
-  const existingPathRaw = (p.existingPath as string | undefined)?.trim();
-  const existingPath = existingPathRaw ? validatePath(existingPathRaw, "existingPath") : undefined;
-  const bus = (p.bus as string) ?? "virtio";
-  const storagePool = (p.storagePool as string) ?? IMAGES_DIR;
-
-  let diskPath = existingPath;
-  if (diskPath) {
-    // H2: refuse images with a backing / external data file.
-    await assertSafeDiskImage(diskPath, "direct");
-  } else if (sizeGb) {
-    const suffix = Date.now();
-    await ensureLibvirtStorageDir(storagePool);
-    const newDisk = path.join(storagePool, `${name}-disk-${suffix}.qcow2`);
-    await reserveNewDiskPath(newDisk);
-    await execFileAsync("qemu-img", ["create", "-f", "qcow2", newDisk, `${sizeGb}G`]).catch(async (err) => {
-      await fs.unlink(newDisk).catch(() => {});
-      throw err;
-    });
-    diskPath = newDisk;
+/** Last lines of a log without loading all of it (a chatty VM log can reach gigabytes). */
+async function readFileTail(file: string, lines: number, maxBytes = 2 * 1024 * 1024): Promise<string> {
+  const handle = await fs.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, size - length);
+    const all = buffer.toString("utf8").split("\n");
+    if (size > length) all.shift(); // cut line
+    return all.slice(-lines).join("\n");
+  } finally {
+    await handle.close();
   }
-  if (!diskPath) throw new Error("Must provide sizeGb or existingPath");
-  await ensureLibvirtDiskAccess(diskPath);
+}
 
-  const xml = `<disk type="file" device="disk">\n  <driver name="qemu" type="qcow2" cache="none" discard="unmap"/>\n  <source file="${diskPath}"/>\n  <target bus="${bus}"/>\n</disk>`;
-  const tmp = runnerTmpFile(`auxinux-disk-${Date.now()}.xml`);
+/** Attach a device; hot when the VM runs, else (or when QEMU has no free slot) at its next start. */
+async function attachDeviceXml(name: string, xml: string, label: string): Promise<{ pendingRestart?: true; message?: string }> {
+  const tmp = runnerTmpFile(`auxinux-${label}.xml`);
   await fs.writeFile(tmp, xml, { mode: 0o600 });
   try {
     const state = await getDomainState(name);
-    const args = ["attach-device", name, tmp, "--config"];
-    if (state === "running" || state === "paused") args.push("--live");
-    await virsh(...args);
+    if (state === "running" || state === "paused") {
+      try {
+        await virsh("attach-device", name, tmp, "--live", "--config");
+        return {};
+      } catch (error) {
+        // q35 without a spare PCIe port, SATA/IDE…: hot-plug impossible, the definition can still take it.
+        await virsh("attach-device", name, tmp, "--config").catch(() => { throw error; });
+        return { pendingRestart: true, message: "This device cannot be hot-plugged on this VM: it appears after the next full stop/start" };
+      }
+    }
+    await virsh("attach-device", name, tmp, "--config");
+    return {};
   } finally {
     await fs.unlink(tmp).catch(() => {});
   }
-  return { ok: true, path: diskPath };
 }
 
-async function detachDisk(name: string, device: string) {
-  const xml = await virsh("dumpxml", name);
-  const diskM = xml.match(new RegExp(`<disk[^>]*>[\\s\\S]*?<target dev="${device}"[\\s\\S]*?</disk>`));
-  if (!diskM) throw new Error(`Disk ${device} not found`);
-  const tmp = runnerTmpFile(`auxinux-detach-${Date.now()}.xml`);
-  await fs.writeFile(tmp, diskM[0], { mode: 0o600 });
+async function attachDisk(p: Record<string, unknown>) {
+  const name = p.name as string;
+  const existingPathRaw = (p.existingPath as string | undefined)?.trim();
+  const existingPath = existingPathRaw ? validatePath(existingPathRaw, "existingPath") : undefined;
+  const bus = ((p.bus as string | undefined) ?? "virtio") as DiskBus;
+  if (!Object.hasOwn(DISK_BUS_PREFIX, bus)) throw new Error("Invalid disk bus: must be virtio, sata, scsi or ide");
+  const storagePool = validatePath((p.storagePool as string | undefined) ?? IMAGES_DIR, "storagePool");
+  const definitions = await virshBatch([["dumpxml", name], ["dumpxml", name, "--inactive"]]);
+  if (!definitions[0]) await virsh("dumpxml", name);
+  // libvirt requires a target device name: without one every attach was refused.
+  const device = nextDiskTarget(definitions.flatMap((xml) => parseDiskXmlBlocks(xml).map((disk) => disk.device)), bus);
+
+  let diskPath: string;
+  let format = "qcow2";
+  let created = false;
+  if (existingPath) {
+    // H2: refuse images with a backing / external data file.
+    format = await assertSafeDiskImage(existingPath, "direct");
+    await assertDiskNotInUse(existingPath);
+    diskPath = existingPath;
+  } else if (p.sizeGb) {
+    const sizeGb = validatePositiveInt(p.sizeGb, "sizeGb", 1, 65536);
+    await ensureLibvirtStorageDir(storagePool);
+    diskPath = path.join(storagePool, `${name}-disk-${Date.now()}.qcow2`);
+    await reserveNewDiskPath(diskPath);
+    created = true;
+    await execFileAsync("qemu-img", ["create", "-f", "qcow2", diskPath, `${sizeGb}G`]).catch(async (err) => {
+      await fs.unlink(diskPath).catch(() => {});
+      throw err;
+    });
+  } else {
+    throw new Error("Must provide sizeGb or existingPath");
+  }
   try {
-    await virsh("detach-device", name, tmp, "--config");
-  } finally {
-    await fs.unlink(tmp).catch(() => {});
+    await ensureLibvirtDiskAccess(diskPath);
+    const xml = `<disk type="file" device="disk">\n  <driver name="qemu" type="${format}" cache="none" discard="unmap"/>\n  <source file="${xmlEscape(diskPath)}"/>\n  <target dev="${device}" bus="${bus}"/>\n</disk>`;
+    return { ok: true, path: diskPath, device, ...(await attachDeviceXml(name, xml, "disk")) };
+  } catch (error) {
+    if (created) await fs.unlink(diskPath).catch(() => {});
+    throw error;
   }
-  return { ok: true };
 }
 
-async function resizeDisk(name: string, device: string, sizeGb: number) {
-  await virsh("blockresize", name, device, `${sizeGb}G`);
+function validateDiskDevice(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-z][a-z0-9]{1,15}$/.test(value)) throw new Error("Invalid disk device (e.g. vda, sdb)");
+  return value;
+}
+
+async function detachDisk(name: string, deviceRaw: string) {
+  const device = validateDiskDevice(deviceRaw);
+  const disk = parseDiskXmlBlocks(await virsh("dumpxml", name, "--inactive")).find((entry) => entry.device === device);
+  if (!disk) throw new Error(`Disk ${device} not found`);
+  await virsh("detach-disk", name, device, "--config");
+  const state = await getDomainState(name);
+  // A mounted disk is not pulled out of a running guest: gone at the next start.
+  return { ok: true, ...(state === "running" || state === "paused" ? { pendingRestart: true, message: "The disk is removed after the next full stop/start" } : {}) };
+}
+
+async function resizeDisk(name: string, deviceRaw: string, sizeGbRaw: number) {
+  const device = validateDiskDevice(deviceRaw);
+  const sizeGb = validatePositiveInt(sizeGbRaw, "sizeGb", 1, 65536);
+  const state = await getDomainState(name);
+  const active = state === "running" || state === "paused";
+  const disk = parseDiskBlocks(await virsh("dumpxml", name)).find((entry) => entry.device === device && entry.deviceType === "disk" && !entry.readonly);
+  if (!disk) throw new Error(`Disk ${device} not found`);
+  const target = { source: disk.source, format: disk.format };
+  const currentBytes = target.source
+    ? Number((await diskImageInfo(target))["virtual-size"] ?? 0)
+    : Number((await virsh("domblkinfo", name, device)).match(/^Capacity:\s+(\d+)/m)?.[1] ?? 0);
+  const wantedBytes = sizeGb * 1024 ** 3;
+  if (!currentBytes) throw new Error(`Unable to read the current size of disk ${device}`);
+  // Shrinking cuts the end of the disk off, file systems included.
+  if (wantedBytes < currentBytes) {
+    throw new Error(`Disk ${device} is ${(currentBytes / 1024 ** 3).toFixed(1)} GiB: shrinking it to ${sizeGb} GiB would destroy data. Choose a larger size.`);
+  }
+  if (wantedBytes === currentBytes) return { ok: true };
+  if (active) await virsh("blockresize", name, device, `${sizeGb}G`);
+  else if (target.source) await execFileAsync("qemu-img", ["resize", "-f", target.format, target.source, String(wantedBytes)]);
+  else throw new Error("Start the VM to resize this disk");
   return { ok: true };
 }
 
@@ -2491,20 +2695,11 @@ async function attachNetwork(p: Record<string, unknown>) {
   await ensureVmBridgeReady(bridge);
   const macAttr = mac ? `<mac address="${mac}"/>` : "";
   const xml = `<interface type="bridge"><source bridge="${bridge}"/>${macAttr}<model type="${model}"/></interface>`;
-  const tmp = runnerTmpFile(`auxinux-nic-${Date.now()}.xml`);
-  await fs.writeFile(tmp, xml, { mode: 0o600 });
-  try {
-    const state = await getDomainState(name);
-    const args = ["attach-device", name, tmp, "--config"];
-    if (state === "running" || state === "paused") args.push("--live");
-    await virsh(...args);
-  } finally {
-    await fs.unlink(tmp).catch(() => {});
-  }
-  return { ok: true };
+  return { ok: true, ...(await attachDeviceXml(name, xml, "nic")) };
 }
 
 async function detachNetwork(name: string, mac: string) {
+  if (typeof mac !== "string") throw new Error("Invalid MAC address");
   const xml = await virsh("dumpxml", name);
   const nic = parseInterfaceBlocks(xml).find((entry) => entry.mac === mac.toLowerCase());
   if (!nic) throw new Error(`NIC with MAC ${mac} not found`);
@@ -2524,9 +2719,10 @@ async function detachNetwork(name: string, mac: string) {
 async function updateNetwork(p: Record<string, unknown>) {
   const name = p.name as string;
   const mac = p.mac as string;
-  const newBridge = p.bridge as string | undefined;
+  if (typeof mac !== "string") throw new Error("Invalid MAC address");
+  const newBridge = p.bridge ? validateBridge(p.bridge as string) : undefined;
   const newModel = p.model !== undefined ? validateNetworkModel(p.model) : undefined;
-  const newMac = p.newMac as string | undefined;
+  const newMac = p.newMac ? validateMac(p.newMac as string) : undefined;
   if (newModel) await assertNicModelFitsVm(name, newModel);
   const xml = await virsh("dumpxml", name);
   const nic = parseInterfaceBlocks(xml).find((entry) => entry.mac === mac.toLowerCase());
@@ -2627,14 +2823,7 @@ async function attachIso(name: string, isoPath: string) {
   const state = await getDomainState(name);
   const liveArgs = state === "running" || state === "paused" ? ["--live", "--config"] : ["--config"];
   if (existingCdrom?.device && existingCdrom.block) {
-    let cdromXml = existingCdrom.block;
-    if (/<source\b[^>]*file=['"][^'"]+['"][^>]*\/?>/i.test(cdromXml)) {
-      cdromXml = cdromXml.replace(/(<source\b[^>]*file=['"])[^'"]+(['"][^>]*\/?>)/i, `$1${safeIsoPath}$2`);
-    } else if (/<driver\b[^>]*\/>/i.test(cdromXml)) {
-      cdromXml = cdromXml.replace(/(<driver\b[^>]*\/>)/i, `$1\n      <source file="${safeIsoPath}"/>`);
-    } else {
-      cdromXml = cdromXml.replace(/<disk\b([^>]*)>/i, `<disk$1>\n      <source file="${safeIsoPath}"/>`);
-    }
+    const cdromXml = withSourceFile(existingCdrom.block, safeIsoPath);
     const tmp = runnerTmpFile(`auxinux-iso-update-${Date.now()}.xml`);
     await fs.writeFile(tmp, cdromXml, { mode: 0o600 });
     try {
@@ -2697,6 +2886,7 @@ const FLOPPY_MAX_BYTES = 2880 * 1024;
 
 async function validateFloppyImagePath(raw: string): Promise<string> {
   const floppyPath = validatePath(raw, "floppyPath");
+  await assertUsableMediaFile(floppyPath, "floppy image");
   if (!FLOPPY_EXTENSIONS_RE.test(floppyPath)) {
     throw new Error("Invalid floppy image: expected a .img, .ima, .vfd or .flp file");
   }
@@ -2790,6 +2980,7 @@ async function ejectFloppy(name: string, remove: boolean) {
 async function createSnapshot(name: string, snapNameRaw: string, description: string) {
   const snapName = validateSnapshotName(snapNameRaw);
   const initialState = await getDomainState(name);
+  if (initialState === "unknown") throw new Error(`Unable to read the state of VM '${name}'`);
   const safeDescription = sanitizeSnapshotDescription(description);
   if (initialState === "running" || initialState === "paused") {
     const xml = await virsh("dumpxml", name);
@@ -2849,34 +3040,18 @@ async function createSnapshot(name: string, snapNameRaw: string, description: st
 async function listSnapshots(name: string) {
   const out = await virsh("snapshot-list", name, "--name");
   const snapshotNames = out.split("\n").map((line) => line.trim()).filter(Boolean);
-  const currentName = await virsh("snapshot-current", "--name", name).then((value) => value.trim()).catch(() => "");
-
-  const snapshots = await Promise.all(snapshotNames.map(async (snapshotName) => {
-    let createdAt = "";
-    let state = "unknown";
-    let description = "";
-
-    try {
-      const info = await virsh("snapshot-info", name, snapshotName);
-      createdAt = parseField(info, "Creation Time") ?? "";
-      state = parseField(info, "State") ?? "unknown";
-    } catch {}
-
-    try {
-      const snapshotXml = await virsh("snapshot-dumpxml", name, snapshotName);
-      description = extractSnapshotDescription(snapshotXml);
-    } catch {}
-
-    return {
-      name: snapshotName,
-      description,
-      createdAt,
-      state,
-      isCurrent: snapshotName === currentName,
-    };
+  if (snapshotNames.length === 0) return [];
+  const [current, ...details] = await virshBatch([
+    ["snapshot-current", "--name", name],
+    ...snapshotNames.flatMap((snapshotName) => [["snapshot-info", name, snapshotName], ["snapshot-dumpxml", name, snapshotName]]),
+  ]);
+  return snapshotNames.map((snapshotName, i) => ({
+    name: snapshotName,
+    description: extractSnapshotDescription(details[2 * i + 1]),
+    createdAt: parseField(details[2 * i], "Creation Time") ?? "",
+    state: parseField(details[2 * i], "State") ?? "unknown",
+    isCurrent: snapshotName === current.trim(),
   }));
-
-  return snapshots;
 }
 
 async function rollbackSnapshot(name: string, snapNameRaw: string) {
@@ -2886,68 +3061,47 @@ async function rollbackSnapshot(name: string, snapNameRaw: string) {
     await virsh("snapshot-revert", name, snapName);
     await resumeIfUnexpectedlyPaused(name, initialState);
   } catch (error) {
-    try {
-      const snapshotXml = await virsh("snapshot-dumpxml", name, snapName).catch(() => "");
-      const snapshotDisks = parseSnapshotDiskSources(snapshotXml).filter((disk) => disk.snapshot === "external" && disk.source);
-      if (snapshotDisks.length === 0) {
-        await resumeIfUnexpectedlyPaused(name, initialState);
-        throw error;
-      }
-
-      const domainXml = await virsh("dumpxml", name);
-      const wasActive = initialState === "running" || initialState === "paused";
-
-      if (wasActive) {
-        await virsh("destroy", name).catch(() => {});
-      }
-
-      let updatedXml = domainXml;
-      const rollbackOverlays: string[] = [];
-
-      for (const snapshotDisk of snapshotDisks) {
-        const exists = await pathExists(snapshotDisk.source);
-        if (!exists) {
-          throw new Error(`Snapshot source disk is missing: ${snapshotDisk.source}`);
-        }
-
-        const diskInfo = await getQemuImgInfo(snapshotDisk.source);
-        const resolvedBacking = diskInfo?.fullBackingFile
-          ?? (diskInfo?.backingFile ? path.resolve(path.dirname(snapshotDisk.source), diskInfo.backingFile) : undefined);
-        if (resolvedBacking && !(await pathExists(resolvedBacking))) {
-          throw new Error(`Snapshot backing chain is broken: ${snapshotDisk.source} requires ${resolvedBacking}`);
-        }
-
-        const rollbackOverlay = `${snapshotDisk.source}.auxinux-rollback-${snapName}-${Date.now()}.qcow2`;
-        await fs.unlink(rollbackOverlay).catch(() => {});
-        const createArgs = ["create", "-f", "qcow2", "-o"];
-        const options = [
-          `backing_fmt=${diskInfo?.format ?? "qcow2"}`,
-          `backing_file=${snapshotDisk.source}`,
-        ];
-        createArgs.push(options.join(","), rollbackOverlay);
-        await execFileAsync("qemu-img", createArgs);
-        await ensureLibvirtDiskAccess(rollbackOverlay);
-        rollbackOverlays.push(rollbackOverlay);
-        updatedXml = replaceDiskSource(updatedXml, snapshotDisk.name, rollbackOverlay);
-      }
-
-      const tmp = runnerTmpFile(`auxinux-rollback-${name}-${Date.now()}.xml`);
-      await fs.writeFile(tmp, updatedXml, { mode: 0o600 });
-      try {
-        await virsh("define", tmp);
-      } finally {
-        await fs.unlink(tmp).catch(() => {});
-      }
-
-      if (wasActive) {
-        await virsh("start", name);
-      }
-
-      return { ok: true, fallback: "manual-external-rollback" };
-    } catch (fallbackError) {
+    // libvirt < 9.9 cannot revert an external (live) snapshot: do it here.
+    const snapshotXml = await virsh("snapshot-dumpxml", name, snapName).catch(() => "");
+    const snapshotDisks = parseSnapshotDiskSources(snapshotXml).filter((disk) => disk.snapshot === "external" && disk.source);
+    if (snapshotDisks.length === 0) {
       await resumeIfUnexpectedlyPaused(name, initialState);
-      throw fallbackError instanceof Error ? fallbackError : error;
+      throw error;
     }
+
+    // Verify everything before touching the VM. The file named by the snapshot
+    // holds what was written AFTER it; the state to go back to is its backing
+    // file (rolling back onto the overlay itself changed nothing).
+    const plan: Array<{ device: string; base: string; baseFormat: string; overlay: string }> = [];
+    for (const snapshotDisk of snapshotDisks) {
+      const source = xmlUnescape(snapshotDisk.source);
+      if (!(await pathExists(source))) throw new Error(`Snapshot source disk is missing: ${source}`);
+      const info = await diskImageInfo({ source, format: "qcow2" });
+      const base = backingFileOf(info, source);
+      if (!base) throw new Error(`Snapshot '${snapName}' has no backing file for disk ${snapshotDisk.name}: it cannot be rolled back`);
+      if (!(await pathExists(base))) throw new Error(`Snapshot backing chain is broken: ${source} requires ${base}`);
+      plan.push({ device: snapshotDisk.name, base, baseFormat: info["backing-filename-format"] ?? "qcow2", overlay: `${base}.auxinux-rollback-${snapName}-${Date.now()}.qcow2` });
+    }
+
+    const wasActive = initialState === "running" || initialState === "paused";
+    const createdOverlays: string[] = [];
+    try {
+      for (const { base, baseFormat, overlay } of plan) {
+        await reserveNewDiskPath(overlay);
+        createdOverlays.push(overlay);
+        await execFileAsync("qemu-img", ["create", "-f", "qcow2", "-F", baseFormat, "-b", base, overlay]);
+        await ensureLibvirtDiskAccess(overlay);
+      }
+      if (wasActive) await virsh("destroy", name).catch(() => {});
+      await redefineDomain(name, (xml) => plan.reduce((next, { device, overlay }) => replaceDiskSource(next, device, overlay, "qcow2"), xml));
+    } catch (fallbackError) {
+      // The VM still uses its previous disks: give it back as it was.
+      for (const overlay of createdOverlays) await fs.unlink(overlay).catch(() => {});
+      if (wasActive && (await getDomainState(name)) === "stopped") await virsh("start", name).catch(() => {});
+      throw fallbackError;
+    }
+    if (wasActive) await virsh("start", name);
+    return { ok: true, fallback: "manual-external-rollback" };
   }
   return { ok: true };
 }
@@ -2985,7 +3139,10 @@ async function deleteSnapshot(name: string, snapNameRaw: string) {
           if (!currentDisk?.device) continue;
           if (currentDisk.source && currentDisk.source === snapshotDisk.source) {
             try {
-              await virsh("blockcommit", name, currentDisk.device, "--active", "--verbose", "--pivot");
+              // --shallow: into the previous file only. Without it the whole chain
+              // is flattened, and older snapshots lose the state they kept.
+              await virsh("blockcommit", name, currentDisk.device, "--shallow", "--active", "--verbose", "--pivot");
+              await fs.unlink(currentDisk.source).catch(() => {});
             } catch {}
           }
         }
@@ -3069,38 +3226,97 @@ async function freezeVmDisks(name: string, disks: Array<{ device: string; source
   return overlays;
 }
 
+const BACKUP_OVERLAY_RE = /\.auxinux-backup-[0-9A-Za-z-]+\.qcow2$/;
+
+/**
+ * The file a backup overlay must be merged into. Normally the disk the VM had;
+ * when that disk is itself an overlay left by an interrupted backup, the file
+ * under it (the leftovers are merged on the way). Never further down: a user
+ * snapshot's overlay keeps its own chain.
+ */
+async function backupMergeTarget(source: string): Promise<{ base: string; leftovers: string[] }> {
+  let base = source;
+  const leftovers: string[] = [];
+  while (BACKUP_OVERLAY_RE.test(base)) {
+    const parent = base.replace(BACKUP_OVERLAY_RE, "");
+    if (!(await pathExists(parent))) break;
+    leftovers.push(base);
+    base = parent;
+  }
+  return { base, leftovers };
+}
+
+/** Merge a backup overlay of a VM that was powered off during its live backup. */
+async function mergeOverlayOffline(name: string, device: string, overlayPath: string, base: string): Promise<boolean> {
+  return withVmDefineLock(name, async () => {
+    if ((await getDomainState(name)) !== "stopped") return false;
+    const disk = parseDiskBlocks(await virsh("dumpxml", name, "--inactive")).find((entry) => entry.device === device);
+    if (disk?.source !== overlayPath) return false;
+    const chain = JSON.parse((await execFileAsync("qemu-img", ["info", "--backing-chain", "--output=json", "-f", "qcow2", overlayPath], { timeout: 60_000 })).stdout) as QemuImgInfoJson[];
+    const baseInfo = chain.find((entry) => (entry as { filename?: string }).filename === base);
+    if (!baseInfo?.format) return false;
+    // -d: the overlay keeps its data until the definition points at the base again.
+    await execFileAsync("qemu-img", ["commit", "-d", "-f", "qcow2", "-b", base, overlayPath]);
+    const xml = replaceDiskSource(await dumpDomainXmlForDefine(name, true), device, base, String(baseInfo.format));
+    const tmp = runnerTmpFile("auxinux-thaw.xml");
+    await fs.writeFile(tmp, xml, { mode: 0o600 });
+    try {
+      await virsh("define", tmp);
+    } finally {
+      await fs.unlink(tmp).catch(() => {});
+    }
+    return true;
+  });
+}
+
 async function thawVmDisks(name: string, overlays: FrozenDisk[]) {
   // Pivot ALL disks back from their overlays (live backup cleanup).
-  // CRITICAL: only delete the overlay when the pivot SUCCEEDED. If blockcommit
+  // CRITICAL: only delete the overlay when the merge SUCCEEDED. If blockcommit
   // fails, the domain is still pointing at the overlay — deleting it would
   // leave the VM referencing a missing file and it could never start again
   // ("Cannot access storage file ... No such file or directory").
   const pivotFailures: string[] = [];
   for (const { disk, overlayPath } of overlays) {
-    let pivoted = false;
+    const { base, leftovers } = await backupMergeTarget(disk.source);
     try {
-      await virsh("blockcommit", name, disk.device, "--active", "--verbose", "--pivot");
-      pivoted = true;
+      // --base is essential: without it blockcommit flattens the whole chain
+      // into the bottom file, which destroys the state kept by the user's
+      // snapshots — every live backup did that.
+      await virsh("blockcommit", name, disk.device, "--base", base, "--active", "--verbose", "--pivot");
     } catch (err) {
-      pivotFailures.push(`${disk.device}: ${(err as Error).message}`);
-      console.error(`[backup] blockcommit --pivot failed for disk ${disk.device} — keeping overlay ${overlayPath} (it is still the live disk):`, (err as Error).message);
+      const merged = await mergeOverlayOffline(name, disk.device, overlayPath, base).catch((offlineErr) => {
+        console.error(`[backup] offline merge failed for disk ${disk.device}:`, (offlineErr as Error).message);
+        return false;
+      });
+      if (!merged) {
+        pivotFailures.push(`${disk.device}: ${(err as Error).message}`);
+        console.error(`[backup] blockcommit --pivot failed for disk ${disk.device} — keeping overlay ${overlayPath} (it is still the live disk):`, (err as Error).message);
+        continue;
+      }
     }
-    if (pivoted) {
-      await fs.unlink(overlayPath).catch(() => {});
-    }
+    for (const file of [overlayPath, ...leftovers]) await fs.unlink(file).catch(() => {});
   }
   if (pivotFailures.length > 0) {
     // Surface the problem instead of silently leaving the VM on a temp overlay.
     throw new Error(
       `Backup file was created, but the live disk could not be pivoted back to its base for: ${pivotFailures.join("; ")}. ` +
-      `The temporary overlay was kept so the VM stays bootable; commit it manually with: virsh blockcommit ${name} <disk> --active --pivot`,
+      `The temporary overlay was kept so the VM stays bootable; the next live backup merges it back.`,
     );
   }
 }
 
-async function backupVm(p: Record<string, unknown>, emit?: ProgressEmitter) {
+/** A file name given by the caller, never a path. */
+function validateFilename(value: unknown): string {
+  if (typeof value !== "string" || !value || value.length > 250 || value !== path.basename(value) || /^[.-]/.test(value) || /[\u0000-\u001f]/.test(value)) {
+    throw new Error("Invalid file name");
+  }
+  return value;
+}
+
+async function backupVm(p: Record<string, unknown>, op: GuestOp, emit?: ProgressEmitter) {
   const name = p.name as string;
-  const storagePool = p.storagePool as string;
+  const storagePool = validatePath(p.storagePool as string, "storagePool");
+  const requestedName = p.filename ? validateFilename(p.filename) : undefined;
   const format = (p.format as string) ?? "qcow2";
   const compress = (p.compress as boolean | undefined) ?? true;
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -3110,18 +3326,20 @@ async function backupVm(p: Record<string, unknown>, emit?: ProgressEmitter) {
   const isArchiveFormat = format !== "qcow2";
   const level = typeof p.compressionLevel === "number" ? (p.compressionLevel as number) : undefined;
   const archiveCompressor = isArchiveFormat
-    ? (p.filename ? await resolveCompressorForFilename(p.filename as string, level) : await resolveCompressor(level))
+    ? (requestedName ? await resolveCompressorForFilename(requestedName, level) : await resolveCompressor(level))
     : null;
   const archiveExt = archiveCompressor?.ext ?? "tar.gz";
   // Reconcile a caller-supplied archive name to the actual compressor extension
   // (zstd may have fallen back to gzip), so contents and name always agree.
-  const filename = p.filename
-    ? (isArchiveFormat ? retargetArchiveExt(p.filename as string, archiveExt) : (p.filename as string))
+  const filename = requestedName
+    ? (isArchiveFormat ? retargetArchiveExt(requestedName, archiveExt) : requestedName)
     : `${name}-${timestamp}.${format === "qcow2" ? "qcow2" : archiveExt}`;
-  const destPath = path.join(storagePool, "backups", filename);
+  const backupsDir = path.join(storagePool, "backups");
+  const destPath = path.join(backupsDir, filename);
 
-  await fs.mkdir(path.join(storagePool, "backups"), { recursive: true });
+  await fs.mkdir(backupsDir, { recursive: true });
   const state = await getDomainState(name);
+  if (state === "unknown") throw new Error(`Unable to read the state of VM '${name}'`);
   const xml = await virsh("dumpxml", name);
 
   // Collect ALL writable disks (not just the primary)
@@ -3133,55 +3351,98 @@ async function backupVm(p: Record<string, unknown>, emit?: ProgressEmitter) {
 
   const liveBackup = state === "running" || state === "paused";
 
-  // For live backup: create external snapshots for ALL writable disks atomically
-  const overlays = liveBackup ? await freezeVmDisks(name, writableDisks, timestamp) : [];
+  const saved = format === "qcow2" ? [primaryDisk] : writableDisks;
+  const warnings = writableDisks.length > saved.length
+    ? [`The qcow2 format holds one disk: ${writableDisks.slice(1).map((d) => d.device).join(", ")} not included. Use the archive format to save them all.`]
+    : [];
+  // An archive member must be self-contained: a disk with a backing file
+  // (snapshot overlay, disposable VM) is flattened first, or the archive could
+  // never be restored.
+  const chained = new Set<string>();
+  let sourceBytes = 0;
+  for (const disk of saved) {
+    sourceBytes += await qcow2CopySize(disk);
+    if (format !== "qcow2" && backingFileOf(await diskImageInfo(disk), disk.source)) chained.add(disk.source);
+  }
+  // A compressed copy has no known size: only refuse the hopeless case.
+  await assertFreeSpace(backupsDir, format === "qcow2" && !compress ? sourceBytes : sourceBytes * 0.1, `the backup of VM '${name}'`);
+  // Never write over an existing backup; a failed one is removed below.
+  await reserveNewDiskPath(destPath);
+  await fs.chmod(destPath, 0o644);
 
+  let complete = false;
+  let stagingDir: string | undefined;
   try {
-    if (format === "qcow2") {
-      // qcow2 is a single-file format: back up primary disk only. `-p` streams a
-      // REAL progress percentage. Prefer zstd compression inside the qcow2;
-      // fall back to plain `-c` (zlib) on older qemu-img that lacks zstd.
-      const base = ["convert", "-p", "-O", "qcow2"];
-      const src = primaryDisk.source!;
-      if (compress) {
-        try {
-          await qemuImgWithProgress([...base, "-c", "-o", "compression_type=zstd", src, destPath], emit);
-        } catch {
-          await fs.unlink(destPath).catch(() => {});
-          await qemuImgWithProgress([...base, "-c", src, destPath], emit);
+    // For live backup: create external snapshots for ALL writable disks atomically
+    const overlays = liveBackup ? await freezeVmDisks(name, writableDisks, timestamp) : [];
+    // The images are frozen: the guest may be stopped and started meanwhile.
+    op.allowStart = liveBackup;
+    try {
+      if (format === "qcow2") {
+        // qcow2 is a single-file format: back up primary disk only. `-p` streams a
+        // REAL progress percentage. Prefer zstd compression inside the qcow2;
+        // fall back to plain `-c` (zlib) on older qemu-img that lacks zstd.
+        const base = ["convert", "-p", "-f", primaryDisk.format, "-O", "qcow2"];
+        const src = primaryDisk.source;
+        if (compress) {
+          try {
+            await qemuImgWithProgress([...base, "-c", "-o", "compression_type=zstd", src, destPath], emit);
+          } catch (error) {
+            if (!/compression.type|zstd/i.test((error as Error).message)) throw error;
+            await qemuImgWithProgress([...base, "-c", src, destPath], emit);
+          }
+        } else {
+          await qemuImgWithProgress([...base, src, destPath], emit);
         }
       } else {
-        await qemuImgWithProgress([...base, src, destPath], emit);
-      }
-    } else {
-      // archive format: include ALL writable disk files + VM XML definition,
-      // compressed with the best available compressor (zstd preferred), with a
-      // real progress percentage via pv.
-      const xmlPath = runnerTmpFile(`${name}-${timestamp}.xml`);
-      await fs.writeFile(xmlPath, xml, { mode: 0o600 });
-      try {
-        const diskPaths = writableDisks.map((d) => d.source!);
-        let totalBytes = 0;
-        for (const dp of diskPaths) {
-          totalBytes += await fs.stat(dp).then((s) => s.size).catch(() => 0);
+        // archive format: include ALL writable disk files + VM XML definition,
+        // compressed with the best available compressor (zstd preferred), with a
+        // real progress percentage via pv.
+        const xmlPath = runnerTmpFile(`${name}-${timestamp}.xml`);
+        await fs.writeFile(xmlPath, xml, { mode: 0o600 });
+        try {
+          const diskPaths: string[] = [];
+          for (const [i, disk] of writableDisks.entries()) {
+            if (!chained.has(disk.source)) {
+              diskPaths.push(disk.source);
+              continue;
+            }
+            stagingDir ??= await fs.mkdtemp(path.join(backupsDir, ".auxinux-vm-backup-"));
+            await assertFreeSpace(backupsDir, await qcow2CopySize(disk), `a flat copy of disk ${disk.device}`);
+            // Same base name: the restore finds each disk by the name in the XML.
+            const flat = path.join(stagingDir, String(i), path.basename(disk.source));
+            await fs.mkdir(path.dirname(flat));
+            emit?.({ message: `Flattening disk ${disk.device}` });
+            await qemuImgWithProgress(["convert", "-f", disk.format, "-O", "qcow2", disk.source, flat]);
+            diskPaths.push(flat);
+          }
+          let totalBytes = 0;
+          for (const dp of diskPaths) {
+            totalBytes += await fs.stat(dp).then((s) => s.size).catch(() => 0);
+          }
+          await runTarPipeline({
+            tarArgs: ["-cf", "-", "--", ...diskPaths, xmlPath],
+            compressor: archiveCompressor!,
+            destPath,
+            totalBytes: totalBytes > 0 ? totalBytes : undefined,
+            emit,
+          });
+        } finally {
+          await fs.unlink(xmlPath).catch(() => {});
         }
-        await runTarPipeline({
-          tarArgs: ["-cf", "-", ...diskPaths, xmlPath],
-          compressor: archiveCompressor!,
-          destPath,
-          totalBytes: totalBytes > 0 ? totalBytes : undefined,
-          emit,
-        });
-      } finally {
-        await fs.unlink(xmlPath).catch(() => {});
       }
+      complete = true;
+    } finally {
+      if (stagingDir) await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      // A failed merge after a good copy keeps the copy (and says so).
+      if (overlays.length > 0) await thawVmDisks(name, overlays);
     }
   } finally {
-    await thawVmDisks(name, overlays);
+    if (!complete) await fs.unlink(destPath).catch(() => {});
   }
 
   const stat = await fs.stat(destPath);
-  return { ok: true, filename, sizeBytes: stat.size, destPath };
+  return { ok: true, filename, sizeBytes: stat.size, destPath, ...(warnings.length > 0 ? { warnings } : {}) };
 }
 
 /**
@@ -3199,7 +3460,6 @@ async function renameVm(name: string, newName: string) {
   if (state === "running" || state === "paused") {
     throw Object.assign(new Error("VM must be stopped before rename"), { code: "RUNNING" });
   }
-  await removeRdpGateway(name).catch(() => {});
   try {
     await virsh("domrename", name, newName);
   } catch (err) {
@@ -3208,6 +3468,8 @@ async function renameVm(name: string, newName: string) {
   if (!(await domainExists(newName))) {
     throw Object.assign(new Error("Rename did not take effect"), { code: "RENAME_FAILED" });
   }
+  await removeRdpGateway(name).catch(() => {});
+  vmCpuSamples.delete(name);
   return { ok: true, name: newName };
 }
 
@@ -3253,7 +3515,8 @@ async function repairVmDisk(p: Record<string, unknown>) {
     throw new Error("La VM est en cours d'exécution — arrête-la d'abord avant de réparer le disque.");
   }
 
-  const xml = await virsh("dumpxml", name);
+  // With the console passwords: this XML is defined again below.
+  const xml = await dumpDomainXmlForDefine(name, true);
   const disks = parseDiskBlocks(xml).filter(
     (d) => d.deviceType === "disk" && !d.readonly && d.source,
   );
@@ -3274,7 +3537,7 @@ async function repairVmDisk(p: Record<string, unknown>) {
       tried.push(candidate);
       if (await fileExists(candidate)) {
         try {
-          await execFileAsync("qemu-img", ["check", candidate]); // validates backing chain too
+          await execFileAsync("qemu-img", ["check", "-f", disk.format, candidate]); // validates backing chain too
           resolved = candidate;
           break;
         } catch {
@@ -3292,7 +3555,7 @@ async function repairVmDisk(p: Record<string, unknown>) {
     }
 
     // Replace the missing source path with the resolved one in the XML.
-    newXml = newXml.split(source).join(resolved);
+    newXml = replaceDiskSource(newXml, disk.device, resolved);
     repairs.push({ device: disk.device, from: source, to: resolved });
   }
 
@@ -3347,21 +3610,18 @@ async function restoreVmBackup(p: Record<string, unknown>) {
   const uefi = (p.uefi as boolean | undefined) ?? false;
   await ensureVmBridgeReady(bridge);
 
-  try {
-    await virsh("dominfo", name);
-    throw new Error(`VM ${name} already exists`);
-  } catch (error) {
-    if (!(error instanceof Error) || !/failed to get domain/i.test(error.message)) {
-      throw error;
-    }
-  }
+  if (await domainExists(name)) throw new Error(`VM ${name} already exists`);
 
   await ensureLibvirtStorageDir(storagePool);
+  // The archive is unpacked in the pool, then converted: at least its own size.
+  await assertFreeSpace(storagePool, (await fs.stat(sourcePath)).size, `the restore of VM '${name}'`);
   const diskPath = path.join(storagePool, `${name}.qcow2`);
   // B2: never convert over an existing file (another VM's disk, a disk kept
   // when its VM was deleted...). Reserved atomically, removed on failure.
   await reserveNewDiskPath(diskPath);
   let restored = false;
+  const extraDisks: string[] = [];
+  const warnings: string[] = [];
   // Extract inside the destination pool (same filesystem as the final disk),
   // NOT /tmp: /tmp is commonly a small tmpfs and full VM disk images don't fit
   // there, aborting the restore with "No space left on device".
@@ -3385,24 +3645,40 @@ async function restoreVmBackup(p: Record<string, unknown>) {
 
       let extractedDisk = diskCandidates[0];
       if (xmlFiles[0]) {
-        const originalXml = await fs.readFile(xmlFiles[0], "utf8");
-        const originalPrimary = parseDiskBlocks(originalXml).find((disk) => disk.deviceType === "disk" && !disk.readonly);
-        if (originalPrimary?.source) {
-          const sameBasename = diskCandidates.find((candidate) => path.basename(candidate) === path.basename(originalPrimary.source));
-          if (sameBasename) extractedDisk = sameBasename;
+        // Canonical form first: the edits below only know libvirt's own layout.
+        const originalXml = canonicalizeXml(await fs.readFile(xmlFiles[0], "utf8"));
+        const originalDisks = parseDiskBlocks(originalXml).filter((disk) => disk.deviceType === "disk" && !disk.readonly && disk.source);
+        const originalPrimary = originalDisks[0];
+        const unused = new Set(diskCandidates);
+        /** The archive member of a disk: its original path, else the same file name. */
+        const memberOf = (source: string) => {
+          const exact = path.join(tempDir, source);
+          const found = unused.has(exact) ? exact : [...unused].find((candidate) => path.basename(candidate) === path.basename(source));
+          if (found) unused.delete(found);
+          return found;
+        };
+        if (originalPrimary) extractedDisk = memberOf(originalPrimary.source) ?? extractedDisk;
+        unused.delete(extractedDisk);
+        await importExtractedImage(extractedDisk, tempDir, diskPath);
+
+        // The other disks of the VM: dropping them silently lost their data.
+        const extraSources: Array<{ device: string; to: string }> = [];
+        for (const disk of originalDisks.slice(1)) {
+          const member = memberOf(disk.source);
+          if (!member) {
+            warnings.push(`Disk ${disk.device} is not in this backup: the VM is restored without it.`);
+            continue;
+          }
+          const target = path.join(storagePool, `${name}-${validateDiskDevice(disk.device)}.qcow2`);
+          await reserveNewDiskPath(target);
+          extraDisks.push(target);
+          await importExtractedImage(member, tempDir, target);
+          extraSources.push({ device: disk.device, to: target });
         }
-        // H2: no backing file / data file / symlink out of the archive.
-        await assertSafeExtractedImage(extractedDisk, tempDir);
-        await execFileAsync("qemu-img", ["convert", "-O", "qcow2", extractedDisk, diskPath]);
-        await ensureLibvirtDiskAccess(diskPath);
         xmlToDefine = stripDomainIdentity(originalXml)
           .replace(/<name>[\s\S]*?<\/name>/i, `<name>${name}</name>`);
-        if (originalPrimary?.source) {
-          xmlToDefine = xmlToDefine.replace(
-            new RegExp(`(<source\\s+file=['"])${escapeRegExp(originalPrimary.source)}(['"][^>]*>)`, "i"),
-            `$1${diskPath}$2`
-          );
-        }
+        if (originalPrimary) xmlToDefine = replaceDiskSource(xmlToDefine, originalPrimary.device, diskPath, "qcow2");
+        for (const { device, to } of extraSources) xmlToDefine = replaceDiskSource(xmlToDefine, device, to, "qcow2");
         xmlToDefine = updateInterfaceBridge(xmlToDefine, bridge, mac);
         xmlToDefine = ensurePerformanceDefaults(ensureGuestAgentChannel(ensureVideoModel(ensureSerialConsole(xmlToDefine), videoModel), qemuAgentEnabled));
         xmlToDefine = applyBootOrder(xmlToDefine, bootDevice);
@@ -3417,13 +3693,11 @@ async function restoreVmBackup(p: Record<string, unknown>) {
           xmlToDefine = replaceXmlTag(xmlToDefine, "currentMemory", String(p.memoryMb), ` unit="MiB"`);
         }
       } else {
-        await assertSafeExtractedImage(extractedDisk, tempDir);
-        await execFileAsync("qemu-img", ["convert", "-O", "qcow2", extractedDisk, diskPath]);
-        await ensureLibvirtDiskAccess(diskPath);
+        await importExtractedImage(extractedDisk, tempDir, diskPath);
       }
     } else {
-      await assertSafeDiskImage(sourcePath, "convert");
-      await execFileAsync("qemu-img", ["convert", "-O", "qcow2", sourcePath, diskPath]);
+      const format = await assertSafeDiskImage(sourcePath, "convert");
+      await execFileAsync("qemu-img", ["convert", "-f", format, "-O", "qcow2", sourcePath, diskPath]);
       await ensureLibvirtDiskAccess(diskPath);
     }
 
@@ -3446,7 +3720,7 @@ async function restoreVmBackup(p: Record<string, unknown>) {
     } else {
       // H2: the archive's XML is untrusted — strip host paths, passthrough,
       // scripts, custom emulator/firmware, qemu:commandline...
-      xmlToDefine = ensureSerialConsole(sanitizeRestoredDomainXml(xmlToDefine, diskPath));
+      xmlToDefine = ensureSerialConsole(sanitizeRestoredDomainXml(xmlToDefine, diskPath, extraDisks));
     }
 
     const xmlPath = path.join(tempDir, `${name}.xml`);
@@ -3456,11 +3730,18 @@ async function restoreVmBackup(p: Record<string, unknown>) {
     if (autostart) {
       await virsh("autostart", name);
     }
-    return { ok: true, name, diskPath };
+    return { ok: true, name, diskPath, ...(warnings.length > 0 ? { warnings } : {}) };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    if (!restored) await fs.unlink(diskPath).catch(() => {});
+    if (!restored) for (const file of [diskPath, ...extraDisks]) await fs.unlink(file).catch(() => {});
   }
+}
+
+/** H2: convert one archive member (no backing file, data file or symlink out of the archive) into `target`. */
+async function importExtractedImage(member: string, extractDir: string, target: string): Promise<void> {
+  const format = await assertSafeExtractedImage(member, extractDir);
+  await execFileAsync("qemu-img", ["convert", "-f", format, "-O", "qcow2", member, target]);
+  await ensureLibvirtDiskAccess(target);
 }
 
 // ── Proxmox Backup Server restore ─────────────────────────────────────────────
@@ -3531,6 +3812,9 @@ async function restoreVmFromPbs(p: Record<string, unknown>, emit?: ProgressEmitt
   }
 
   const created: string[] = [];
+  // The largest disk is staged as a raw image beside its converted copy; both
+  // are sparse, so only refuse when even the largest one cannot fit.
+  await assertFreeSpace(storagePool, Math.max(...disks.map((d) => d.sizeBytes ?? 0)) * 0.1, `the restore of VM '${name}'`);
   // Raw images are staged inside the destination pool, never /tmp (tmpfs).
   const tempDir = await fs.mkdtemp(path.join(storagePool, ".auxinux-pbs-restore-"));
   const totalBytes = disks.reduce((sum, d) => sum + (d.sizeBytes ?? 0), 0);
@@ -3549,6 +3833,7 @@ async function restoreVmFromPbs(p: Record<string, unknown>, emit?: ProgressEmitt
         },
       });
       emit?.({ message: `Converting disk ${d.key} to qcow2` });
+      await reserveNewDiskPath(diskPaths[d.key]);
       created.push(diskPaths[d.key]);
       await execFileAsync("qemu-img", ["convert", "-f", "raw", "-O", "qcow2", rawPath, diskPaths[d.key]]);
       await fs.rm(rawPath, { force: true });
@@ -3572,6 +3857,8 @@ async function restoreVmFromPbs(p: Record<string, unknown>, emit?: ProgressEmitt
           await fs.truncate(efiRaw, templateSize);
           await fs.mkdir(LIBVIRT_NVRAM_DIR, { recursive: true });
           nvramPath = path.join(LIBVIRT_NVRAM_DIR, `${name}_VARS.fd`);
+          // Left by a renamed VM that still uses it: not ours to overwrite.
+          if (await pathExists(nvramPath)) nvramPath = path.join(LIBVIRT_NVRAM_DIR, `${name}-${randomBytes(4).toString("hex")}_VARS.fd`);
           await fs.copyFile(efiRaw, nvramPath);
           created.push(nvramPath);
         } catch (error) {
@@ -3635,15 +3922,16 @@ interface ExposedDisk {
  * backing chain); if FUSE is unavailable we fall back to a temporary raw copy
  * next to the image.
  */
-async function exposeDiskAsRaw(source: string, workDir: string, key: string, emit?: ProgressEmitter): Promise<ExposedDisk> {
-  const info = JSON.parse((await execFileAsync("qemu-img", ["info", "-U", "--output=json", source])).stdout) as { format: string };
-  if (info.format === "raw") return { path: source, cleanup: async () => {} };
+async function exposeDiskAsRaw(disk: { source: string; format: string }, workDir: string, key: string, emit?: ProgressEmitter): Promise<ExposedDisk> {
+  // The declared format, never a probe (see diskImageInfo).
+  const { source, format } = disk;
+  if (format === "raw") return { path: source, cleanup: async () => {} };
 
   const target = path.join(workDir, `${key}.raw`);
   await fs.writeFile(target, "", { mode: 0o600 });
   const pidFile = path.join(workDir, `${key}.pid`);
   const blockdev = JSON.stringify({
-    driver: info.format,
+    driver: format,
     "node-name": "src",
     "read-only": true,
     "force-share": true,
@@ -3674,7 +3962,7 @@ async function exposeDiskAsRaw(source: string, workDir: string, key: string, emi
   } catch (error) {
     console.warn(`[pbs-backup] FUSE export unavailable for ${source} (${(error as Error).message}); using a temporary raw copy`);
     emit?.({ message: `Preparing a temporary raw copy of ${key}` });
-    await execFileAsync("qemu-img", ["convert", "-U", "-O", "raw", source, target]);
+    await execFileAsync("qemu-img", ["convert", "-U", "-f", format, "-O", "raw", source, target]);
     return { path: target, cleanup: () => fs.rm(target, { force: true }) };
   }
 }
@@ -3684,7 +3972,7 @@ async function exposeDiskAsRaw(source: string, workDir: string, key: string, emi
  * frozen the same way as a local live backup (temporary overlays, pivoted back
  * afterwards), so the uploaded images are consistent.
  */
-async function backupVmToPbs(p: Record<string, unknown>, emit?: ProgressEmitter) {
+async function backupVmToPbs(p: Record<string, unknown>, op: GuestOp, emit?: ProgressEmitter) {
   const conn = validatePbsConnection(p.connection);
   const name = validateVmName(String(p.name ?? ""));
   const keep = (p.keep ?? {}) as PruneKeep;
@@ -3692,9 +3980,10 @@ async function backupVmToPbs(p: Record<string, unknown>, emit?: ProgressEmitter)
   const xml = await virsh("dumpxml", name);
   const info = parseLibvirtForPve(xml);
   if (info.disks.length === 0) throw new Error("No writable disk found for VM");
+  const vmDisks = new Map(parseDiskBlocks(xml).filter((d) => d.deviceType === "disk" && !d.readonly && d.source).map((d) => [d.source, d]));
+  const declaredFormat = (source: string) => vmDisks.get(source)?.format ?? "qcow2";
   for (const disk of info.disks) {
-    const meta = JSON.parse((await execFileAsync("qemu-img", ["info", "-U", "--output=json", disk.source])).stdout) as { "virtual-size": number };
-    disk.sizeBytes = meta["virtual-size"];
+    disk.sizeBytes = Number((await diskImageInfo({ source: disk.source, format: declaredFormat(disk.source) }))["virtual-size"] ?? 0);
   }
   const nvramSize = info.nvramPath ? await fs.stat(info.nvramPath).then((st) => st.size, () => undefined) : undefined;
   const autostart = /Autostart:\s+enable/i.test(await virsh("dominfo", name).catch(() => ""));
@@ -3704,8 +3993,9 @@ async function backupVmToPbs(p: Record<string, unknown>, emit?: ProgressEmitter)
   if (info.tpm) warnings.push("TPM contents are not backed up (Proxmox format): a restored VM gets a fresh TPM.");
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const live = ["running", "paused"].includes(await getDomainState(name));
-  const devices = new Map(parseDiskBlocks(xml).filter((d) => d.deviceType === "disk" && !d.readonly && d.source).map((d) => [d.source, d.device]));
+  const state = await getDomainState(name);
+  if (state === "unknown") throw new Error(`Unable to read the state of VM '${name}'`);
+  const live = state === "running" || state === "paused";
   // Work files stay on the VM's pool (temporary raw fallback can be large).
   const workDir = await fs.mkdtemp(path.join(path.dirname(info.disks[0].source), ".auxinux-pbs-backup-"));
   const exposed: ExposedDisk[] = [];
@@ -3714,13 +4004,14 @@ async function backupVmToPbs(p: Record<string, unknown>, emit?: ProgressEmitter)
   try {
     if (live) {
       emit?.({ percent: 3, message: "Freezing disks (live backup)" });
-      overlays = await freezeVmDisks(name, info.disks.map((d) => ({ device: devices.get(d.source) ?? "", source: d.source })).filter((d) => d.device), timestamp);
+      overlays = await freezeVmDisks(name, info.disks.map((d) => ({ device: vmDisks.get(d.source)?.device ?? "", source: d.source })).filter((d) => d.device), timestamp);
+      op.allowStart = true;
     }
     const confPath = path.join(workDir, "qemu-server.conf");
     await fs.writeFile(confPath, plan.conf, { mode: 0o600 });
     const specs = [`qemu-server.conf:${confPath}`];
     for (const d of plan.disks) {
-      const e = await exposeDiskAsRaw(info.disks[d.index].source, workDir, d.key, emit);
+      const e = await exposeDiskAsRaw({ source: info.disks[d.index].source, format: declaredFormat(info.disks[d.index].source) }, workDir, d.key, emit);
       exposed.push(e);
       specs.push(`${d.archive}:${e.path}`);
     }
@@ -3776,38 +4067,37 @@ async function assertSafeArchive(archivePath: string): Promise<void> {
 }
 
 async function createVmFromTemplate(p: Record<string, unknown>) {
-  const archivePath = p.archivePath as string;
-  const storagePool = p.storagePool as string;
-  const name = p.name as string;
-  const bridge = (p.bridge as string | undefined) ?? "virbr0";
-  const mac = (p.mac as string | undefined)?.trim() || undefined;
-  const arch = (p.arch as string | undefined) ?? "x86_64";
-  const machine = (p.machine as string | undefined) ?? "q35";
+  if (!p.archivePath || !p.storagePool || !p.name) {
+    throw new Error("archivePath, storagePool and name are required");
+  }
+  // All of these end up in the domain XML or in a path.
+  const archivePath = validatePath(p.archivePath as string, "archivePath");
+  const storagePool = validatePath(p.storagePool as string, "storagePool");
+  const name = validateVmName(p.name as string);
+  const bridge = validateBridge(((p.bridge as string | undefined) ?? "virbr0").trim());
+  const macRaw = (p.mac as string | undefined)?.trim();
+  const mac = macRaw ? validateMac(macRaw) : undefined;
+  const arch = validateArch((p.arch as string | undefined) ?? "x86_64");
+  const machine = validateMachine((p.machine as string | undefined) ?? "q35");
   const uefi = (p.uefi as boolean | undefined) ?? false;
   const videoModel = ((p.videoModel as string | undefined) ?? "virtio") as "vga" | "virtio" | "qxl";
+  if (!["vga", "virtio", "qxl"].includes(videoModel)) throw new Error("Invalid video model");
   const qemuAgentEnabled = (p.qemuAgentEnabled as boolean | undefined) ?? true;
   const autostart = (p.autostart as boolean | undefined) ?? false;
   const expectedDisk = (p.expectedDisk as string | undefined) || undefined;
 
-  if (!archivePath || !storagePool || !name) {
-    throw new Error("archivePath, storagePool and name are required");
-  }
-
   // Refuse to clobber an existing domain.
-  try {
-    await virsh("dominfo", name);
-    throw new Error(`VM ${name} already exists`);
-  } catch (error) {
-    if (!(error instanceof Error) || !/failed to get domain/i.test(error.message)) throw error;
-  }
+  if (await domainExists(name)) throw new Error(`VM ${name} already exists`);
 
   await assertSafeArchive(archivePath);
 
   await ensureLibvirtStorageDir(storagePool);
+  await assertFreeSpace(storagePool, (await fs.stat(archivePath)).size, `the template of VM '${name}'`);
   const diskPath = path.join(storagePool, `${name}.qcow2`);
   // B2: refuse to overwrite (and, on failure, to delete) an existing file.
   await reserveNewDiskPath(diskPath);
-  const tempDir = await fs.mkdtemp("/tmp/auxinux-vm-template-").catch(async (err) => {
+  // In the pool, not /tmp: a whole disk image does not fit in a tmpfs.
+  const tempDir = await fs.mkdtemp(path.join(storagePool, ".auxinux-vm-template-")).catch(async (err) => {
     await fs.unlink(diskPath).catch(() => {});
     throw err;
   });
@@ -3828,6 +4118,8 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
       if (p.vcpus === undefined && cfg.cpu) vcpus = cfg.cpu;
       if (p.memoryMb === undefined && cfg.ram) memoryMb = cfg.ram;
     }
+    vcpus = validatePositiveInt(vcpus, "vcpus", 1, 512);
+    memoryMb = validatePositiveInt(memoryMb, "memoryMb", 64, 4 * 1024 * 1024);
 
     // Locate the disk image. Prefer the name declared by the template metadata.
     const diskCandidates = await findFilesRecursive(tempDir, (fp) => /\.(qcow2|img|raw|vmdk)$/i.test(fp));
@@ -3839,12 +4131,14 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
     }
 
     // H2: no backing file / data file / symlink out of the archive.
-    await assertSafeExtractedImage(sourceDisk, tempDir);
-    // Validate the disk (also checks the qcow2 backing chain) before importing.
-    await execFileAsync("qemu-img", ["check", sourceDisk]).catch((err) => {
-      throw new Error(`Template disk failed integrity check: ${err instanceof Error ? err.message : String(err)}`);
-    });
-    await execFileAsync("qemu-img", ["convert", "-O", "qcow2", sourceDisk, diskPath]);
+    const format = await assertSafeExtractedImage(sourceDisk, tempDir);
+    // Validate the disk before importing (raw images have nothing to check).
+    if (format !== "raw") {
+      await execFileAsync("qemu-img", ["check", "-f", format, sourceDisk]).catch((err) => {
+        throw new Error(`Template disk failed integrity check: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+    await execFileAsync("qemu-img", ["convert", "-f", format, "-O", "qcow2", sourceDisk, diskPath]);
     await ensureLibvirtDiskAccess(diskPath);
 
     await ensureVmBridgeReady(bridge);
@@ -3877,6 +4171,17 @@ async function createVmFromTemplate(p: Record<string, unknown>) {
 }
 
 async function cloneVm(name: string, newName: string) {
+  validateVmName(newName);
+  if (await domainExists(newName)) throw new Error(`VM ${newName} already exists`);
+  if (!["stopped", "paused"].includes(await getDomainState(name))) throw new Error(`Stop VM '${name}' before cloning it`);
+  const sizes = new Map<string, number>();
+  for (const disk of parseDiskBlocks(await virsh("dumpxml", name))) {
+    if (disk.deviceType !== "disk" || disk.readonly || !disk.source) continue;
+    const dir = path.dirname(disk.source);
+    const used = await fs.stat(disk.source).then((st) => Math.min(st.size, st.blocks * 512), () => 0);
+    sizes.set(dir, (sizes.get(dir) ?? 0) + used);
+  }
+  for (const [dir, bytes] of sizes) await assertFreeSpace(dir, bytes, `the clone of VM '${name}'`);
   await execFileAsync("virt-clone", ["--original", name, "--name", newName, "--auto-clone"]);
   return { ok: true, newName };
 }
@@ -3888,6 +4193,9 @@ async function exportVmAsTemplate(
   outputDir: string,
   emit?: ProgressEmitter,
 ): Promise<{ ok: boolean; filename: string; jsonFilename: string; sizeBytes: number }> {
+  validatePath(outputDir, "outputDir");
+  if (typeof templateName !== "string" || !templateName.trim()) throw new Error("Invalid template name");
+  if ((await getDomainState(vmName)) !== "stopped") throw new Error(`Stop VM '${vmName}' before exporting it as a template`);
   await fs.mkdir(outputDir, { recursive: true });
 
   const xml = await virsh("dumpxml", vmName);
@@ -3906,20 +4214,24 @@ async function exportVmAsTemplate(
   const qcow2Name = `${safeName}.qcow2`;
   const jsonName = `${safeName}.json`;
   const archiveName = `${safeName}.tar.gz`;
+  await assertFreeSpace(outputDir, await qcow2CopySize(primaryDisk), `the template '${safeName}'`);
   const tmpDir = path.join(outputDir, `.tmp-export-${safeName}-${Date.now()}`);
   await fs.mkdir(tmpDir, { recursive: true });
 
   try {
     const tmpQcow2 = path.join(tmpDir, qcow2Name);
     emit?.({ percent: 5, message: "Converting disk to flat qcow2" });
-    await qemuImgWithProgress(["convert", "-p", "-O", "qcow2", primaryDisk.source, tmpQcow2], emit);
+    await qemuImgWithProgress(["convert", "-p", "-f", primaryDisk.format, "-O", "qcow2", primaryDisk.source, tmpQcow2], emit);
 
     const sidecar = { Name: templateName, Desc: description, CPU: vcpus, RAM: ramMb, DISK: diskGb, ARCH: arch };
     await fs.writeFile(path.join(tmpDir, jsonName), JSON.stringify(sidecar, null, 2));
 
     emit?.({ percent: 95, message: "Creating archive" });
     const archivePath = path.join(outputDir, archiveName);
-    await execFileAsync("tar", ["-czf", archivePath, "-C", tmpDir, qcow2Name, jsonName]);
+    // Built aside: a failed export must not damage a previous one of the same name.
+    const tmpArchive = path.join(tmpDir, "archive.partial");
+    await execFileAsync("tar", ["-czf", tmpArchive, "-C", tmpDir, "--", qcow2Name, jsonName]);
+    await fs.rename(tmpArchive, archivePath);
 
     const stat = await fs.stat(archivePath);
     emit?.({ percent: 100, message: "Export complete" });
@@ -3941,6 +4253,7 @@ async function listBridges() {
 }
 
 async function listMachineTypes(arch = "x86_64") {
+  validateArch(arch);
   try {
     const { stdout } = await execFileAsync(`qemu-system-${arch}`, ["-machine", "help"]);
     const types = stdout.split("\n").slice(1, 20).map((l) => l.split(/\s+/)[0]).filter(Boolean);
@@ -3967,11 +4280,12 @@ async function listIsos() {
 }
 
 async function deleteIso(filename: string) {
-  const safeName = path.basename(filename);
-  const fullPath = path.join(ISOS_DIR, safeName);
-  const realPath = await fs.realpath(fullPath).catch(() => null);
-  if (!realPath || !realPath.startsWith(ISOS_DIR)) throw new Error("Invalid path");
-  await fs.unlink(realPath);
+  const fullPath = path.join(ISOS_DIR, validateFilename(filename));
+  const st = await fs.lstat(fullPath).catch(() => null);
+  if (!st || st.isDirectory()) throw new Error("Invalid path");
+  // A VM whose CD-ROM file is missing refuses to start.
+  await assertDiskNotInUse(fullPath);
+  await fs.unlink(fullPath);
   return { ok: true };
 }
 
@@ -3999,12 +4313,14 @@ async function baseVarsFile(id: string): Promise<string | undefined> {
 /** Disposable VMs per base id, from the domains' Virtua metadata. */
 async function disposableUsage(): Promise<Map<string, string[]>> {
   const usage = new Map<string, string[]>();
-  const names = (await virsh("list", "--all", "--name")).trim().split("\n").filter(Boolean);
-  await Promise.all(names.map(async (name) => {
-    const xml = await virsh("dumpxml", name, "--inactive").catch(() => "");
-    const baseId = readVirtuaMetadata(xml).disposable?.baseId;
+  const names = await listDomainNames();
+  const definitions = await virshBatch(names.map((name) => ["dumpxml", name, "--inactive"]));
+  for (const [i, name] of names.entries()) {
+    // An unreadable VM may well be a disposable one: deleting its base kills it.
+    if (!definitions[i] && await domainExists(name)) throw new Error(`Unable to read the definition of VM '${name}'`);
+    const baseId = readVirtuaMetadata(definitions[i]).disposable?.baseId;
     if (baseId) usage.set(baseId, [...(usage.get(baseId) ?? []), name]);
-  }));
+  }
   return usage;
 }
 
@@ -4073,7 +4389,9 @@ async function createBaseFromVm(p: Record<string, unknown>, emit?: ProgressEmitt
   try {
     emit?.({ percent: 2, message: "Copying the system disk (flattened)" });
     // convert flattens any backing chain/snapshot overlay and drops unused clusters.
-    await qemuImgWithProgress(["convert", "-p", "-O", "qcow2", disk.source, path.join(partial, VMTMP_DISK)], emit);
+    const format = parseDiskBlocks(xml).find((entry) => entry.source === disk.source)?.format ?? "qcow2";
+    await assertFreeSpace(partial, await qcow2CopySize({ source: disk.source, format }), "the base disk");
+    await qemuImgWithProgress(["convert", "-p", "-f", format, "-O", "qcow2", disk.source, path.join(partial, VMTMP_DISK)], emit);
     const nvram = domainNvramPath(xml) ?? (/<loader\b/i.test(xml) ? path.join(NVRAM_DIR, `${name}_VARS.fd`) : undefined);
     if (nvram && await pathExists(nvram)) await fs.copyFile(nvram, path.join(partial, "disk.vars.fd"));
     const virtualSize = Number((await qemuImgInfo(path.join(partial, VMTMP_DISK)))["virtual-size"] ?? 0);
@@ -4121,6 +4439,7 @@ async function importBaseArchive(archiveRaw: string, emit?: ProgressEmitter) {
   const { stdout } = await execFileAsync("tar", ["-tvf", archivePath], { maxBuffer: 4 * 1024 * 1024 });
   const members = selectVmtmpMembers(parseTarListing(stdout));
   await fs.mkdir(BASES_DIR, { recursive: true });
+  await assertFreeSpace(BASES_DIR, (await fs.stat(archivePath)).size, "the imported base");
   const staging = path.join(BASES_DIR, `.import-${Date.now()}-${randomBytes(4).toString("hex")}`);
   await fs.mkdir(staging, { recursive: true });
   try {
@@ -4139,7 +4458,11 @@ async function importBaseArchive(archiveRaw: string, emit?: ProgressEmitter) {
         throw new Error("The .vmtmp disk is corrupted (checksum mismatch)");
       }
     }
-    assertStandaloneQcow2(await qemuImgInfo(disk));
+    const info = await qemuImgInfo(disk);
+    assertStandaloneQcow2(info);
+    // Same rule as every imported image: also no external data file.
+    const problem = diskImageProblem(info as QemuImgInfoJson, disk, "direct");
+    if (problem) throw new Error(problem);
     const id = newBaseId(manifest.os, manifest.architecture);
     const finalDir = path.join(staging, ".final");
     await fs.mkdir(finalDir);
@@ -4180,7 +4503,7 @@ async function seedNvramFromBase(baseId: string, vmName: string, firmware: UefiF
   const [baseSize, templateSize] = await Promise.all([fs.stat(vars), fs.stat(template)]).then(([a, b]) => [a.size, b.size]);
   if (baseSize !== templateSize) return undefined;
   await fs.mkdir(NVRAM_DIR, { recursive: true });
-  const target = path.join(NVRAM_DIR, `${vmName}_VARS.fd`);
+  const target = await unusedNvramPath(vmName) ?? path.join(NVRAM_DIR, `${vmName}_VARS.fd`);
   await fs.copyFile(vars, target);
   await ensureLibvirtDiskAccess(target).catch(() => {});
   return target;
@@ -4215,14 +4538,16 @@ async function launchDisposable(p: Record<string, unknown>) {
 
   await ensureLibvirtStorageDir(storagePool);
   const overlay = path.join(storagePool, `${name}.qcow2`);
-  if (await pathExists(overlay)) throw new Error(`A disk named ${path.basename(overlay)} already exists in this pool`);
   if (bridge) await ensureVmBridgeReady(bridge);
-  await newOverlay(baseId, overlay);
+  await reserveNewDiskPath(overlay);
+  let nvram: string | undefined;
   try {
+    await newOverlay(baseId, overlay);
     let firmwareLines = "";
     if (hw.uefi) {
       const firmware = await resolveUefiFirmware(hw.arch, hw.secureBoot);
-      firmwareLines = buildUefiLoaderLines(firmware, hw.secureBoot, await seedNvramFromBase(baseId, name, firmware));
+      nvram = await seedNvramFromBase(baseId, name, firmware);
+      firmwareLines = buildUefiLoaderLines(firmware, hw.secureBoot, nvram ?? await unusedNvramPath(name));
     }
     const xml = buildVmDomainXml({
       name,
@@ -4245,7 +4570,7 @@ async function launchDisposable(p: Record<string, unknown>) {
     await defineDomainXml(name, xml);
   } catch (error) {
     await fs.rm(overlay, { force: true }).catch(() => {});
-    await fs.rm(path.join(NVRAM_DIR, `${name}_VARS.fd`), { force: true }).catch(() => {});
+    if (nvram) await fs.rm(nvram, { force: true }).catch(() => {});
     throw error;
   }
   if (p.start !== false) await vmAction(name, "start");
@@ -4269,8 +4594,15 @@ async function disposableAction(nameRaw: string, action: string) {
   if (!disk) throw new Error("The disposable VM has no overlay disk");
 
   if (action === "reset") {
-    await fs.rm(disk.source, { force: true });
-    await newOverlay(disposable.baseId, disk.source);
+    // Make the new disk first: if it cannot be made, the VM keeps the old one.
+    const fresh = `${disk.source}.reset-${Date.now()}.qcow2`;
+    try {
+      await newOverlay(disposable.baseId, fresh);
+      await fs.rename(fresh, disk.source);
+    } catch (error) {
+      await fs.rm(fresh, { force: true }).catch(() => {});
+      throw error;
+    }
     const nvram = domainNvramPath(xml);
     const vars = await baseVarsFile(disposable.baseId);
     if (nvram && vars && nvram.startsWith(`${NVRAM_DIR}/`)) {
@@ -4284,9 +4616,10 @@ async function disposableAction(nameRaw: string, action: string) {
 
   // convert: flatten base + overlay into an ordinary disk next to the overlay.
   const flat = path.join(path.dirname(disk.source), `${name}-${Date.now()}.qcow2`);
-  await execFileAsync("qemu-img", ["convert", "-O", "qcow2", disk.source, flat], { maxBuffer: 4 * 1024 * 1024 });
-  await ensureLibvirtDiskAccess(flat);
+  await assertFreeSpace(path.dirname(flat), await qcow2CopySize({ source: disk.source, format: "qcow2" }), "the converted disk");
   try {
+    await execFileAsync("qemu-img", ["convert", "-f", "qcow2", "-O", "qcow2", disk.source, flat], { maxBuffer: 4 * 1024 * 1024 });
+    await ensureLibvirtDiskAccess(flat);
     await withVmDefineLock(name, async () => {
       const current = await dumpDomainXmlForDefine(name, true);
       const tmp = runnerTmpFile(`auxinux-convert-${name}-${Date.now()}.xml`);
@@ -4327,7 +4660,7 @@ function autoInstallDir(name: string) {
 }
 
 async function writeAutoInstallState(name: string, state: AutoInstallState) {
-  await fs.writeFile(path.join(autoInstallDir(name), "state.json"), JSON.stringify(state, null, 2));
+  await writeFileAtomic(path.join(autoInstallDir(name), "state.json"), JSON.stringify(state, null, 2));
 }
 
 function validateTimezone(value: unknown): string {
@@ -4397,8 +4730,11 @@ async function quickCreateVm(p: Record<string, unknown>) {
       const preseed = makeBase ? debianBasePreseed(hostname, timezone, guestPassword) : debianPreseed(hostname, timezone, guestPassword);
       const kernel = path.join(workDir, "linux");
       const initrd = path.join(workDir, "initrd-preseed.gz");
+      await assertUsableMediaFile(kernelSrc, "installer kernel");
+      await assertUsableMediaFile(initrdSrc, "installer initrd");
       await fs.copyFile(kernelSrc, kernel);
-      await fs.writeFile(initrd, initrdWithPreseed(await fs.readFile(initrdSrc), preseed));
+      // Holds the guest's password: never world-readable, not even for a moment.
+      await fs.writeFile(initrd, initrdWithPreseed(await fs.readFile(initrdSrc), preseed), { mode: 0o600 });
       await ensureLibvirtIsoAccess(kernel);
       await ensureLibvirtIsoAccess(initrd);
       const uefi = arch === "aarch64";
@@ -4418,14 +4754,14 @@ async function quickCreateVm(p: Record<string, unknown>) {
       const language = ["fr-CA", "fr-FR", "en-US"].includes(p.language as string) ? (p.language as string) : "en-US";
       const floppy = path.join(workDir, "autounattend.img");
       const answer = windowsAnswerFile(architecture, language, quickCreateHostName(name, 15).toUpperCase(), guestPassword);
-      await fs.writeFile(floppy, buildFat12Image([{ name: "autounattend.xml", data: Buffer.from(answer, "utf8") }]));
+      await fs.writeFile(floppy, buildFat12Image([{ name: "autounattend.xml", data: Buffer.from(answer, "utf8") }]), { mode: 0o600 });
       await ensureLibvirtIsoAccess(floppy);
       await ensureLibvirtIsoAccess(isoPath);
       await ensureLibvirtIsoAccess(driverIsoPath);
       state = { ...state, media: [isoPath, driverIsoPath] };
       xml = buildVmDomainXml({
         name, vcpus, memoryMb: profile.memoryMb, arch, machine: "q35",
-        firmwareLines: buildUefiLoaderLines(await resolveUefiFirmware(arch, true), true),
+        firmwareLines: buildUefiLoaderLines(await resolveUefiFirmware(arch, true), true, await unusedNvramPath(name)),
         secureBoot: true,
         bootDevice: "cdrom",
         // virtio-blk/NetKVM drivers come from the virtio-win disc (answer file DriverPaths).
@@ -4445,7 +4781,7 @@ async function quickCreateVm(p: Record<string, unknown>) {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
-  await vmAction(name, "start");
+  await startStoppedVm(name);
   if (os === "windows11") pressBootKeys(name);
   // The guest account's credentials are returned once, to the caller only.
   return { ok: true, name, os, vcpus, memoryMb: profile.memoryMb, diskGb: profile.diskGb, makeBase, username: QUICK_CREATE_USER, password: guestPassword };
@@ -4502,7 +4838,9 @@ async function autoInstallTick(): Promise<Array<{ name: string; outcome: "instal
       }
       const workDir = autoInstallDir(name);
       try {
-        if (!(await domainExists(name))) {
+        const exists = await domainExists(name).catch(() => null);
+        if (exists === null) continue; // libvirt is restarting: the install is still there
+        if (!exists) {
           await fs.rm(workDir, { recursive: true, force: true });
           events.push({ name, outcome: "gone" });
           continue;
@@ -4515,7 +4853,7 @@ async function autoInstallTick(): Promise<Array<{ name: string; outcome: "instal
           if (domainState !== "stopped") continue;
           await redefineDomain(name, stripDirectKernelBoot);
           if (state.makeBase) {
-            const base = await createBaseFromVm({ name, os: "debian13", label, removeSource: true });
+            const base = await exclusive(name, "base creation", () => createBaseFromVm({ name, os: "debian13", label, removeSource: true }));
             events.push({ name, outcome: "base", baseId: base.id });
           } else {
             await vmAction(name, "start");
@@ -4539,7 +4877,7 @@ async function autoInstallTick(): Promise<Array<{ name: string; outcome: "instal
         // down cleanly, then keep the disk as a base.
         if (domainState === "stopped" && state.shutdownRequested) {
           await removeWindowsInstallMedia(name, state);
-          const base = await createBaseFromVm({ name, os: "windows11", label, removeSource: true });
+          const base = await exclusive(name, "base creation", () => createBaseFromVm({ name, os: "windows11", label, removeSource: true }));
           await fs.rm(workDir, { recursive: true, force: true });
           events.push({ name, outcome: "base", baseId: base.id });
           continue;
