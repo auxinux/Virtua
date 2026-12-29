@@ -1,5 +1,6 @@
 mod agent;
 mod appearance;
+mod cloud;
 mod companion;
 mod disposable;
 mod containers;
@@ -13,6 +14,7 @@ mod platform;
 mod proxmox;
 mod msdownload;
 mod quickcreate;
+mod secrets;
 mod unified;
 mod wininstall;
 
@@ -1464,18 +1466,49 @@ fn read_local_vms() -> Result<Vec<LocalVm>, String> {
 /// in the middle of a plain `fs::write` truncated the inventory and lost every
 /// registered VM.
 fn write_json_atomic(path: &Path, raw: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, raw).map_err(|err| err.to_string())?;
-    // Windows refuses to rename onto an existing file.
-    if cfg!(windows) && path.exists() {
-        fs::copy(&temp, path).map_err(|err| err.to_string())?;
+    write_atomic(path, raw.as_bytes(), false)
+}
+
+/// Same, for any content. The temporary file sits next to the target (a rename
+/// is only atomic inside a file system) and is unique: two writers never share
+/// it. `private`: only the user can read the file (0600), from its creation.
+/// `fs::rename` replaces an existing file on Windows too.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let explain = |err: std::io::Error| format!("{}: {err}", path.display());
+    let parent = path.parent().ok_or_else(|| format!("{}: chemin invalide", path.display()))?;
+    fs::create_dir_all(parent).map_err(explain)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let temp = parent.join(format!(".{name}.{}.tmp", random_token()));
+    let write = || -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Windows: an antivirus or the indexer may hold the target for a moment.
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&temp, path) {
+                Err(_) if cfg!(windows) && attempt < 10 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
+    };
+    write().map_err(|err| {
         let _ = fs::remove_file(&temp);
-        return Ok(());
-    }
-    fs::rename(&temp, path).map_err(|err| err.to_string())
+        explain(err)
+    })
 }
 
 fn write_local_vms(vms: &[LocalVm]) -> Result<(), String> {
@@ -2088,13 +2121,8 @@ fn is_path_inside(child: &Path, parent: &Path) -> bool {
     }
 }
 
-#[tauri::command(async)]
-fn save_refresh_token(token: String) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, REFRESH_TOKEN_ACCOUNT)
-        .map_err(|err| err.to_string())?;
-    entry.set_password(&token).map_err(|err| err.to_string())
-}
-
+/// The single token slot of 0.7 and earlier: read once and cleared, when its
+/// content moves to the connection it belongs to (secrets.rs).
 #[tauri::command(async)]
 fn load_refresh_token() -> Result<Option<String>, String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, REFRESH_TOKEN_ACCOUNT)
@@ -4807,7 +4835,6 @@ pub fn run() {
             }
             Ok(())
         })
-        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -4818,7 +4845,13 @@ pub fn run() {
             proxmox::pve_logout,
             proxmox::pve_api,
             proxmox::pve_console,
-            save_refresh_token,
+            cloud::cloud_request,
+            cloud::cloud_cancel,
+            secrets::connection_secret_save,
+            secrets::connection_secret_load,
+            secrets::connection_secret_clear,
+            secrets::connections_load,
+            secrets::connections_save,
             load_refresh_token,
             clear_refresh_token,
             save_desktop_setting,
