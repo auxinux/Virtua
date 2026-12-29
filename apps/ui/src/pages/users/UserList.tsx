@@ -6,6 +6,9 @@ import { apiGet, apiPost, apiPut, apiDelete } from "../../api/client";
 import { Modal, ConfirmModal } from "../../components/ui/Modal";
 import { ScopeNotice } from "../../components/ui/ScopeNotice";
 import type { User } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 // Extended User type with resource counts returned by the API
 interface UserWithStats extends User {
@@ -68,9 +71,9 @@ function CreateUserModal({ open, onClose, onCreated }: {
   return (
     <Modal open={open} title={t("modal.createUser")} onClose={onClose}>
       <div className="space-y-4">
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label className="label">Username *</label>
+            <label className="label">{tr("Username *")}</label>
             <input
               className="input"
               value={username}
@@ -80,15 +83,15 @@ function CreateUserModal({ open, onClose, onCreated }: {
             />
           </div>
           <div>
-            <label className="label">Role</label>
-            <select className="input" value={role} onChange={(e) => setRole(e.target.value as "ADMIN" | "USER")}>
-              <option value="USER">USER — Client</option>
-              <option value="ADMIN">ADMIN — Full access</option>
-            </select>
+            <label className="label">{tr("Role")}</label>
+            <Select className="input" value={role} onChange={(e) => setRole(e.target.value as "ADMIN" | "USER")}>
+              <option value="USER">{tr("USER — Client")}</option>
+              <option value="ADMIN">{tr("ADMIN — Full access")}</option>
+            </Select>
           </div>
         </div>
         <div>
-          <label className="label">Password *</label>
+          <label className="label">{tr("Password *")}</label>
           <input
             type="password"
             className="input"
@@ -96,11 +99,11 @@ function CreateUserModal({ open, onClose, onCreated }: {
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="new-password"
           />
-          <p className="text-xs text-text-500 mt-1">Minimum 8 characters</p>
+          <p className="text-xs text-text-500 mt-1">{tr("Minimum 8 characters")}</p>
         </div>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label className="label">Display Name</label>
+            <label className="label">{tr("Display Name")}</label>
             <input
               className="input"
               value={displayName}
@@ -109,7 +112,7 @@ function CreateUserModal({ open, onClose, onCreated }: {
             />
           </div>
           <div>
-            <label className="label">Email</label>
+            <label className="label">{tr("Email")}</label>
             <input
               type="email"
               className="input"
@@ -126,7 +129,7 @@ function CreateUserModal({ open, onClose, onCreated }: {
             onChange={(e) => setMustChangePassword(e.target.checked)}
             className="rounded"
           />
-          <span className="text-sm text-text-300">Require password change on first login</span>
+          <span className="text-sm text-text-300">{tr("Require password change on first login")}</span>
         </label>
         {error && (
           <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-sm text-red-400">
@@ -139,9 +142,9 @@ function CreateUserModal({ open, onClose, onCreated }: {
             disabled={!username || !password || create.isPending}
             className="btn-primary"
           >
-            {create.isPending ? "Creating…" : "Create User"}
+            {create.isPending ? tr("Creating…") : tr("Create User")}
           </button>
-          <button onClick={onClose} className="btn">Cancel</button>
+          <button onClick={onClose} className="btn">{tr("Cancel")}</button>
         </div>
       </div>
     </Modal>
@@ -197,17 +200,17 @@ export default function UserList() {
   return (
     <div className="space-y-4">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
         <div>
-          <h1 className="text-xl font-bold text-text-100">Users</h1>
+          <h1 className="text-xl font-bold text-text-100">{tr("Users")}</h1>
           <p className="text-xs text-text-500 mt-0.5">
-            {users.length} total · {activeCount} active · {adminCount} admin
+            {users.length} {tr("total ·")} {activeCount} {tr("active ·")} {adminCount} admin
           </p>
         </div>
         <div className="flex items-center gap-2">
           <input
             type="search"
-            placeholder="Search users…"
+            placeholder={tr("Search users…")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="input text-sm w-48"
@@ -216,7 +219,7 @@ export default function UserList() {
             <svg className="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
             </svg>
-            New User
+            {tr("New User")}
           </button>
         </div>
       </div>
@@ -226,11 +229,11 @@ export default function UserList() {
       </ScopeNotice>
 
       {/* Stats bar */}
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {[
-          { label: "Total Users", value: users.length, color: "text-text-200" },
-          { label: "Active", value: activeCount, color: "text-green-400" },
-          { label: "Suspended", value: users.length - activeCount, color: "text-red-400" },
+          { label: tr("Total Users"), value: users.length, color: "text-text-200" },
+          { label: tr("Active"), value: activeCount, color: "text-green-400" },
+          { label: tr("Suspended"), value: users.length - activeCount, color: "text-red-400" },
         ].map((stat) => (
           <div key={stat.label} className="card px-4 py-3 flex items-center justify-between">
             <span className="text-xs text-text-500">{stat.label}</span>
@@ -241,14 +244,14 @@ export default function UserList() {
 
       {/* User table */}
       <div className="card overflow-hidden">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead>
             <tr className="border-b border-surface-600">
-              <th className="px-4 py-3 text-left text-text-400 font-medium">User</th>
-              <th className="px-4 py-3 text-left text-text-400 font-medium">Role</th>
-              <th className="px-4 py-3 text-left text-text-400 font-medium">Resources</th>
-              <th className="px-4 py-3 text-left text-text-400 font-medium">Status</th>
-              <th className="px-4 py-3 text-left text-text-400 font-medium">Created</th>
+              <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("User")}</th>
+              <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Role")}</th>
+              <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Resources")}</th>
+              <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Status")}</th>
+              <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Created")}</th>
               <th className="px-4 py-3 text-right text-text-400 font-medium">Actions</th>
             </tr>
           </thead>
@@ -256,7 +259,7 @@ export default function UserList() {
             {filteredUsers.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-10 text-center text-text-500">
-                  {search ? `No users match "${search}"` : "No users found"}
+                  {search ? `No users match "${search}"` : tr("No users found")}
                 </td>
               </tr>
             ) : filteredUsers.map((user) => (
@@ -277,14 +280,14 @@ export default function UserList() {
                 </td>
                 <td className="px-4 py-3">
                   {user.role === "ADMIN" ? (
-                    <span className="text-xs text-purple-400">Full access</span>
+                    <span className="text-xs text-purple-400">{tr("Full access")}</span>
                   ) : (
                     <div className="flex items-center gap-1">
-                      <ResourceCountBadge count={user.vmCount ?? 0} icon="🖥" label="VMs" />
+                      <ResourceCountBadge count={user.vmCount ?? 0} icon="🖥" label={tr("VMs")} />
                       <ResourceCountBadge count={user.lxcCount ?? 0} icon="📦" label="LXC" />
                       <ResourceCountBadge count={user.dockerCount ?? 0} icon="🐳" label="Docker" />
                       {!user.vmCount && !user.lxcCount && !user.dockerCount && (
-                        <span className="text-xs text-text-500 italic">no resources</span>
+                        <span className="text-xs text-text-500 italic">{tr("no resources")}</span>
                       )}
                     </div>
                   )}
@@ -295,21 +298,21 @@ export default function UserList() {
                       <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
                         <path fillRule="evenodd" d="M13.477 14.89A6 6 0 015.11 6.524L13.477 14.89zm1.414-1.414A6 6 0 006.524 5.11L14.89 13.477zM18 10a8 8 0 11-16 0 8 8 0 0116 0z" clipRule="evenodd" />
                       </svg>
-                      Suspended
+                      {tr("Suspended")}
                     </span>
                   ) : user.mustChangePassword ? (
                     <span className="inline-flex items-center gap-1 text-xs text-yellow-400">
                       <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                       </svg>
-                      Must change pwd
+                      {tr("Must change pwd")}
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 text-xs text-green-400">
                       <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
                         <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
                       </svg>
-                      Active
+                      {tr("Active")}
                     </span>
                   )}
                 </td>
@@ -335,7 +338,7 @@ export default function UserList() {
                           ? "text-green-400 hover:bg-green-900/30"
                           : "text-yellow-400 hover:bg-yellow-900/30"
                       }`}
-                      title={user.suspended ? "Unsuspend user" : "Suspend user"}
+                      title={user.suspended ? tr("Unsuspend user") : tr("Suspend user")}
                     >
                       {user.suspended ? (
                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -363,7 +366,7 @@ export default function UserList() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
       <CreateUserModal
@@ -375,12 +378,13 @@ export default function UserList() {
       <ConfirmModal
         open={!!deleteTarget}
         title={t("modal.deleteUser")}
-        message="Delete this user? Their VMs and containers will not be deleted but will become unowned."
-        confirmLabel="Delete"
+        message={tr("Delete this user? Their VMs and containers will not be deleted but will become unowned.")}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deleteTarget !== null && deleteUser.mutate(deleteTarget)}
         onCancel={() => setDeleteTarget(null)}
         loading={deleteUser.isPending}
+        errorMessage={deleteUser.isError ? (deleteUser.error as Error).message : undefined}
       />
     </div>
   );

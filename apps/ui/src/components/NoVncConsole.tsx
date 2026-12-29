@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import RFB from "@novnc/novnc/lib/rfb";
 import { useTranslation } from "react-i18next";
+import { Keyboard } from "lucide-react";
 import { apiPost } from "../api/client";
+import { useMediaQuery } from "../utils/useMediaQuery";
+import { ConsoleStatus } from "./ConsoleStatus";
 
 interface NoVncConsoleProps {
   ticketPath: string;
@@ -17,99 +20,159 @@ type RfbInstance = RFB & {
   resizeSession: boolean;
   focus: (options?: FocusOptions) => void;
   sendCredentials?: (credentials: { password?: string }) => void;
+  sendKey: (keysym: number, code?: string | null, down?: boolean) => void;
+  sendCtrlAltDel: () => void;
 };
+
+/** Waits between automatic reconnections; after the last one, only the button. */
+const RETRY_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+const KEY = { backspace: 0xff08, tab: 0xff09, enter: 0xff0d, escape: 0xff1b };
+/** X11 keysym of a character: Latin-1 as is, the rest in the Unicode range. */
+const keysym = (char: string) => { const code = char.codePointAt(0)!; return code < 0x100 ? code : 0x01000000 | code; };
+
+/** Without a physical keyboard: calls up the phone's, plus the keys it lacks. */
+function TouchKeys({ rfb }: { rfb: React.RefObject<RfbInstance | null> }) {
+  const { t } = useTranslation();
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const send = (key: number) => rfb.current?.sendKey(key, null);
+  const button = "min-h-[2.5rem] rounded bg-black/70 px-3 text-xs font-medium text-white active:bg-black";
+  return (
+    <div className="absolute inset-x-2 bottom-2 flex justify-center gap-1.5">
+      <button type="button" className={button} onClick={() => inputRef.current?.focus()} aria-label={t("console.keyboard")}><Keyboard className="h-4 w-4" /></button>
+      <button type="button" className={button} onClick={() => send(KEY.escape)}>Esc</button>
+      <button type="button" className={button} onClick={() => send(KEY.tab)}>Tab</button>
+      <button type="button" className={button} onClick={() => rfb.current?.sendCtrlAltDel()}>{t("console.ctrlAltDel")}</button>
+      <textarea
+        ref={inputRef}
+        className="pointer-events-none absolute bottom-0 left-0 h-px w-px resize-none opacity-0"
+        aria-label={t("console.keyboard")}
+        autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false}
+        // One character is always there: a phone reports no "delete" from an empty field.
+        defaultValue=" "
+        onInput={(event) => {
+          const native = event.nativeEvent as InputEvent;
+          if (native.inputType === "deleteContentBackward") send(KEY.backspace);
+          else if (native.inputType === "insertLineBreak") send(KEY.enter);
+          else for (const char of native.data ?? "") send(keysym(char));
+          event.currentTarget.value = " ";
+          event.currentTarget.setSelectionRange(1, 1);
+        }}
+      />
+    </div>
+  );
+}
 
 export function NoVncConsole({ ticketPath, className = "", bare = false, resizeSession = true }: NoVncConsoleProps) {
   const { t } = useTranslation();
+  const touch = useMediaQuery("(pointer: coarse)");
   const containerRef = useRef<HTMLDivElement>(null);
   const rfbRef = useRef<RfbInstance | null>(null);
-  const [status, setStatus] = useState(() => t("msg.connectionConnecting"));
-  const [statusVisible, setStatusVisible] = useState(true);
+  const reconnectRef = useRef<() => void>(() => undefined);
+  const [status, setStatus] = useState<{ text: string; lost?: boolean } | null>(() => ({ text: t("msg.connectionConnecting") }));
 
   useEffect(() => {
     let disposed = false;
-    let statusTimer: number | null = null;
+    let timer: number | undefined;
+    let attempt = 0;
+
+    const later = (ms: number, action: () => void) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(action, ms);
+    };
+
+    /** A dropped connection (network change, host restart) comes back on its own;
+     *  a refused password or a closed session waits for the user. */
+    const lost = (text: string, retry: boolean) => {
+      if (disposed) return;
+      if (retry && attempt < RETRY_MS.length) {
+        setStatus({ text: `${text} — ${t("console.reconnecting")}` });
+        later(RETRY_MS[attempt++], () => void connect());
+      } else {
+        setStatus({ text, lost: true });
+      }
+    };
 
     const disconnectCurrent = () => {
-      if (rfbRef.current) {
-        rfbRef.current.disconnect();
-        rfbRef.current = null;
-      }
+      const current = rfbRef.current;
+      rfbRef.current = null;
+      current?.disconnect();
     };
 
     const connect = async () => {
+      disconnectCurrent();
+      let ticket: { url: string; password?: string };
       try {
-        const { url, password } = await apiPost<{ url: string; password?: string }>(ticketPath);
-        if (disposed || !containerRef.current) return;
-
-        disconnectCurrent();
-        setStatus(t("msg.connectionConnecting"));
-        setStatusVisible(true);
-
-        const rfb = new RFB(containerRef.current, url, {
-          wsProtocols: ["binary"],
-          credentials: password ? { password } : undefined,
-        }) as RfbInstance;
-        rfb.viewOnly = false;
-        rfb.clipViewport = !resizeSession;
-        rfb.scaleViewport = true;
-        rfb.resizeSession = resizeSession;
-        rfb.background = "#000";
-        rfb.qualityLevel = 7;
-        rfb.compressionLevel = 2;
-        // The guest cursor is drawn locally by noVNC (cursor pseudo-encoding),
-        // so it follows the mouse with no round-trip. Do NOT force
-        // `cursor: none` on the canvas: that hid this local cursor whenever the
-        // DOM changed, leaving only the guest-side pointer, which lags by a full
-        // network round-trip and made the whole console feel slow.
-
-        rfb.addEventListener("connect", () => {
-          setStatus(t("msg.connectionConnected"));
-          setStatusVisible(true);
-          if (statusTimer) window.clearTimeout(statusTimer);
-          statusTimer = window.setTimeout(() => setStatusVisible(false), 1200);
-          rfb.focus();
-        });
-        rfb.addEventListener("disconnect", (event: Event) => {
-          const detail = event as CustomEvent<{ clean: boolean }>;
-          setStatus(detail.detail?.clean ? t("msg.connectionDisconnected") : t("msg.connectionLost"));
-          setStatusVisible(true);
-        });
-        rfb.addEventListener("securityfailure", () => {
-          setStatus(t("msg.connectionSecurityFailure"));
-          setStatusVisible(true);
-        });
-        rfb.addEventListener("credentialsrequired", () => {
-          if (password && rfb.sendCredentials) {
-            rfb.sendCredentials({ password });
-          } else {
-            setStatus(t("msg.connectionSecurityFailure"));
-            setStatusVisible(true);
-          }
-        });
-        rfbRef.current = rfb;
+        ticket = await apiPost<{ url: string; password?: string }>(ticketPath);
       } catch (error) {
-        setStatus(error instanceof Error ? error.message : t("msg.connectionFailed"));
-        setStatusVisible(true);
+        lost(error instanceof Error ? error.message : t("msg.connectionFailed"), attempt > 0);
+        return;
       }
+      if (disposed || !containerRef.current) return;
+      const { url, password } = ticket;
+      let refused = false;
+
+      const rfb = new RFB(containerRef.current, url, {
+        wsProtocols: ["binary"],
+        credentials: password ? { password } : undefined,
+      }) as RfbInstance;
+      rfb.viewOnly = false;
+      rfb.clipViewport = !resizeSession;
+      rfb.scaleViewport = true;
+      rfb.resizeSession = resizeSession;
+      rfb.background = "#000";
+      rfb.qualityLevel = 7;
+      rfb.compressionLevel = 2;
+      // The guest cursor is drawn locally by noVNC (cursor pseudo-encoding),
+      // so it follows the mouse with no round-trip. Do NOT force
+      // `cursor: none` on the canvas: that hid this local cursor whenever the
+      // DOM changed, leaving only the guest-side pointer, which lags by a full
+      // network round-trip and made the whole console feel slow.
+
+      rfb.addEventListener("connect", () => {
+        if (rfbRef.current !== rfb) return;
+        setStatus({ text: t("msg.connectionConnected") });
+        // Back to the first delay only once the session has held for a while.
+        later(1_200, () => { setStatus(null); later(10_000, () => { attempt = 0; }); });
+        if (!touch) rfb.focus();
+      });
+      rfb.addEventListener("disconnect", (event: Event) => {
+        if (rfbRef.current !== rfb) return; // replaced, or the page was left
+        const clean = !!(event as CustomEvent<{ clean: boolean }>).detail?.clean;
+        rfbRef.current = null;
+        if (refused) lost(t("msg.connectionSecurityFailure"), false);
+        else lost(t(clean ? "msg.connectionDisconnected" : "msg.connectionLost"), !clean);
+      });
+      rfb.addEventListener("securityfailure", () => { refused = true; });
+      rfb.addEventListener("credentialsrequired", () => {
+        if (password && rfb.sendCredentials) {
+          rfb.sendCredentials({ password });
+          return;
+        }
+        refused = true;
+        rfb.disconnect();
+      });
+      rfbRef.current = rfb;
     };
 
+    reconnectRef.current = () => {
+      attempt = 0;
+      setStatus({ text: t("msg.connectionConnecting") });
+      void connect();
+    };
+    setStatus({ text: t("msg.connectionConnecting") });
     void connect();
     return () => {
       disposed = true;
-      if (statusTimer) window.clearTimeout(statusTimer);
+      window.clearTimeout(timer);
       disconnectCurrent();
     };
-  }, [resizeSession, t, ticketPath]);
+  }, [resizeSession, t, ticketPath, touch]);
 
   return (
-    <div className={`relative h-full min-h-[320px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>
+    <div className={`relative h-full min-h-[240px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>
       <div ref={containerRef} className="h-full w-full" />
-      {statusVisible && (
-        <div className="absolute left-3 top-3 rounded bg-black/65 px-2 py-1 text-xs text-white">
-          {status}
-        </div>
-      )}
+      {touch && !status?.lost && <TouchKeys rfb={rfbRef} />}
+      {status && <ConsoleStatus text={status.text} onReconnect={status.lost ? () => reconnectRef.current() : undefined} />}
     </div>
   );
 }

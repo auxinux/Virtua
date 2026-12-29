@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -7,10 +7,9 @@ import { StatusBadge } from "../../components/ui/Badge";
 import { MetricBar } from "../../components/ui/MetricBar";
 import { NotesCard } from "../../components/NotesCard";
 import { DisplayNameCard } from "../../components/DisplayNameCard";
-import { LockBadge, LockButton, useResourceLock } from "../../components/LockControl";
+import { useResourceLock } from "../../components/LockControl";
 import { Tabs } from "../../components/ui/Tabs";
 import { Modal, ConfirmModal } from "../../components/ui/Modal";
-import { Terminal } from "../../components/Terminal";
 import { ResourceAclPanel } from "../../components/acl/ResourceAclPanel";
 import { HostUsbDevicesPanel } from "../../components/HostUsbDevicesPanel";
 import { HostGpuDevicesPanel } from "../../components/HostGpuDevicesPanel";
@@ -20,6 +19,16 @@ import { formatBytes } from "../../utils/formatBytes";
 import { resourceLabel } from "../../utils/resourceLabel";
 import type { LxcContainer, LxcStats, LxcSnapshot, TaskProgress } from "@auxinux/shared";
 import PbsBackupButton from "../storage/PbsBackupButton";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { confirmAction } from "../../components/ui/confirmAction";
+import { DeleteMachineModal, MachinePowerButtons } from "../../components/machines/MachineControls";
+import { MachineHeader } from "../../components/machines/MachineHeader";
+import { Pencil, ShieldCheck, Trash2 } from "lucide-react";
+import { LoadingSpinner } from "../../components/ui/LoadingSpinner";
+import { tr } from "../../i18nText";
+
+const Terminal = lazy(() => import("../../components/Terminal").then((m) => ({ default: m.Terminal })));
 
 type Backup = { id: string; filename: string; sizeBytes: number; createdAt: string; storagePool?: string; nodeName?: string };
 const MAX_LXC_DISK_GB = 65536;
@@ -110,29 +119,29 @@ function LxcResourcesTab({ ct, name }: { ct: LxcContainer; name: string }) {
   return (
     <div className="space-y-4">
       <div className="card p-5 max-w-md space-y-4">
-        <h3 className="text-sm font-semibold text-text-300">Resource Limits</h3>
+        <h3 className="text-sm font-semibold text-text-300">{tr("Resource Limits")}</h3>
         <div>
-          <label className="label">CPUs</label>
+          <label className="label">{tr("CPUs")}</label>
           <input type="number" className="input" min={1} max={64} value={cpus}
             onChange={(e) => setCpus(parseInt(e.target.value, 10))} />
         </div>
         <div>
-          <label className="label">Memory (MiB)</label>
+          <label className="label">{tr("Memory (MiB)")}</label>
           <input type="number" className="input" min={64} step={64} value={memoryMiB}
             onChange={(e) => setMemoryMiB(parseInt(e.target.value, 10))} />
-          <p className="text-xs text-text-500 mt-1">{(memoryMiB / 1024).toFixed(1)} GiB</p>
+          <p className="text-xs text-text-500 mt-1">{(memoryMiB / 1024).toFixed(1)} {tr("GiB")}</p>
         </div>
         <div>
-          <label className="label">Disk (GB)</label>
+          <label className="label">{tr("Disk (GB)")}</label>
           <input type="number" className="input" min={ct.diskGb} max={MAX_LXC_DISK_GB} value={diskGb}
             onChange={(e) => setDiskGb(parseInt(e.target.value, 10))} />
-          <p className="text-xs text-text-500 mt-1">Disk can only be expanded, not shrunk</p>
+          <p className="text-xs text-text-500 mt-1">{tr("Disk can only be expanded, not shrunk")}</p>
         </div>
         <div className="flex items-center gap-3">
           <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-            {update.isPending ? "Saving..." : "Apply Changes"}
+            {update.isPending ? tr("Saving...") : tr("Apply Changes")}
           </button>
-          {saved && <span className="text-green-400 text-sm">Saved!</span>}
+          {saved && <span className="text-green-400 text-sm">{tr("Saved!")}</span>}
         </div>
       </div>
       <HostUsbDevicesPanel
@@ -189,7 +198,7 @@ function LxcNetworkTab({ name }: { name: string }) {
               ...(nic.ipv4Gateway ? [[t("net.gateway", "Passerelle"), nic.ipv4Gateway] as [string, string]] : []),
             ]}
             onEdit={() => setEditIndex(nic.index)}
-            onDelete={() => remove.mutate(nic.index)}
+            onDelete={() => void confirmAction({ title: t("vm.detachNic"), message: t("vm.detachNicConfirm", { name: `eth${nic.index}` }), confirmLabel: t("action.remove") }).then((ok) => ok && remove.mutate(nic.index))}
             deleting={remove.isPending}
           />
         ),
@@ -278,10 +287,10 @@ function LxcNicForm({ name, bridges, nic, onDone, onCancel }: {
       <div className="grid sm:grid-cols-2 gap-3">
         <div>
           <label className="label">{t("net.bridge", "Bridge")}</label>
-          <select className="input font-mono" value={bridge} onChange={(e) => setBridge(e.target.value)}>
+          <Select className="input font-mono" value={bridge} onChange={(e) => setBridge(e.target.value)}>
             {bridges.length === 0 && <option value={bridge}>{bridge}</option>}
             {bridges.map((b) => <option key={b} value={b}>{b}</option>)}
-          </select>
+          </Select>
         </div>
         <div>
           <label className="label">MAC</label>
@@ -289,10 +298,10 @@ function LxcNicForm({ name, bridges, nic, onDone, onCancel }: {
         </div>
         <div>
           <label className="label">{t("net.mode", "Mode")}</label>
-          <select className="input" value={mode} onChange={(e) => setMode(e.target.value as "dhcp" | "static")}>
+          <Select className="input" value={mode} onChange={(e) => setMode(e.target.value as "dhcp" | "static")}>
             <option value="dhcp">DHCP</option>
             <option value="static">{t("net.static", "Statique")}</option>
-          </select>
+          </Select>
         </div>
         <div>
           <label className="label">{t("net.ipCidr", "IP (CIDR)")}</label>
@@ -328,13 +337,13 @@ function LxcDnsTab({ ct, name }: { ct: LxcContainer; name: string }) {
 
   return (
     <div className="card p-5 max-w-md space-y-4">
-      <h3 className="text-sm font-semibold text-text-300">DNS Servers</h3>
+      <h3 className="text-sm font-semibold text-text-300">{tr("DNS Servers")}</h3>
       <div>
-        <label className="label">DNS Servers (one per line)</label>
-        <textarea className="input font-mono h-24 resize-none" value={dns} onChange={(e) => setDns(e.target.value)} placeholder="Leave empty to use host DNS" />
+        <label className="label">{tr("DNS Servers (one per line)")}</label>
+        <textarea className="input font-mono h-24 resize-none" value={dns} onChange={(e) => setDns(e.target.value)} placeholder={tr("Leave empty to use host DNS")} />
       </div>
       <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-        {update.isPending ? "Saving..." : "Apply"}
+        {update.isPending ? tr("Saving...") : tr("Apply")}
       </button>
     </div>
   );
@@ -405,23 +414,23 @@ function LxcSnapshotsTab({ name }: { name: string }) {
   return (
     <div className="space-y-4">
       <div className="flex justify-between items-center">
-        <h3 className="text-sm font-semibold text-text-300">Snapshots ({snapshots.length})</h3>
+        <h3 className="text-sm font-semibold text-text-300">{tr("Snapshots (")}{snapshots.length})</h3>
         <button onClick={() => setCreateOpen(true)} className="btn-primary text-sm">
-          + Create Snapshot
+          {tr("+ Create Snapshot")}
         </button>
       </div>
 
       {snapshots.length === 0 ? (
-        <div className="card p-6 text-center text-text-400 text-sm">No snapshots yet</div>
+        <div className="card p-6 text-center text-text-400 text-sm">{tr("No snapshots yet")}</div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Name</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Name")}</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Description</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Created</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Status</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Created")}</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Status")}</th>
                 <th className="px-4 py-2 text-right text-text-400 font-medium">Actions</th>
               </tr>
             </thead>
@@ -434,35 +443,35 @@ function LxcSnapshotsTab({ name }: { name: string }) {
                   <td className="px-4 py-2 text-text-400">{snapshotStatus(s)}</td>
                   <td className="px-4 py-2">
                     <div className="flex justify-end gap-2">
-                      <button onClick={() => setRollbackTarget(s.name)} disabled={!!taskForSnapshot(s.name)} className="text-xs btn">Rollback</button>
-                      <button onClick={() => deleteSnap.mutate(s.name)} disabled={!!taskForSnapshot(s.name)} className="text-xs text-red-400 hover:text-red-300 disabled:opacity-40">Delete</button>
+                      <button onClick={() => setRollbackTarget(s.name)} disabled={!!taskForSnapshot(s.name)} className="text-xs btn">{tr("Rollback")}</button>
+                      <button onClick={() => void confirmAction({ title: t("snapshot.delete"), message: t("msg.confirmDeleteNamed", { name: s.name }), confirmLabel: t("action.delete") }).then((ok) => ok && deleteSnap.mutate(s.name))} disabled={!!taskForSnapshot(s.name)} className="text-xs text-red-400 hover:text-red-300 disabled:opacity-40">{tr("Delete")}</button>
                     </div>
                   </td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
       <Modal open={createOpen} title={t("modal.createSnapshot")} onClose={() => setCreateOpen(false)}>
         <div className="space-y-3">
           <div>
-            <label className="label">Snapshot Name</label>
+            <label className="label">{tr("Snapshot Name")}</label>
             <input className="input" value={snapName} onChange={(e) => setSnapName(e.target.value)} placeholder="snap-1" />
             {normalizedSnapName && !isSnapNameValid && (
-              <p className="text-xs text-red-400 mt-1">Use 1-64 letters, numbers, dots, hyphens or underscores.</p>
+              <p className="text-xs text-red-400 mt-1">{tr("Use 1-64 letters, numbers, dots, hyphens or underscores.")}</p>
             )}
           </div>
           <div>
-            <label className="label">Description (optional)</label>
+            <label className="label">{tr("Description (optional)")}</label>
             <input className="input" value={snapDesc} onChange={(e) => setSnapDesc(e.target.value)} />
           </div>
           <div className="flex gap-2 pt-2">
             <button onClick={() => createSnap.mutate()} disabled={!isSnapNameValid || createSnap.isPending} className="btn-primary">
-              {createSnap.isPending ? "Creating..." : "Create"}
+              {createSnap.isPending ? tr("Creating...") : tr("Create")}
             </button>
-            <button onClick={() => setCreateOpen(false)} className="btn">Cancel</button>
+            <button onClick={() => setCreateOpen(false)} className="btn">{tr("Cancel")}</button>
           </div>
         </div>
       </Modal>
@@ -470,12 +479,13 @@ function LxcSnapshotsTab({ name }: { name: string }) {
       <ConfirmModal
         open={!!rollbackTarget}
         title={t("modal.rollbackSnapshot")}
-        message={`Rollback container to snapshot "${rollbackTarget}"? Current state will be lost.`}
-        confirmLabel="Rollback"
+        message={tr("Rollback container to snapshot \"{{name}}\"? Current state will be lost.", { name: rollbackTarget ?? "" })}
+        confirmLabel={tr("Rollback")}
         danger
         onConfirm={() => rollbackTarget && rollback.mutate(rollbackTarget)}
         onCancel={() => setRollbackTarget(null)}
         loading={rollback.isPending}
+        errorMessage={rollback.isError ? (rollback.error as Error).message : undefined}
       />
     </div>
   );
@@ -560,25 +570,25 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
   return (
     <div className="space-y-4">
       <div className="flex justify-between items-center">
-        <h3 className="text-sm font-semibold text-text-300">Backups ({backups.length})</h3>
+        <h3 className="text-sm font-semibold text-text-300">{tr("Backups (")}{backups.length})</h3>
         <div className="flex items-center gap-2">
           <PbsBackupButton kind="lxc" name={name} className="btn-secondary text-sm" />
           <button onClick={() => setCreateOpen(true)} className="btn-primary text-sm">
-            + Create Backup
+            {tr("+ Create Backup")}
           </button>
         </div>
       </div>
 
       {backups.length === 0 ? (
-        <div className="card p-6 text-center text-text-400 text-sm">No backups yet</div>
+        <div className="card p-6 text-center text-text-400 text-sm">{tr("No backups yet")}</div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
-                <th className="px-4 py-2 text-left text-text-400 font-medium">File</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Size</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Created</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("File")}</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Size")}</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Created")}</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Actions</th>
               </tr>
             </thead>
@@ -590,42 +600,42 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
                   <td className="px-4 py-2 text-text-400">{new Date(b.createdAt).toLocaleString()}</td>
                   <td className="px-4 py-2">
                     <div className="flex gap-2">
-                      <button onClick={() => setRestoreTarget(b)} className="btn-secondary btn-sm">Restore</button>
-                      <button onClick={() => setDeleteTarget(b)} className="btn-danger btn-sm">Delete</button>
+                      <button onClick={() => setRestoreTarget(b)} className="btn-secondary btn-sm">{tr("Restore")}</button>
+                      <button onClick={() => setDeleteTarget(b)} className="btn-danger btn-sm">{tr("Delete")}</button>
                     </div>
                   </td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
       <Modal open={createOpen} title={t("modal.createBackup")} onClose={() => setCreateOpen(false)}>
         <div className="space-y-3">
-          <p className="text-sm text-text-400">Crée une archive <span className="font-mono">.tar.zst</span> (zstd, à chaud) du rootfs du conteneur.</p>
+          <p className="text-sm text-text-400">{tr("Creates an archive")} <span className="font-mono">.tar.zst</span> {tr("(zstd, while running) of the container's rootfs.")}</p>
           <div>
-            <label className="label">Storage Pool</label>
-            <select className="select" value={pool} onChange={(e) => setPool(e.target.value)}>
-              <option value="">Select pool...</option>
+            <label className="label">{tr("Storage Pool")}</label>
+            <Select className="select" value={pool} onChange={(e) => setPool(e.target.value)}>
+              <option value="">{tr("Select pool...")}</option>
               {pools.map((entry) => (
                 <option key={entry.name} value={entry.name}>{entry.name}</option>
               ))}
-            </select>
+            </Select>
           </div>
           <div>
-            <label className="label">Niveau de compression</label>
-            <select className="select" value={compressionLevel} onChange={(e) => setCompressionLevel(parseInt(e.target.value, 10))}>
-              <option value={3}>3 — Rapide (recommandé)</option>
-              <option value={9}>9 — Compact (2-4× plus lent)</option>
-              <option value={19}>19 — Maximum (plus lent)</option>
-            </select>
+            <label className="label">{tr("Compression level")}</label>
+            <Select className="select" value={compressionLevel} onChange={(e) => setCompressionLevel(parseInt(e.target.value, 10))}>
+              <option value={3}>{tr("3 — Fast (recommended)")}</option>
+              <option value={9}>{tr("9 — Compact (2-4× slower)")}</option>
+              <option value={19}>{tr("19 — Maximum (slowest)")}</option>
+            </Select>
           </div>
           <div className="flex gap-2 pt-2">
             <button onClick={() => createBackup.mutate()} disabled={createBackup.isPending || !pool} className="btn-primary">
-              {createBackup.isPending ? "Creating..." : "Start Backup"}
+              {createBackup.isPending ? tr("Creating...") : tr("Start Backup")}
             </button>
-            <button onClick={() => setCreateOpen(false)} className="btn">Cancel</button>
+            <button onClick={() => setCreateOpen(false)} className="btn">{tr("Cancel")}</button>
           </div>
         </div>
       </Modal>
@@ -636,9 +646,9 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
         onClose={() => setRestoreTarget(null)}
         footer={
           <>
-            <button onClick={() => setRestoreTarget(null)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setRestoreTarget(null)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => restoreTarget && restoreBackup.mutate(restoreTarget.id)} disabled={restoreBackup.isPending || !restoreName} className="btn-primary">
-              {restoreBackup.isPending ? "Starting..." : "Restore"}
+              {restoreBackup.isPending ? tr("Starting...") : tr("Restore")}
             </button>
           </>
         }
@@ -655,7 +665,7 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
                   : "border-surface-600 text-text-400 hover:text-text-200"
               }`}
             >
-              Restaurer tel quel
+              {tr("Restore as is")}
             </button>
             <button
               type="button"
@@ -666,31 +676,31 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
                   : "border-surface-600 text-text-400 hover:text-text-200"
               }`}
             >
-              Modifier (nom + CPU/RAM)
+              {tr("Change (name + CPU/RAM)")}
             </button>
           </div>
           <div>
-            <label className="label">New Container Name</label>
+            <label className="label">{tr("New Container Name")}</label>
             <input value={restoreName} onChange={(e) => setRestoreName(e.target.value)} className="input" />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="label">Bridge</label>
+              <label className="label">{tr("Bridge")}</label>
               <input value={restoreBridge} onChange={(e) => setRestoreBridge(e.target.value)} className="input" />
             </div>
             <div>
-              <label className="label">MAC (optional)</label>
+              <label className="label">{tr("MAC (optional)")}</label>
               <input value={restoreMac} onChange={(e) => setRestoreMac(e.target.value)} className="input" placeholder="aa:bb:cc:dd:ee:ff" />
             </div>
           </div>
           {restoreMode === "modify" && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="label">CPU cores</label>
+                <label className="label">{tr("CPU cores")}</label>
                 <input type="number" min={1} value={restoreCpus} onChange={(e) => setRestoreCpus(parseInt(e.target.value, 10) || 1)} className="input" />
               </div>
               <div>
-                <label className="label">Memory (MiB)</label>
+                <label className="label">{tr("Memory (MiB)")}</label>
                 <input type="number" min={128} step={128} value={restoreMemoryMb} onChange={(e) => setRestoreMemoryMb(parseInt(e.target.value, 10) || 512)} className="input" />
               </div>
             </div>
@@ -703,10 +713,11 @@ function LxcBackupTab({ name, nodeName }: { name: string; nodeName?: string }) {
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteBackup.mutate(deleteTarget.id)}
         loading={deleteBackup.isPending}
+        errorMessage={deleteBackup.isError ? (deleteBackup.error as Error).message : undefined}
         dangerous
         title={t("modal.deleteBackup")}
-        message={deleteTarget ? `Delete backup ${deleteTarget.filename}?` : ""}
-        confirmLabel="Delete"
+        message={deleteTarget ? tr("Delete backup {{name}}?", { name: deleteTarget.filename }) : ""}
+        confirmLabel={tr("Delete")}
       />
     </div>
   );
@@ -722,7 +733,7 @@ function LxcLogsTab({ name }: { name: string }) {
 
   return (
     <pre className="bg-surface-900 rounded-lg p-4 text-xs font-mono text-text-300 overflow-auto max-h-[500px] whitespace-pre-wrap break-all">
-      {logs?.logs || "No logs available"}
+      {logs?.logs || tr("No logs available")}
     </pre>
   );
 }
@@ -741,17 +752,17 @@ export default function LxcDetail() {
   const [unprivOpen, setUnprivOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
   const perms = name ? getResourcePermissions("lxc", name) : null;
-  const { locked, lockEntry } = useResourceLock("lxc", name);
+  const { locked } = useResourceLock("lxc", name);
   const tabs = [
-    { key: "summary", label: "Summary" },
-    perms?.canConsole ? { key: "console", label: "Console" } : null,
-    perms?.canModify ? { key: "resources", label: "Resources" } : null,
-    perms?.canModify ? { key: "network", label: "Network" } : null,
-    perms?.canModify ? { key: "dns", label: "DNS" } : null,
-    perms?.canAdmin ? { key: "acl", label: "Resource ACL" } : null,
-    perms?.canSnapshot ? { key: "snapshots", label: "Snapshots" } : null,
-    perms?.canBackup ? { key: "backup", label: "Backup" } : null,
-    { key: "logs", label: "Logs" },
+    { key: "summary", label: t("tab.summary") },
+    perms?.canConsole ? { key: "console", label: t("tab.console") } : null,
+    perms?.canModify ? { key: "resources", label: t("tab.resources") } : null,
+    perms?.canModify ? { key: "network", label: t("tab.network") } : null,
+    perms?.canModify ? { key: "dns", label: t("tab.dns") } : null,
+    perms?.canAdmin ? { key: "acl", label: t("tab.acl") } : null,
+    perms?.canSnapshot ? { key: "snapshots", label: t("tab.snapshots") } : null,
+    perms?.canBackup ? { key: "backup", label: t("tab.backup") } : null,
+    { key: "logs", label: t("tab.logs") },
     { key: "crashes", label: t("tab.crashes") },
   ].filter(Boolean) as Array<{ key: string; label: string }>;
 
@@ -768,22 +779,11 @@ export default function LxcDetail() {
     enabled: ct?.state === "running",
   });
 
-  const action = useMutation({
-    mutationFn: (act: string) => apiPost(`/api/lxc/${name}/${act}`, {}),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["lxc"] }),
-  });
-
-  const remove = useMutation({
-    mutationFn: () => apiDelete(`/api/lxc/${name}`),
-    onSuccess: () => navigate("/lxc"),
-  });
-
   const renameLxc = useMutation({
     mutationFn: (newName: string) => apiPost<{ ok: boolean; name: string }>(`/api/lxc/${name}/rename`, { newName }),
     onSuccess: (result) => {
       setRenameOpen(false);
       qc.invalidateQueries({ queryKey: ["lxc"] });
-      qc.invalidateQueries({ queryKey: ["sidebar", "lxc"] });
       navigate(`/lxc/${encodeURIComponent(result.name)}`);
     },
   });
@@ -816,77 +816,32 @@ export default function LxcDetail() {
   }
 
   if (error || !ct) {
-    return <div className="card p-6 text-red-400">Container not found</div>;
+    return <div className="card p-6 text-red-400">{tr("Container not found")}</div>;
   }
 
   return (
     <div className="space-y-4">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <button onClick={() => navigate("/lxc")} className="text-text-400 hover:text-text-200 transition-colors">
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-            </svg>
-          </button>
-          <div>
-            <h1 className="text-xl font-bold text-text-100">{resourceLabel(ct)}</h1>
-            <div className="flex items-center gap-2 mt-0.5">
-              <StatusBadge state={ct.state} />
-              {locked && <LockBadge reason={lockEntry?.reason} />}
-              {ct.unprivileged === false && (
-                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded border border-amber-700 text-amber-400 bg-amber-900/20">
-                  {t("lxc.privileged", "Privilégié")}
-                </span>
-              )}
-              {ct.ipAddress && <span className="text-xs font-mono text-text-400">{ct.ipAddress}</span>}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {perms?.canPower && ct.state === "stopped" && (
-            <button onClick={() => action.mutate("start")} disabled={action.isPending}
-              className="btn bg-green-900/40 text-green-400 hover:bg-green-900/60 border-green-800">
-              Start
-            </button>
-          )}
-          {perms?.canPower && ct.state === "running" && (
-            <>
-              <button onClick={() => action.mutate("restart")} disabled={action.isPending} className="btn">Restart</button>
-              <button onClick={() => action.mutate("stop")} disabled={action.isPending}
-                className="btn bg-red-900/40 text-red-400 hover:bg-red-900/60 border-red-800">
-                Stop
-              </button>
-            </>
-          )}
-          {perms?.canModify && (
-            <button
-              onClick={() => { setRenameName(ct.name); setRenameOpen(true); }}
-              disabled={renameLxc.isPending || locked}
-              title={locked ? "Ressource verrouillée" : t("action.rename", "Renommer")}
-              className="btn-secondary disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {t("action.rename", "Renommer")}
-            </button>
-          )}
-          {perms?.canModify && ct.unprivileged === false && (
-            <button
-              onClick={() => setUnprivOpen(true)}
-              disabled={makeUnprivileged.isPending || locked || ct.state !== "stopped"}
-              title={ct.state !== "stopped" ? t("lxc.makeUnprivilegedRunning", "Arrêtez le conteneur pour le convertir") : undefined}
-              className="btn-secondary disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {t("lxc.makeUnprivileged", "Convertir en non privilégié")}
-            </button>
-          )}
-          {perms?.canAdmin && <LockButton type="lxc" name={name} />}
-          {perms?.canDelete && <button onClick={() => setDeleteOpen(true)} disabled={locked} title={locked ? "Ressource verrouillée" : undefined}
-            className="btn bg-red-900/20 text-red-400 hover:bg-red-900/40 border-red-900 disabled:opacity-40 disabled:cursor-not-allowed">
-            {t("action.delete")}
-          </button>}
-        </div>
-      </div>
+      <MachineHeader
+        type="lxc"
+        machineKey={ct.name}
+        back={{ to: "/lxc", label: t("nav.lxc") }}
+        label={resourceLabel(ct)}
+        state={ct.state}
+        sub={(ct.ipAddress || ct.unprivileged === false) && (
+          <>
+            {ct.ipAddress}
+            {ct.unprivileged === false && <span className="text-amber-400">{t("lxc.privileged")}</span>}
+          </>
+        )}
+        canLock={perms?.canAdmin}
+        menu={[
+          perms?.canModify && !locked && { label: t("action.rename"), icon: <Pencil className="h-4 w-4" />, onSelect: () => { setRenameName(ct.name); setRenameOpen(true); } },
+          perms?.canModify && !locked && ct.unprivileged === false && ct.state === "stopped" && { label: t("lxc.makeUnprivileged"), icon: <ShieldCheck className="h-4 w-4" />, onSelect: () => setUnprivOpen(true) },
+          perms?.canDelete && !locked && { label: t("modal.deleteContainer"), icon: <Trash2 className="h-4 w-4" />, danger: true, onSelect: () => setDeleteOpen(true) },
+        ]}
+      >
+        {perms?.canPower && <MachinePowerButtons type="lxc" machineKey={ct.name} state={ct.state} name={ct.name} withLabels />}
+      </MachineHeader>
 
       {/* Tabs */}
       <Tabs tabs={tabs} active={tab} onChange={setTab} />
@@ -896,13 +851,13 @@ export default function LxcDetail() {
         {tab === "summary" && <LxcSummaryTab ct={ct} stats={stats} />}
         {tab === "console" && perms?.canConsole && (
           ct.state === "running" ? (
-            <Terminal
+            <Suspense fallback={<LoadingSpinner />}><Terminal
               ticketPath={`/api/lxc/${name}/console-ticket`}
               className="h-[500px]"
-            />
+            /></Suspense>
           ) : (
             <div className="card p-8 text-center text-text-400">
-              Container must be running to access the console.
+              {t("machine.consoleStopped")}
             </div>
           )
         )}
@@ -926,15 +881,10 @@ export default function LxcDetail() {
         )}
       </div>
 
-      <ConfirmModal
-        open={deleteOpen}
-        title={t("modal.deleteContainer")}
-        message={`Delete container "${name}"? This action cannot be undone.`}
-        confirmLabel="Delete"
-        danger
-        onConfirm={() => remove.mutate()}
-        onCancel={() => setDeleteOpen(false)}
-        loading={remove.isPending}
+      <DeleteMachineModal
+        target={deleteOpen ? { type: "lxc", key: ct.name, name: ct.name, running: ct.state !== "stopped" } : null}
+        onClose={() => setDeleteOpen(false)}
+        onDeleted={() => navigate("/lxc")}
       />
 
       <Modal open={unprivOpen} onClose={() => !makeUnprivileged.isPending && setUnprivOpen(false)} title={t("lxc.makeUnprivilegedTitle", "Convertir en conteneur non privilégié")}>
@@ -966,7 +916,7 @@ export default function LxcDetail() {
               placeholder={ct.name}
               autoFocus
             />
-            <p className="text-xs text-text-500 mt-1">Lettre au début, puis lettres, chiffres, tirets ou underscores.</p>
+            <p className="text-xs text-text-500 mt-1">{tr("Starts with a letter, then letters, digits, hyphens or underscores.")}</p>
           </div>
           {renameLxc.isError && <p className="text-xs text-red-400">{String((renameLxc.error as Error)?.message ?? "Erreur")}</p>}
           <div className="flex justify-end gap-2 pt-2">

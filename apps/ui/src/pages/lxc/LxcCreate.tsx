@@ -4,6 +4,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPost } from "../../api/client";
 import type { LxcTemplate, StoragePool } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { tr } from "../../i18nText";
 
 const MAX_LXC_DISK_GB = 65536;
 const INTERNAL_BRIDGES = new Set(["lxcbr0", "virbr0", "docker0"]);
@@ -186,20 +188,20 @@ export default function LxcCreate() {
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("common.details")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("lxc.containerName")} *</label>
               <input
                 className="input"
                 value={form.name}
                 onChange={(e) => set("name", e.target.value)}
-                placeholder="e.g. ct-nginx"
+                placeholder={tr("e.g. ct-nginx")}
                 required
               />
             </div>
             <div>
               <label className="label">{t("lxc.template")} *</label>
-              <select
+              <Select
                 className="input"
                 value={form.template}
                 onChange={(e) => set("template", e.target.value)}
@@ -211,7 +213,7 @@ export default function LxcCreate() {
                     {tmpl.name}{tmpl.size ? ` (${(tmpl.size / 1024 / 1024).toFixed(0)} MB)` : ""}
                   </option>
                 ))}
-              </select>
+              </Select>
               {templates.length === 0 && (
                 <p className="text-xs text-yellow-400 mt-1">{t("lxc.noCachedTemplatesCreate")}</p>
               )}
@@ -234,7 +236,7 @@ export default function LxcCreate() {
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("vm.resources")}</h2>
 
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="label">{t("res.cpu")}</label>
               <input
@@ -272,7 +274,7 @@ export default function LxcCreate() {
 
           <div>
             <label className="label">{t("storage.pool")} *</label>
-            <select
+            <Select
               className="input"
               value={form.storagePool}
               onChange={(e) => set("storagePool", e.target.value)}
@@ -282,37 +284,37 @@ export default function LxcCreate() {
               {pools.map((p) => (
                 <option key={p.name} value={p.name}>{p.name}</option>
               ))}
-            </select>
+            </Select>
           </div>
         </div>
 
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("res.network")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("lxc.networkMode")}</label>
-              <select
+              <Select
                 className="input"
                 value={form.networkMode}
                 onChange={(e) => set("networkMode", e.target.value as "dhcp" | "static")}
               >
                 <option value="dhcp">DHCP</option>
                 <option value="static">{t("lxc.staticIp")}</option>
-              </select>
+              </Select>
             </div>
             <div>
               <label className="label">{t("vm.networkBridge")}</label>
-              <select
+              <Select
                 className="input"
                 value={form.bridge}
                 onChange={(e) => set("bridge", e.target.value)}
               >
-                {bridges.length === 0 && <option value="lxcbr0">lxcbr0 (default)</option>}
+                {bridges.length === 0 && <option value="lxcbr0">{tr("lxcbr0 (default)")}</option>}
                 {bridges.map((b) => (
                   <option key={b} value={b}>{b}</option>
                 ))}
-              </select>
+              </Select>
             </div>
           </div>
 
@@ -326,17 +328,17 @@ export default function LxcCreate() {
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("lxc.dnsMode")}</label>
-              <select
+              <Select
                 className="input"
                 value={form.dnsMode}
                 onChange={(e) => set("dnsMode", e.target.value as "auto" | "custom")}
               >
                 <option value="auto">{t("lxc.dnsAuto")}</option>
                 <option value="custom">{t("lxc.dnsCustom")}</option>
-              </select>
+              </Select>
             </div>
             {form.dnsMode === "custom" && (
               <div>
@@ -352,7 +354,7 @@ export default function LxcCreate() {
           </div>
 
           {form.networkMode === "static" && (
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="label">{t("lxc.ipAddressCidr")}</label>
                 <input
@@ -400,8 +402,8 @@ export default function LxcCreate() {
                 onChange={(e) => set("overwriteSources", e.target.checked)}
               />
               <span className="text-sm text-text-300">
-                Écraser les sources APT avec le dépôt AuxiNux (DEB + VIRTUA KERNEL)
-                <span className="block text-xs text-text-500">Remplace /etc/apt/sources.list par le miroir Debian AuxiNux et ajoute le dépôt kernel Virtua.</span>
+                {tr("Overwrite the APT sources with the AuxiNux repository (DEB + VIRTUA KERNEL)")}
+                <span className="block text-xs text-text-500">{tr("Replaces /etc/apt/sources.list with the AuxiNux Debian mirror and adds the Virtua kernel repository.")}</span>
               </span>
             </label>
           )}

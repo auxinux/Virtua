@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost, apiPut, apiDelete } from "../api/client";
 import { ConfirmModal } from "../components/ui/Modal";
 import { useAuth } from "../utils/useAuth";
+import { DataTable } from "../components/ui/DataTable";
 
 interface DesktopDevice {
   id: string;
@@ -168,7 +169,7 @@ export default function DesktopDevicesPage() {
 
       {/* Paired devices */}
       <div className="card overflow-hidden">
-        <div className="px-5 py-3 border-b border-surface-600 flex items-center justify-between">
+        <div className="px-5 py-3 border-b border-surface-600 flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
           <h2 className="text-sm font-semibold text-text-200">{t("desktop.devicesTitle", "Mes appareils")}</h2>
           <div className="flex items-center gap-3">
             {revokedCount > 0 && (
@@ -184,7 +185,7 @@ export default function DesktopDevicesPage() {
         ) : (devices.data?.length ?? 0) === 0 ? (
           <div className="p-6 text-center text-text-500 text-sm">{t("desktop.noDevices", "Aucun appareil appairé")}</div>
         ) : (
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600 text-text-400">
                 <th className="px-5 py-2 text-left font-medium">{t("desktop.device", "Appareil")}</th>
@@ -219,7 +220,7 @@ export default function DesktopDevicesPage() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         )}
       </div>
 
@@ -228,6 +229,7 @@ export default function DesktopDevicesPage() {
         onClose={() => setConfirmRevokeAll(false)}
         onConfirm={() => revokeAll.mutate()}
         loading={revokeAll.isPending}
+        errorMessage={revokeAll.isError ? (revokeAll.error as Error).message : undefined}
         dangerous
         title={t("desktop.revokeAllTitle", "Tout révoquer")}
         message={t("desktop.revokeAllConfirm", "Révoquer tous les appareils Virtua Desktop de ce compte ? Ils devront se reconnecter.")}

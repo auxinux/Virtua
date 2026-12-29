@@ -6,6 +6,8 @@ import { apiGet, apiDelete, apiPost } from "../../api/client";
 import { ConfirmModal, Modal } from "../../components/ui/Modal";
 import { formatBytes } from "../../utils/formatBytes";
 import type { StoragePool } from "@auxinux/shared";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 interface PoolContentItem {
   name: string;
@@ -70,7 +72,7 @@ export default function PoolDetail() {
   }
 
   if (error || !pool) {
-    return <div className="card p-6 text-red-400">Storage pool not found</div>;
+    return <div className="card p-6 text-red-400">{tr("Storage pool not found")}</div>;
   }
 
   const usedPercent = pool.totalBytes ? (pool.usedBytes / pool.totalBytes) * 100 : 0;
@@ -140,23 +142,23 @@ export default function PoolDetail() {
               ? "bg-surface-700 text-text-500 cursor-not-allowed"
               : "bg-red-900/20 text-red-400 hover:bg-red-900/40"
           }`}
-          title={isRemotePool ? "Remote pool deletion is not available from the primary node yet" : "Delete storage pool"}
+          title={isRemotePool ? tr("Remote pool deletion is not available from the primary node yet") : tr("Delete storage pool")}
         >
-          Delete Pool
+          {tr("Delete Pool")}
         </button>
       </div>
 
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="card p-4">
-          <h3 className="text-sm font-semibold text-text-300 mb-3">Storage Usage</h3>
+          <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("Storage Usage")}</h3>
           <div className="space-y-3">
             <div className="flex justify-between text-sm">
-              <span className="text-text-500">Used</span>
+              <span className="text-text-500">{tr("Used")}</span>
               <span className="font-mono text-text-200">{formatBytes(pool.usedBytes)}</span>
             </div>
             <div className="flex justify-between text-sm">
-              <span className="text-text-500">Free</span>
+              <span className="text-text-500">{tr("Free")}</span>
               <span className="font-mono text-text-200">{formatBytes(pool.freeBytes)}</span>
             </div>
             <div className="flex justify-between text-sm">
@@ -165,7 +167,7 @@ export default function PoolDetail() {
             </div>
             <div>
               <div className="flex justify-between text-xs text-text-500 mb-1">
-                <span>Usage</span>
+                <span>{tr("Usage")}</span>
                 <span>{usedPercent.toFixed(1)}%</span>
               </div>
               <div className="w-full bg-surface-700 rounded-full h-2">
@@ -176,14 +178,14 @@ export default function PoolDetail() {
         </div>
 
         <div className="card p-4">
-          <h3 className="text-sm font-semibold text-text-300 mb-3">Pool Information</h3>
+          <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("Pool Information")}</h3>
           <dl className="space-y-2 text-sm">
             {[
               ["Type", pool.type],
-              ["Enabled", pool.enabled ? "Yes" : "No"],
-              ["Remote Source", pool.mountSource || "—"],
-              ["Filesystem", pool.fstype || "—"],
-              ["Content Types", pool.content?.join(", ") || "—"],
+              [tr("Enabled"), pool.enabled ? tr("Yes") : tr("No")],
+              [tr("Remote Source"), pool.mountSource || "—"],
+              [tr("Filesystem"), pool.fstype || "—"],
+              [tr("Content Types"), pool.content?.join(", ") || "—"],
             ].map(([k, v]) => (
               <div key={String(k)} className="flex justify-between">
                 <dt className="text-text-500">{k}</dt>
@@ -196,19 +198,19 @@ export default function PoolDetail() {
 
       {/* Content */}
       <div>
-        <h2 className="text-sm font-semibold text-text-300 mb-3">Content ({content.length} items)</h2>
+        <h2 className="text-sm font-semibold text-text-300 mb-3">{tr("Content (")}{content.length} {tr("items)")}</h2>
         {content.length === 0 ? (
-          <div className="card p-6 text-center text-text-400 text-sm">Pool is empty</div>
+          <div className="card p-6 text-center text-text-400 text-sm">{tr("Pool is empty")}</div>
         ) : (
           <div className="card overflow-hidden">
-            <table className="w-full text-sm">
+            <DataTable className="w-full text-sm">
               <thead>
                 <tr className="border-b border-surface-600">
-                  <th className="px-4 py-3 text-left text-text-400 font-medium">Name</th>
+                  <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Name")}</th>
                   <th className="px-4 py-3 text-left text-text-400 font-medium">Type</th>
-                  <th className="px-4 py-3 text-left text-text-400 font-medium">Linked To</th>
-                  <th className="px-4 py-3 text-left text-text-400 font-medium">Size</th>
-                  <th className="px-4 py-3 text-left text-text-400 font-medium">Created</th>
+                  <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Linked To")}</th>
+                  <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Size")}</th>
+                  <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Created")}</th>
                   <th className="px-4 py-3 text-right text-text-400 font-medium">Actions</th>
                 </tr>
               </thead>
@@ -246,9 +248,9 @@ export default function PoolDetail() {
                                 ? "border-surface-500 text-text-500 cursor-not-allowed"
                                 : "btn-secondary"
                             }`}
-                            title={isRemotePool ? "Remote download is not available yet through the primary node" : "Download file"}
+                            title={isRemotePool ? tr("Remote download is not available yet through the primary node") : tr("Download file")}
                           >
-                            Download
+                            {tr("Download")}
                           </a>
                         )}
                         <button
@@ -265,14 +267,14 @@ export default function PoolDetail() {
                           }`}
                           title={deleteBlockedTitle(item)}
                         >
-                          Delete
+                          {tr("Delete")}
                         </button>
                       </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </div>
@@ -280,46 +282,48 @@ export default function PoolDetail() {
       <ConfirmModal
         open={deletePoolOpen}
         title={t("modal.deleteStoragePool")}
-        message={`Remove storage pool "${name}" from AuxiNux? The directory will be unmounted but not deleted.`}
-        confirmLabel="Delete"
+        message={tr("Remove storage pool \"{{name}}\" from Virtua? The directory will be unmounted but not deleted.", { name })}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deletePool.mutate()}
         onCancel={() => setDeletePoolOpen(false)}
         loading={deletePool.isPending}
+        errorMessage={deletePool.isError ? (deletePool.error as Error).message : undefined}
       />
 
       <ConfirmModal
         open={!!deleteItem}
         title={t("modal.deleteStorageFile")}
-        message={deleteItem ? `Delete "${deleteItem.name}" from pool "${name}"? This cannot be undone.` : ""}
-        confirmLabel="Delete"
+        message={deleteItem ? tr("Delete \"{{item}}\" from pool \"{{pool}}\"? This cannot be undone.", { item: deleteItem.name, pool: name }) : ""}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deleteItem && deleteContentItem.mutate(deleteItem.path)}
         onCancel={() => setDeleteItem(null)}
         loading={deleteContentItem.isPending}
+        errorMessage={deleteContentItem.isError ? (deleteContentItem.error as Error).message : undefined}
       />
 
       <Modal
         open={!!selectedItem}
         onClose={() => setSelectedItem(null)}
-        title={selectedItem ? `Content Details · ${selectedItem.name}` : "Content Details"}
+        title={selectedItem ? `Content Details · ${selectedItem.name}` : tr("Content Details")}
         size="lg"
         footer={
           <>
             {selectedItem && !selectedItem.synthetic && (
               <a href={downloadUrl(selectedItem)} className="btn-secondary">
-                Download
+                {tr("Download")}
               </a>
             )}
-            <button onClick={() => setSelectedItem(null)} className="btn-secondary">Close</button>
+            <button onClick={() => setSelectedItem(null)} className="btn-secondary">{tr("Close")}</button>
           </>
         }
       >
         {selectedItem && (
           <div className="space-y-4 text-sm">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <div className="text-text-500">Name</div>
+                <div className="text-text-500">{tr("Name")}</div>
                 <div className="text-text-200 font-mono break-all">{selectedItem.name}</div>
               </div>
               <div>
@@ -327,11 +331,11 @@ export default function PoolDetail() {
                 <div className="text-text-200">{typeLabel[selectedItem.type] || selectedItem.type}</div>
               </div>
               <div>
-                <div className="text-text-500">Linked Resource</div>
+                <div className="text-text-500">{tr("Linked Resource")}</div>
                 <div className="text-text-200">
                   {selectedItem.linkedResourceType && selectedItem.linkedResourceName
                     ? `${selectedItem.linkedResourceType.toUpperCase()} · ${selectedItem.linkedResourceName}`
-                    : "Not linked"}
+                    : tr("Not linked")}
                 </div>
               </div>
               <div>
@@ -339,20 +343,20 @@ export default function PoolDetail() {
                 <div className="text-text-200">{selectedItem.relation || "—"}</div>
               </div>
               <div>
-                <div className="text-text-500">Delete Allowed</div>
-                <div className="text-text-200">{canDeleteItem(selectedItem) ? "Yes" : "No"}</div>
+                <div className="text-text-500">{tr("Delete Allowed")}</div>
+                <div className="text-text-200">{canDeleteItem(selectedItem) ? tr("Yes") : "No"}</div>
               </div>
               <div>
-                <div className="text-text-500">Size</div>
+                <div className="text-text-500">{tr("Size")}</div>
                 <div className="text-text-200 font-mono">{formatBytes(selectedItem.size)}</div>
               </div>
               <div>
-                <div className="text-text-500">Created</div>
+                <div className="text-text-500">{tr("Created")}</div>
                 <div className="text-text-200">{selectedItem.createdAt ? new Date(selectedItem.createdAt).toLocaleString() : "—"}</div>
               </div>
             </div>
             <div>
-              <div className="text-text-500 mb-1">Path / Reference</div>
+              <div className="text-text-500 mb-1">{tr("Path / Reference")}</div>
               <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2 text-text-200 font-mono text-xs break-all">
                 {selectedItem.path}
               </div>
@@ -360,8 +364,8 @@ export default function PoolDetail() {
             {selectedItem.synthetic && (
               <div className="text-xs text-text-500">
                 {selectedItem.deletable
-                  ? "This entry is managed by the host service, not a directly browsed file on disk."
-                  : "This entry is a linked metadata record, not a directly browsed file on disk."}
+                  ? tr("This entry is managed by the host service, not a directly browsed file on disk.")
+                  : tr("This entry is a linked metadata record, not a directly browsed file on disk.")}
               </div>
             )}
           </div>

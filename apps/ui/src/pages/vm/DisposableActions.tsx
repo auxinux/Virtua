@@ -4,12 +4,13 @@ import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { apiPost } from "../../api/client";
 import type { VmDisposableInfo } from "@auxinux/shared";
+import { tr } from "../../i18nText";
 
 export type DisposableStopAction = "discard" | "reset" | "keep" | "convert";
 
 /** "Bêta" pill shown next to every disposable-VM entry point. */
 export function BetaBadge() {
-  return <span className="ml-2 rounded bg-amber-900/40 border border-amber-700/50 px-1.5 py-0.5 text-2xs font-semibold uppercase text-amber-300">bêta</span>;
+  return <span className="ml-2 rounded bg-amber-900/40 border border-amber-700/50 px-1.5 py-0.5 text-2xs font-semibold uppercase text-amber-300">{tr("beta")}</span>;
 }
 
 /**

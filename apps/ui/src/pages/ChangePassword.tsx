@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiPost } from "../api/client";
+import { tr } from "../i18nText";
 
 export default function ChangePassword() {
   const { t } = useTranslation();
@@ -26,13 +27,13 @@ export default function ChangePassword() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-    if (newPass !== confirm) { setError("Passwords do not match"); return; }
-    if (newPass.length < 8) { setError("Password must be at least 8 characters"); return; }
+    if (newPass !== confirm) { setError(tr("Passwords do not match")); return; }
+    if (newPass.length < 8) { setError(tr("Password must be at least 8 characters")); return; }
     change.mutate();
   };
 
   return (
-    <div className="min-h-screen bg-surface-950 flex items-center justify-center p-4">
+    <div className="min-h-[100dvh] bg-surface-950 flex items-center justify-center p-4">
       <div className="w-full max-w-sm">
         <div className="flex flex-col items-center mb-8">
           <div className="w-12 h-12 rounded-xl bg-yellow-900/30 border border-yellow-700 flex items-center justify-center mb-4">
@@ -47,7 +48,7 @@ export default function ChangePassword() {
         <div className="card p-6">
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="label">Current Password</label>
+              <label className="label">{tr("Current Password")}</label>
               <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} className="input" />
             </div>
             <div>
@@ -55,7 +56,7 @@ export default function ChangePassword() {
               <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} className="input" />
             </div>
             <div>
-              <label className="label">Confirm New Password</label>
+              <label className="label">{tr("Confirm New Password")}</label>
               <input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} className="input" />
             </div>
 

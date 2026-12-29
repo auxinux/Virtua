@@ -1,10 +1,14 @@
-import React, { useMemo, useState } from "react";
+import React, { Suspense, lazy, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet } from "../api/client";
 import { Modal } from "../components/ui/Modal";
-import { Terminal } from "../components/Terminal";
 import type { AptUpdateStatus, HostServiceStatus, LxcRootfsAuditReport } from "@auxinux/shared";
+import { DataTable } from "../components/ui/DataTable";
+import { tr } from "../i18nText";
+import { LoadingSpinner } from "../components/ui/LoadingSpinner";
+
+const Terminal = lazy(() => import("../components/Terminal").then((m) => ({ default: m.Terminal })));
 
 interface HealthPageProps {
   servicesPath?: string;
@@ -54,7 +58,7 @@ export default function HealthPage({
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
         <div>
           <h1 className="text-xl font-bold text-text-100">{title ?? t("node.health")}</h1>
           <p className="text-sm text-text-500">{subtitle ?? t("health.subtitle")}</p>
@@ -83,11 +87,11 @@ export default function HealthPage({
 
       <div className="grid grid-cols-1 xl:grid-cols-[1.3fr_0.7fr] gap-4">
         <div className="card overflow-hidden">
-          <div className="px-4 py-3 border-b border-surface-600 flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-surface-600 flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
             <h2 className="text-sm font-semibold text-text-300">{t("health.services")}</h2>
             <span className="text-xs text-text-500">{t("health.autoRefresh")}</span>
           </div>
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-2 text-left text-text-400 font-medium">{t("health.service")}</th>
@@ -119,7 +123,7 @@ export default function HealthPage({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
 
         <div className="space-y-4">
@@ -167,7 +171,7 @@ export default function HealthPage({
       <Modal
         open={!!maintenanceCommand}
         onClose={() => setMaintenanceCommand(null)}
-        title={maintenanceCommand ? `Maintenance Terminal · ${maintenanceCommand}` : "Maintenance Terminal"}
+        title={maintenanceCommand ? `Maintenance Terminal · ${maintenanceCommand}` : tr("Maintenance Terminal")}
         size="xl"
       >
         {maintenanceCommand && (
@@ -176,7 +180,7 @@ export default function HealthPage({
               {t("health.maintenanceTerminalHint")}
             </p>
             <div className="card p-2" style={{ height: "70vh" }}>
-              <Terminal ticketPath={ticketPath} ticketBody={{ initialCommand: maintenanceCommand }} className="h-full" />
+              <Suspense fallback={<LoadingSpinner />}><Terminal ticketPath={ticketPath} ticketBody={{ initialCommand: maintenanceCommand }} className="h-full" /></Suspense>
             </div>
           </div>
         )}

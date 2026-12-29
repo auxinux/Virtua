@@ -47,7 +47,6 @@ export function DisplayNameCard({ type, id, realName, className = "" }: DisplayN
       setEditing(false);
       // The label feeds the sidebar and every list, so refresh them too.
       qc.invalidateQueries({ queryKey: ["displayName", type, id] });
-      qc.invalidateQueries({ queryKey: ["sidebar"] });
       qc.invalidateQueries({ queryKey: [type === "vm" ? "vms" : type] });
     },
   });

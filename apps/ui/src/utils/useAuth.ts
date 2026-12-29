@@ -96,8 +96,10 @@ export function useAuth() {
     queryKey: ["auth", "capabilities"],
     queryFn: () => apiGet<AuthCapabilities>("/api/auth/capabilities"),
     retry: false,
-    staleTime: 0,
-    refetchOnMount: "always",
+    // Every page and panel mounts this hook: without a freshness window each
+    // navigation asked again. The API checks every request anyway.
+    staleTime: 30_000,
+    refetchInterval: 60_000,
     refetchOnWindowFocus: true,
   });
 

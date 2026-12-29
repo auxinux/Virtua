@@ -1,5 +1,7 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import ReactDOM from "react-dom";
+import { useTranslation } from "react-i18next";
+import { X } from "lucide-react";
 
 interface ModalProps {
   open: boolean;
@@ -17,34 +19,63 @@ const sizes = {
   xl: "max-w-2xl",
 };
 
+const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+/** Dialog; a sheet at the bottom of the screen on a phone. The body scrolls,
+ *  the title and the buttons stay visible whatever the length of the form. */
 export function Modal({ open, onClose, title, children, size = "md", footer }: ModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const { t } = useTranslation();
+  // Callers pass inline functions: the effect below must not rerun for them.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    if (open) document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [open, onClose]);
+    if (!open) return;
+    const before = document.activeElement as HTMLElement | null;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
+    const onKey = (event: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll("[data-modal]");
+      if (dialogs[dialogs.length - 1] !== dialogRef.current) return; // a dialog above this one
+      if (event.key === "Escape") closeRef.current();
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const items = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const edge = event.shiftKey ? items[0] : items[items.length - 1];
+      if (document.activeElement === edge || !dialogRef.current.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? items[items.length - 1] : items[0]).focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      before?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 
   return ReactDOM.createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      {/* Backdrop */}
+    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
       <div className="absolute inset-0 bg-black/70" onClick={onClose} />
-      {/* Dialog */}
-      <div className={`relative z-10 w-full ${sizes[size]} bg-surface-700 border border-surface-500 rounded-lg shadow-2xl animate-fade-in`}>
-        {/* Header */}
-        <div className="flex items-center justify-between px-4 py-3 border-b border-surface-500">
-          <h2 className="text-sm font-semibold text-text-100">{title}</h2>
-          <button onClick={onClose} className="text-text-500 hover:text-text-200 transition-colors p-1 rounded hover:bg-surface-600">
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
+      <div
+        ref={dialogRef}
+        data-modal
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className={`relative z-10 flex max-h-[92dvh] w-full flex-col rounded-t-2xl border border-surface-500 bg-surface-700 shadow-2xl outline-none animate-fade-in sm:max-h-[calc(100dvh-2rem)] sm:rounded-lg ${sizes[size]} max-sm:max-w-none`}
+      >
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-surface-500 px-4 py-2.5">
+          <h2 id={titleId} className="min-w-0 truncate text-sm font-semibold text-text-100">{title}</h2>
+          <button type="button" onClick={onClose} className="icon-btn -mr-2" aria-label={t("tasks.close")}><X className="h-5 w-5" /></button>
         </div>
-        {/* Body */}
-        <div className="px-4 py-4">{children}</div>
-        {/* Footer */}
-        {footer && <div className="px-4 py-3 border-t border-surface-500 flex justify-end gap-2">{footer}</div>}
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">{children}</div>
+        {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-surface-500 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">{footer}</div>}
       </div>
     </div>,
     document.body
@@ -63,6 +94,9 @@ export interface ConfirmModalProps {
   danger?: boolean;
   loading?: boolean;
   errorMessage?: string;
+  /** Text to type before the button opens: for what cannot be undone. */
+  requireText?: string;
+  children?: React.ReactNode;
 }
 
 export function ConfirmModal({
@@ -72,12 +106,21 @@ export function ConfirmModal({
   onConfirm,
   title,
   message,
-  confirmLabel = "Confirm",
+  confirmLabel,
   dangerous = false,
   danger = false,
   loading = false,
   errorMessage,
+  requireText,
+  children,
 }: ConfirmModalProps) {
+  const { t } = useTranslation();
+  const [typed, setTyped] = useState("");
+  // The caller's mutation keeps its last error: only show one raised since this dialog opened.
+  const [tried, setTried] = useState(false);
+  useEffect(() => { setTyped(""); setTried(false); }, [open, requireText]);
+  const confirm = () => { setTried(true); onConfirm(); };
+  const armed = !requireText || typed.trim() === requireText;
   const handleClose = onCancel ?? onClose ?? (() => {});
   const isDangerous = dangerous || danger;
   return (
@@ -88,20 +131,33 @@ export function ConfirmModal({
       size="sm"
       footer={
         <>
-          <button onClick={handleClose} className="btn-secondary" disabled={loading}>Cancel</button>
+          <button onClick={handleClose} className="btn-secondary" disabled={loading}>{t("action.cancel")}</button>
           <button
-            onClick={onConfirm}
+            onClick={confirm}
             className={isDangerous ? "btn-danger" : "btn-primary"}
-            disabled={loading}
+            disabled={loading || !armed}
           >
-            {loading ? "..." : confirmLabel}
+            {loading ? "…" : confirmLabel ?? t("action.confirm")}
           </button>
         </>
       }
     >
       <div className="space-y-3">
-        <p className="text-sm text-text-300">{message}</p>
-        {errorMessage && (
+        <p className="text-sm text-text-300 [overflow-wrap:anywhere]">{message}</p>
+        {children}
+        {requireText && (
+          <label className="block space-y-1.5 text-sm text-text-300">
+            <span>{t("modal.typeToConfirm")} <strong className="select-all font-mono text-text-100 [overflow-wrap:anywhere]">{requireText}</strong></span>
+            <input
+              className="input"
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+              onKeyDown={(event) => { if (event.key === "Enter" && armed && !loading) confirm(); }}
+              autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+            />
+          </label>
+        )}
+        {errorMessage && tried && !loading && (
           <p className="text-sm text-red-300 border border-red-900/60 bg-red-950/30 rounded px-3 py-2">
             {errorMessage}
           </p>

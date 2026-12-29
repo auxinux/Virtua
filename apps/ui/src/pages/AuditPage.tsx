@@ -4,6 +4,9 @@ import { apiGet, apiDelete } from "../api/client";
 import type { AuditLog, TaskProgress } from "@auxinux/shared";
 import { ScopeNotice } from "../components/ui/ScopeNotice";
 import { useTranslation } from "react-i18next";
+import { DataTable } from "../components/ui/DataTable";
+import { confirmAction } from "../components/ui/confirmAction";
+import { Tabs } from "../components/ui/Tabs";
 
 const RESULT_COLORS: Record<string, string> = {
   success: "text-green-400",
@@ -47,7 +50,7 @@ export default function AuditPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
         <h1 className="text-xl font-bold text-text-100">{t("logs.title")}</h1>
       </div>
 
@@ -55,22 +58,7 @@ export default function AuditPage() {
         {t("scope.auditControlPlaneDesc")}
       </ScopeNotice>
 
-      <div className="flex gap-1 border-b border-surface-600">
-        {tabs.map((tb) => (
-          <button
-            key={tb.id}
-            onClick={() => setTab(tb.id)}
-            className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${
-              tab === tb.id
-                ? "border-accent-blue text-text-100"
-                : "border-transparent text-text-400 hover:text-text-200"
-            }`}
-          >
-            {tb.locked && <span className="mr-1">🔒</span>}
-            {tb.label}
-          </button>
-        ))}
-      </div>
+      <Tabs tabs={tabs.map((tb) => ({ id: tb.id, label: `${tb.locked ? "🔒 " : ""}${tb.label}` }))} active={tab} onChange={(id) => setTab(id as typeof tab)} />
 
       {tab === "tasks" && <TasksTab />}
       {tab === "audit" && <AuditTab category="general" clearable />}
@@ -99,7 +87,7 @@ function TasksTab() {
       <div className="flex items-center justify-between">
         <span className="text-sm text-text-500">{tasks.length} {t("logs.tasksCount")}</span>
         <button
-          onClick={() => { if (confirm(t("logs.confirmClearTasks"))) clear.mutate(); }}
+          onClick={() => void confirmAction({ title: t("logs.clear"), message: t("logs.confirmClearTasks"), confirmLabel: t("logs.clear") }).then((ok) => ok && clear.mutate())}
           disabled={clear.isPending}
           className="btn text-xs disabled:opacity-40"
         >
@@ -110,7 +98,7 @@ function TasksTab() {
         <Spinner />
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <Th>{t("logs.colTime")}</Th>
@@ -144,7 +132,7 @@ function TasksTab() {
               ))}
               {tasks.length === 0 && <EmptyRow colSpan={6} text={t("logs.noTasks")} />}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
     </div>
@@ -193,7 +181,7 @@ function AuditTab({ category, clearable }: { category: "general" | "security"; c
           <span className="text-sm text-text-500">{total} {t("logs.eventsCount")}</span>
           {clearable && (
             <button
-              onClick={() => { if (confirm(t("logs.confirmClearAudit"))) clear.mutate(); }}
+              onClick={() => void confirmAction({ title: t("logs.clear"), message: t("logs.confirmClearAudit"), confirmLabel: t("logs.clear") }).then((ok) => ok && clear.mutate())}
               disabled={clear.isPending}
               className="btn text-xs disabled:opacity-40"
             >
@@ -207,7 +195,7 @@ function AuditTab({ category, clearable }: { category: "general" | "security"; c
         <Spinner />
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <Th>{t("logs.colTime")}</Th>
@@ -243,7 +231,7 @@ function AuditTab({ category, clearable }: { category: "general" | "security"; c
               ))}
               {logs.length === 0 && <EmptyRow colSpan={7} text={t("logs.noLogs")} />}
             </tbody>
-          </table>
+          </DataTable>
 
           {totalPages > 1 && (
             <div className="flex items-center justify-between px-4 py-3 border-t border-surface-600">

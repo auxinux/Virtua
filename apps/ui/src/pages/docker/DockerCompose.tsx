@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost, apiPut, apiDelete } from "../../api/client";
 import { ConfirmModal } from "../../components/ui/Modal";
 import type { DockerComposeProject, DockerComposeService } from "@auxinux/shared";
+import { DataTable } from "../../components/ui/DataTable";
 
 interface ComposeDetail {
   name: string;
@@ -217,7 +218,7 @@ export default function DockerCompose() {
             ) : selected && detail ? (
               <>
                 <div className="card p-4">
-                  <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
                     <h2 className="text-sm font-semibold text-text-200">{selected}</h2>
                     <div className="flex items-center gap-2">
                       <button className="btn btn-sm" disabled={busy} onClick={() => up.mutate(selected)}>{t("docker.composeUp")}</button>
@@ -230,7 +231,7 @@ export default function DockerCompose() {
                   {detail.services.length > 0 && (
                     <div className="mb-4">
                       <h3 className="text-xs font-semibold text-text-400 mb-2">{t("docker.composePs")}</h3>
-                      <table className="w-full text-sm">
+                      <DataTable className="w-full text-sm">
                         <thead>
                           <tr className="border-b border-surface-600">
                             <th className="py-1.5 text-left text-text-400 font-medium">{t("common.name")}</th>
@@ -247,7 +248,7 @@ export default function DockerCompose() {
                             </tr>
                           ))}
                         </tbody>
-                      </table>
+                      </DataTable>
                     </div>
                   )}
 
@@ -304,6 +305,7 @@ export default function DockerCompose() {
         onConfirm={() => deleteTarget && remove.mutate(deleteTarget)}
         onCancel={() => setDeleteTarget(null)}
         loading={remove.isPending}
+        errorMessage={remove.isError ? (remove.error as Error).message : undefined}
       />
     </div>
   );

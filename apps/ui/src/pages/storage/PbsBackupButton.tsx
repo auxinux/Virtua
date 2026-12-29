@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost } from "../../api/client";
 import { Modal } from "../../components/ui/Modal";
 import { useAuth } from "../../utils/useAuth";
+import { Select } from "../../components/ui/Select";
+import { tr } from "../../i18nText";
 
 type Remote = { id: number; name: string; datastore: string };
 
@@ -44,38 +46,38 @@ export default function PbsBackupButton({ kind, name, className = "btn-secondary
 
   return (
     <>
-      <button onClick={() => setOpen(true)} className={className}>Back up to PBS</button>
+      <button onClick={() => setOpen(true)} className={className}>{tr("Back up to PBS")}</button>
       <Modal
         open={open}
         onClose={close}
-        title={`Back up ${name} to Proxmox Backup Server`}
+        title={tr("Back up {{name}} to Proxmox Backup Server", { name })}
         footer={started ? (
-          <button onClick={close} className="btn-primary">Close</button>
+          <button onClick={close} className="btn-primary">{tr("Close")}</button>
         ) : (
           <>
-            <button onClick={close} className="btn-secondary">Cancel</button>
+            <button onClick={close} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => backup.mutate()} disabled={backup.isPending} className="btn-primary">
-              {backup.isPending ? "Starting..." : "Back up"}
+              {backup.isPending ? tr("Starting...") : tr("Back up")}
             </button>
           </>
         )}
       >
         <div className="space-y-3">
           {started ? (
-            <div className="text-sm text-green-400">Backup started. Follow its progress in the task panel.</div>
+            <div className="text-sm text-green-400">{tr("Backup started. Follow its progress in the task panel.")}</div>
           ) : (
             <>
               <div>
                 <label className="label">Destination</label>
-                <select value={remoteId ?? remotes[0]?.id} onChange={(e) => setRemoteId(Number(e.target.value))} className="select">
+                <Select value={remoteId ?? remotes[0]?.id} onChange={(e) => setRemoteId(Number(e.target.value))} className="select">
                   {remotes.map((r) => <option key={r.id} value={r.id}>{r.name} — {r.datastore}</option>)}
-                </select>
+                </Select>
               </div>
               <p className="text-xs text-text-500">
                 {kind === "vm"
-                  ? "A running VM keeps running: its disks are frozen on temporary overlays during the upload, then merged back."
-                  : "A running container is archived live, like the local hot backup."}
-                {" "}Only changed chunks are sent to the PBS after the first backup.
+                  ? tr("A running VM keeps running: its disks are frozen on temporary overlays during the upload, then merged back.")
+                  : tr("A running container is archived live, like the local hot backup.")}
+                {" "}{tr("Only changed chunks are sent to the PBS after the first backup.")}
               </p>
             </>
           )}

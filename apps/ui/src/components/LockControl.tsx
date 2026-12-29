@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { apiDelete, apiGet, apiPost } from "../api/client";
+import { toastError } from "./ui/Toaster";
 
 export type LockResourceType = "vm" | "lxc" | "docker";
 
@@ -35,10 +37,12 @@ export function useResourceLock(type: LockResourceType, name: string | undefined
   const lock = useMutation({
     mutationFn: (reason?: string) => apiPost(`/api/locks/${type}/${encodeURIComponent(name ?? "")}`, reason ? { reason } : {}),
     onSuccess: invalidate,
+    onError: toastError,
   });
   const unlock = useMutation({
     mutationFn: () => apiDelete(`/api/locks/${type}/${encodeURIComponent(name ?? "")}`),
     onSuccess: invalidate,
+    onError: toastError,
   });
 
   return { locked: !!entry, lockEntry: entry, lock, unlock, busy: lock.isPending || unlock.isPending };
@@ -58,28 +62,30 @@ function LockIcon({ open = false }: { open?: boolean }) {
 
 /** Small "Verrouillé" badge shown next to a resource title when locked. */
 export function LockBadge({ reason }: { reason?: string | null }) {
+  const { t } = useTranslation();
   return (
     <span
-      title={reason || "Ressource prioritaire/sensible — modification et suppression bloquées"}
+      title={reason || t("lock.help")}
       className="inline-flex items-center gap-1 text-2xs text-amber-300 bg-amber-900/20 border border-amber-800/40 rounded px-1.5 py-0.5"
     >
-      <LockIcon /> Verrouillé
+      <LockIcon /> {t("lock.locked")}
     </span>
   );
 }
 
 /** Lock / unlock toggle. Only render when the user may administer the resource. */
 export function LockButton({ type, name }: { type: LockResourceType; name: string | undefined }) {
+  const { t } = useTranslation();
   const { locked, lockEntry, lock, unlock, busy } = useResourceLock(type, name);
   if (locked) {
     return (
       <button
         onClick={() => unlock.mutate()}
         disabled={busy}
-        title={lockEntry?.reason || "Déverrouiller cette ressource"}
-        className="btn-secondary btn-sm"
+        title={lockEntry?.reason || t("lock.help")}
+        className="btn-secondary"
       >
-        <LockIcon open /> Déverrouiller
+        <LockIcon open /> {t("lock.unlock")}
       </button>
     );
   }
@@ -87,10 +93,10 @@ export function LockButton({ type, name }: { type: LockResourceType; name: strin
     <button
       onClick={() => lock.mutate(undefined)}
       disabled={busy}
-      title="Marquer prioritaire/sensible et bloquer modification + suppression"
-      className="btn-secondary btn-sm"
+      title={t("lock.lockHelp")}
+      className="btn-secondary"
     >
-      <LockIcon /> Verrouiller
+      <LockIcon /> {t("lock.lock")}
     </button>
   );
 }

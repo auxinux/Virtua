@@ -9,6 +9,9 @@ import { useAuth } from "../../utils/useAuth";
 import { formatBytes, formatDate } from "../../utils/formatBytes";
 import type { BaseInfo, DepotBaseEntry, QemuVm, StoragePool } from "@auxinux/shared";
 import { BetaBadge, DisposableStopChoices } from "./DisposableActions";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 const OS_LABELS: Record<string, string> = { windows11: "Windows 11", debian13: "Debian 13", other: "Système" };
 
@@ -59,7 +62,7 @@ export default function DisposablePage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
         <div>
           <h1 className="text-xl font-bold text-text-100 flex items-center">{t("disposable.title", "VM jetables")}<BetaBadge /></h1>
           <p className="text-xs text-text-500 mt-1">
@@ -73,7 +76,7 @@ export default function DisposablePage() {
       {error && <div className="rounded border border-red-800 bg-red-900/30 px-3 py-2 text-sm text-red-400">{error}</div>}
 
       <section className="card p-5 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
           <h2 className="text-sm font-semibold text-text-300">{t("disposable.bases", "Bases")}</h2>
           {isAdmin && (
             <button className="btn-secondary text-sm" onClick={() => setMakeBaseOpen(true)}>
@@ -88,7 +91,7 @@ export default function DisposablePage() {
             {t("disposable.noBase", "Aucune base sur ce nœud. Importez-en une du dépôt AuxiNux, faites-en une à partir d'une VM arrêtée, ou utilisez la création rapide avec « Préparer comme base jetable ».")}
           </p>
         ) : (
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="text-left text-text-500 text-xs">
                 <th className="py-2">{t("common.name")}</th>
@@ -107,7 +110,7 @@ export default function DisposablePage() {
                     <div className="text-2xs text-text-500 font-mono">{base.id} · {base.source === "depot" ? t("disposable.fromDepot", "dépôt") : t("disposable.local", "local")} · {base.createdAt ? formatDate(base.createdAt) : "—"}</div>
                   </td>
                   <td className="text-text-300">{OS_LABELS[base.os] ?? base.os} · {base.architecture.toUpperCase()}</td>
-                  <td className="text-text-400 text-xs">{base.cpu} vCPU · {base.memoryMib} Mio · {base.diskGib} Gio{base.secureBoot ? " · Secure Boot" : ""}{base.tpm2 ? " · TPM" : ""}</td>
+                  <td className="text-text-400 text-xs">{base.cpu} vCPU · {base.memoryMib} {tr("MiB ·")} {base.diskGib} {tr("GiB")}{base.secureBoot ? " · Secure Boot" : ""}{base.tpm2 ? " · TPM" : ""}</td>
                   <td className="text-text-400">{formatBytes(base.sizeBytes)}</td>
                   <td className="text-text-400 text-xs">{base.inUse > 0 ? base.usedBy.join(", ") : "—"}</td>
                   <td className="text-right whitespace-nowrap space-x-2">
@@ -123,7 +126,7 @@ export default function DisposablePage() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         )}
       </section>
 
@@ -186,6 +189,7 @@ export default function DisposablePage() {
         confirmLabel={t("action.delete", "Supprimer")}
         dangerous
         loading={removeBase.isPending}
+        errorMessage={removeBase.isError ? (removeBase.error as Error).message : undefined}
       />
     </div>
   );
@@ -252,18 +256,18 @@ function LaunchModal({ base, onClose, onLaunched }: { base: BaseInfo | null; onC
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={`jetable-${base?.os ?? "vm"}-1`} />
           <p className="text-xs text-text-500 mt-1">{t("disposable.nameHelp", "Laissez vide pour un nom automatique.")}</p>
         </div>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="label">{t("storage.pool")}</label>
-            <select className="select" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
+            <Select className="select" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
               {vmPools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           </div>
           <div>
             <label className="label">{t("vm.networkBridge")}</label>
-            <select className="select" value={bridge} onChange={(e) => setBridge(e.target.value)} disabled={noNetwork}>
+            <Select className="select" value={bridge} onChange={(e) => setBridge(e.target.value)} disabled={noNetwork}>
               {(bridges.data ?? [bridge]).map((b) => <option key={b} value={b}>{b}</option>)}
-            </select>
+            </Select>
           </div>
         </div>
         <label className="flex items-start gap-2 cursor-pointer">
@@ -318,20 +322,20 @@ function MakeBaseModal({ open, vms, onClose, onStarted }: { open: boolean; vms: 
       <div className="space-y-3">
         <div>
           <label className="label">{t("disposable.sourceVm", "VM source (arrêtée)")}</label>
-          <select className="select" value={vmName} onChange={(e) => setVmName(e.target.value)}>
+          <Select className="select" value={vmName} onChange={(e) => setVmName(e.target.value)}>
             <option value="">— {t("common.select")} —</option>
             {stopped.map((vm) => <option key={vm.name} value={vm.name}>{vm.displayName || vm.name}</option>)}
-          </select>
+          </Select>
           {stopped.length === 0 && <p className="text-xs text-text-500 mt-1">{t("disposable.noStoppedVm", "Aucune VM arrêtée : arrêtez la VM à copier.")}</p>}
         </div>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="label">{t("disposable.system", "Système")}</label>
-            <select className="select" value={os} onChange={(e) => setOs(e.target.value)}>
+            <Select className="select" value={os} onChange={(e) => setOs(e.target.value)}>
               <option value="debian13">Debian 13</option>
               <option value="windows11">Windows 11</option>
               <option value="other">{t("disposable.otherOs", "Autre")}</option>
-            </select>
+            </Select>
           </div>
           <div>
             <label className="label">{t("disposable.label", "Nom de la base")}</label>

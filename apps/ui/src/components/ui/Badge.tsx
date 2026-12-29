@@ -20,7 +20,7 @@ const variants: Record<BadgeVariant, string> = {
 
 const dots: Partial<Record<BadgeVariant, string>> = {
   running:    "bg-green-400",
-  stopped:    "bg-red-400",
+  stopped:    "bg-text-500",
   paused:     "bg-yellow-400",
   active:     "bg-green-400",
   inactive:   "bg-surface-400",
@@ -37,7 +37,7 @@ interface BadgeProps {
 
 export function Badge({ variant = "default", children, dot = false, className = "" }: BadgeProps) {
   return (
-    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-2xs font-medium ${variants[variant]} ${className}`}>
+    <span className={`inline-flex items-center gap-1 whitespace-nowrap px-1.5 py-0.5 rounded text-2xs font-medium ${variants[variant]} ${className}`}>
       {dot && dots[variant] && (
         <span className={`w-1.5 h-1.5 rounded-full ${dots[variant]} inline-block`} />
       )}

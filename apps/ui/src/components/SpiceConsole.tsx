@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { SpiceMainConn, sendCtrlAltDel } from "spice-client";
 import { useTranslation } from "react-i18next";
 import { apiPost } from "../api/client";
+import { ConsoleStatus } from "./ConsoleStatus";
 import { installSpiceAudioFallback, resumeSpiceAudio } from "./spiceAudioFallback";
 
 installSpiceAudioFallback();
@@ -23,12 +24,15 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
   const [status, setStatus] = useState(() => t("msg.connectionConnecting"));
   const [statusVisible, setStatusVisible] = useState(true);
   const [connected, setConnected] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [session, setSession] = useState(0); // bumped to connect again
   const [audioAvailable, setAudioAvailable] = useState(false);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const toolbar = toolbarId ? document.getElementById(toolbarId) : null;
 
   useLayoutEffect(() => {
     let disposed = false;
+    setFailed(false);
     let statusTimer: number | null = null;
     let fitObserver: MutationObserver | null = null;
     let resizeObserver: ResizeObserver | null = null;
@@ -140,9 +144,11 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
           },
           onerror: (error: Error) => {
             if (disposed) return;
+            if (statusTimer) window.clearTimeout(statusTimer);
             setStatus(error?.message || t("msg.connectionFailed"));
             setStatusVisible(true);
             setConnected(false);
+            setFailed(true);
           },
         });
         connRef.current = conn;
@@ -159,6 +165,7 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
         if (disposed) return;
         setStatus(error instanceof Error ? error.message : t("msg.connectionFailed"));
         setStatusVisible(true);
+        setFailed(true);
       }
     };
 
@@ -180,18 +187,14 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
       disconnectCurrent();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screenId, t, ticketPath]);
+  }, [screenId, t, ticketPath, session]);
 
   return (
-    <div className={`relative h-full min-h-[320px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>
+    <div className={`relative h-full min-h-[240px] overflow-hidden bg-black ${bare ? "" : "rounded-lg"} ${className}`}>
       <div ref={containerRef} className="h-full w-full">
         <div id={screenId} className="flex h-full w-full items-center justify-center" />
       </div>
-      {statusVisible && (
-        <div className="absolute left-3 top-3 rounded bg-black/65 px-2 py-1 text-xs text-white">
-          {status}
-        </div>
-      )}
+      {statusVisible && <ConsoleStatus text={status} onReconnect={failed ? () => setSession((value) => value + 1) : undefined} />}
       {connected && toolbar && createPortal(
         <div className="flex items-center gap-2">
           {(audioAvailable || connected) && !audioPlaying && (
@@ -209,7 +212,7 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
               }}
               className="rounded bg-black/65 px-2 py-1 text-xs text-white hover:bg-black/80"
             >
-              Activer le son
+              {t("console.enableSound")}
             </button>
           )}
           <button
@@ -217,7 +220,7 @@ export function SpiceConsole({ ticketPath, className = "", bare = false, toolbar
             onClick={() => connRef.current && sendCtrlAltDel(connRef.current)}
             className="rounded bg-black/65 px-2 py-1 text-xs text-white hover:bg-black/80"
           >
-            Ctrl+Alt+Suppr
+            {t("console.ctrlAltDel")}
           </button>
         </div>,
         toolbar,

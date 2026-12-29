@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost } from "../api/client";
 import i18n, { changeAppLanguage, getAvailableLanguages, type UiLanguage } from "../i18n";
 import auxinuxLogo from "../assets/logo-AuxiNux.png";
+import { Select } from "../components/ui/Select";
 
 export default function Login() {
   const { t } = useTranslation();
@@ -73,10 +74,10 @@ export default function Login() {
   const backToCredentials = () => { setMfa(null); setCode(""); setError(""); };
 
   return (
-    <div className="min-h-screen bg-surface-950 flex items-center justify-center p-4">
+    <div className="min-h-[100dvh] bg-surface-950 flex items-center justify-center p-4">
       <div className="w-full max-w-sm">
         <div className="flex justify-end mb-3">
-          <select
+          <Select
             value={i18n.language.toUpperCase()}
             onChange={(e) => { void changeAppLanguage(e.target.value); }}
             className="bg-surface-800 border border-surface-600 rounded px-2 py-1 text-xs text-text-300"
@@ -87,7 +88,7 @@ export default function Login() {
                 {language.code} · {language.nativeName}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
 
         {/* Logo */}

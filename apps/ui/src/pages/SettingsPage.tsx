@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Link, useLocation, useParams } from "react-router-dom";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPut, apiPost, apiDelete } from "../api/client";
@@ -9,6 +9,10 @@ import { MfaSettingsCard } from "../components/settings/MfaSettingsCard";
 import { VirtuaOsSettingsCard } from "../components/settings/VirtuaOsSettingsCard";
 import { applyTheme, getStoredTheme, type AppTheme } from "../utils/theme";
 import type { DatacenterConfig, DatacenterJoinToken, DatacenterNode } from "@auxinux/shared";
+import { Tabs } from "../components/ui/Tabs";
+import { Select } from "../components/ui/Select";
+import { confirmAction } from "../components/ui/confirmAction";
+import { tr } from "../i18nText";
 
 interface Settings {
   siteName?: string;
@@ -107,6 +111,7 @@ export default function SettingsPage() {
   const location = useLocation();
   const { name: routeNodeName } = useParams();
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [settings, setSettings] = useState<Settings>({});
   const [saved, setSaved] = useState(false);
   const [rebootOpen, setRebootOpen] = useState(false);
@@ -172,6 +177,12 @@ export default function SettingsPage() {
     queryKey: ["settings", isNodeSettingsRoute ? targetNodeName : "local"],
     queryFn: () => apiGet<Settings>(isNodeSettingsRoute ? `/api/nodes/${encodeURIComponent(targetNodeName)}/settings` : "/api/settings"),
     enabled: !isNodeSettingsRoute || !!targetNodeName,
+  });
+
+  const { data: hostInfo } = useQuery<{ hostname: string }>({
+    queryKey: ["system", "info"],
+    queryFn: () => apiGet("/api/system/info"),
+    staleTime: 60_000,
   });
 
   const { data: resourceCatalog = [] } = useQuery<ResourceCatalogEntry[]>({
@@ -433,6 +444,18 @@ export default function SettingsPage() {
     ? (nodes.find((node) => node.name === targetNodeName)?.displayName || targetNodeName)
     : undefined;
 
+  // A node reached through the datacenter only offers what the API can set there.
+  const sections = [
+    { id: "general", label: t("settings.general") },
+    { id: "security", label: t("settings.security") },
+    !isNodeSettingsRoute && { id: "https", label: "HTTPS" },
+    { id: "access", label: t("tab.acl") },
+    !isNodeSettingsRoute && { id: "vdm", label: "VDM" },
+    { id: "power", label: t("settings.power") },
+  ].filter((entry): entry is { id: string; label: string } => !!entry);
+  const requested = searchParams.get("section");
+  const section = sections.some((entry) => entry.id === requested) ? requested! : "general";
+
   const selectedAclResource = resourceCatalog.find((entry) => `${entry.resourceType}:${entry.resourceName}` === selectedAclKey);
   const aclSummaryMap = new Map(aclSummary.map((entry) => [`${entry.resourceType}:${entry.resourceName}`, entry.entryCount]));
   const filteredAclResources = resourceCatalog.filter((entry) => {
@@ -444,7 +467,7 @@ export default function SettingsPage() {
   const resourcesWithoutAcl = filteredAclResources.filter((entry) => (aclSummaryMap.get(`${entry.resourceType}:${entry.resourceName}`) ?? 0) === 0);
 
   return (
-    <div className="space-y-6 max-w-2xl">
+    <div className="max-w-4xl space-y-4">
       <h1 className="text-xl font-bold text-text-100">
         {isNodeSettingsRoute
           ? `${t("nav.nodeSettings")} · ${nodeSettingsTarget || targetNodeName}`
@@ -459,15 +482,17 @@ export default function SettingsPage() {
         </div>
       )}
 
+      <Tabs tabs={sections} active={section} onChange={(id) => setSearchParams({ section: id }, { replace: true })} />
+
       {/* VirtuaOS — absent on a plain Debian/Ubuntu host */}
-      {!isNodeSettingsRoute && <VirtuaOsSettingsCard />}
+      {section === "general" && !isNodeSettingsRoute && <VirtuaOsSettingsCard />}
 
       {/* General */}
-      {showNodeSections && <div className="card p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">General</h2>
+      {section === "general" && showNodeSections && <div className="card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("settings.general")}</h2>
 
         <div>
-          <label className="label">Site Name</label>
+          <label className="label">{t("settings.siteName")}</label>
           <input
             className="input"
             value={settings.siteName || ""}
@@ -476,9 +501,9 @@ export default function SettingsPage() {
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="label">Default Storage Pool</label>
+            <label className="label">{t("settings.defaultPool")}</label>
             <input
               className="input"
               value={settings.defaultStoragePool || ""}
@@ -487,7 +512,7 @@ export default function SettingsPage() {
             />
           </div>
           <div>
-            <label className="label">Default Network Bridge</label>
+            <label className="label">{t("settings.defaultBridge")}</label>
             <input
               className="input font-mono"
               value={settings.defaultBridge || ""}
@@ -498,7 +523,7 @@ export default function SettingsPage() {
         </div>
       </div>}
 
-      {showNodeSections && <div className="card p-5 space-y-4">
+      {section === "general" && showNodeSections && <div className="card p-5 space-y-4">
         <div>
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("crash.settingsTitle")}</h2>
           <p className="mt-1 text-xs text-text-500">{t("crash.settingsDesc")}</p>
@@ -514,7 +539,7 @@ export default function SettingsPage() {
           <span className="text-sm text-text-300">{t("crash.settingsDefaultRestart")}</span>
         </label>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="label">{t("crash.settingsMaxAttempts")}</label>
             <input
@@ -543,17 +568,17 @@ export default function SettingsPage() {
         <p className="text-xs text-text-500">{t("crash.settingsAntiLoop")}</p>
       </div>}
 
-      {showNodeSections && <div className="card p-5 space-y-4">
+      {section === "general" && showNodeSections && <div className="card p-5 space-y-4">
         <div>
-          <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">Dépôts AuxiNux</h2>
-          <p className="mt-1 text-xs text-text-500">URL des dépôts utilisés par le serveur (templates/ISO, miroir Debian, kernel Virtua). Laisser vide pour la valeur par défaut.</p>
+          <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("settings.repos")}</h2>
+          <p className="mt-1 text-xs text-text-500">{t("settings.reposHelp")}</p>
         </div>
         {([
-          { key: "repo.deb" as const, label: "Dépôt DEB (miroir Debian)" },
-          { key: "repo.templates" as const, label: "Dépôt VIRTUA TEMPLATES (ISO + VM)" },
-          { key: "repo.kernel" as const, label: "Dépôt VIRTUA KERNEL" },
-          { key: "repo.generic" as const, label: "Dépôt VIRTUA GENERIC" },
-          { key: "repo.proxmox" as const, label: "Dépôt PROXMOX (client PBS)" },
+          { key: "repo.deb" as const, label: t("settings.repoDeb") },
+          { key: "repo.templates" as const, label: t("settings.repoTemplates") },
+          { key: "repo.kernel" as const, label: t("settings.repoKernel") },
+          { key: "repo.generic" as const, label: t("settings.repoGeneric") },
+          { key: "repo.proxmox" as const, label: t("settings.repoProxmox") },
         ]).map((entry) => (
           <div key={entry.key}>
             <label className="label">{entry.label}</label>
@@ -567,11 +592,11 @@ export default function SettingsPage() {
         ))}
       </div>}
 
-      {showNodeSections && <div className="card p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">Appearance</h2>
+      {section === "general" && showNodeSections && <div className="card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("settings.appearance")}</h2>
         <div>
-          <label className="label">Theme</label>
-          <select
+          <label className="label">{t("settings.theme")}</label>
+          <Select
             className="input"
             value={theme}
             onChange={(e) => {
@@ -580,18 +605,18 @@ export default function SettingsPage() {
               applyTheme(nextTheme);
             }}
           >
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
-          </select>
-          <p className="text-xs text-text-500 mt-1">Stored locally in this browser.</p>
+            <option value="dark">{t("settings.dark")}</option>
+            <option value="light">{t("settings.light")}</option>
+          </Select>
+          <p className="text-xs text-text-500 mt-1">{t("settings.themeHelp")}</p>
         </div>
       </div>}
 
-      {showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-4">
+      {section === "security" && showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-4">
         <div className="border-b border-surface-500 pb-2">
-          <h2 className="text-sm font-semibold text-text-300">Accès SSH</h2>
+          <h2 className="text-sm font-semibold text-text-300">{t("settings.ssh")}</h2>
           <p className="mt-1 text-xs text-text-500">
-            Contrôle l’authentification SSH du serveur et la clé administrateur générée par Virtua.
+            {t("settings.sshHelp")}
           </p>
         </div>
 
@@ -599,31 +624,31 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between gap-3">
             <div>
               <div className="font-medium text-text-200">
-                {sshStatus?.service.activeState === "active" ? "SSH actif" : "SSH non actif"}
+                {sshStatus?.service?.activeState === "active" ? tr("SSH active") : tr("SSH inactive")}
               </div>
               <div className="mt-1 text-xs text-text-500">
-                {sshStatus ? `${sshStatus.service.unit} · boot=${sshStatus.service.unitFileState}` : "Chargement..."}
+                {sshStatus ? `${sshStatus.service.unit} · boot=${sshStatus.service.unitFileState}` : tr("Loading...")}
               </div>
             </div>
-            <span className={`inline-flex rounded px-2 py-1 text-2xs ${sshStatus?.service.activeState === "active" ? "bg-green-500/20 text-green-300" : "bg-red-500/20 text-red-300"}`}>
+            <span className={`inline-flex rounded px-2 py-1 text-2xs ${sshStatus?.service?.activeState === "active" ? "bg-green-500/20 text-green-300" : "bg-red-500/20 text-red-300"}`}>
               {sshStatus?.mode ?? "key-only"}
             </span>
           </div>
         </div>
 
         <div>
-          <label className="label">Mode d’authentification</label>
-          <select
+          <label className="label">{tr("Authentication mode")}</label>
+          <Select
             className="input"
             value={sshMode}
             onChange={(e) => setSshMode(e.target.value as SshAccessMode)}
           >
-            <option value="key-only">Clé uniquement</option>
-            <option value="key-and-password">Clé + login/mot de passe</option>
-            <option value="password-only">Login/mot de passe uniquement</option>
-          </select>
+            <option value="key-only">{tr("Key only")}</option>
+            <option value="key-and-password">{tr("Key + login/password")}</option>
+            <option value="password-only">{tr("Login/password only")}</option>
+          </Select>
           <p className="mt-1 text-xs text-text-500">
-            Changer ce mode recharge SSH immédiatement. Assure-toi d’avoir une session ouverte avant de désactiver une méthode d’accès.
+            {tr("Changing this mode reloads SSH immediately. Keep a session open before turning off an access method.")}
           </p>
         </div>
 
@@ -633,27 +658,27 @@ export default function SettingsPage() {
             disabled={updateSshMode.isPending || sshMode === sshStatus?.mode}
             onClick={() => updateSshMode.mutate()}
           >
-            {updateSshMode.isPending ? "Application..." : "Appliquer le mode SSH"}
+            {updateSshMode.isPending ? tr("Applying...") : tr("Apply the SSH mode")}
           </button>
           <button
             className="btn"
             disabled={generateSshKey.isPending}
             onClick={() => generateSshKey.mutate()}
           >
-            {generateSshKey.isPending ? "Génération..." : "Générer une nouvelle clé"}
+            {generateSshKey.isPending ? tr("Generating...") : tr("Generate a new key")}
           </button>
           <button
             className="btn"
             disabled={!sshStatus?.key.privateKeyExists}
             onClick={() => downloadSshKey().catch((err) => setSshDownloadError(err instanceof Error ? err.message : String(err)))}
           >
-            Télécharger la clé
+            {tr("Download the key")}
           </button>
         </div>
 
         <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2 text-xs text-text-400 space-y-1">
-          <div>Clé privée gérée : <span className="font-mono text-text-200">{sshStatus?.key.privateKeyExists ? sshStatus.key.privateKeyPath : "aucune"}</span></div>
-          <div>Clé autorisée pour root : <span className={sshStatus?.key.authorized ? "text-green-300" : "text-yellow-300"}>{sshStatus?.key.authorized ? "oui" : "non"}</span></div>
+          <div>{tr("Managed private key:")} <span className="font-mono text-text-200">{sshStatus?.key.privateKeyExists ? sshStatus.key.privateKeyPath : "aucune"}</span></div>
+          <div>{tr("Key authorized for root:")} <span className={sshStatus?.key.authorized ? "text-green-300" : "text-yellow-300"}>{sshStatus?.key.authorized ? "oui" : "non"}</span></div>
           {sshStatus?.key.fingerprint && <div className="font-mono break-all">{sshStatus.key.fingerprint}</div>}
           {sshStatus?.effective && (
             <div className="font-mono text-text-500">
@@ -667,10 +692,10 @@ export default function SettingsPage() {
             {sshDownloadError || (updateSshMode.error instanceof Error ? updateSshMode.error.message : "") || (generateSshKey.error instanceof Error ? generateSshKey.error.message : "")}
           </div>
         )}
-        {generateSshKey.isSuccess && <p className="text-xs text-green-300">Nouvelle clé générée et installée dans authorized_keys.</p>}
+        {generateSshKey.isSuccess && <p className="text-xs text-green-300">{tr("New key generated and installed in authorized_keys.")}</p>}
       </div>}
 
-      {showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-5">
+      {section === "https" && showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-5">
         <div className="border-b border-surface-500 pb-2">
           <h2 className="text-sm font-semibold text-text-300">{t("settings.sslTitle")}</h2>
           <p className="mt-1 text-xs text-text-500">{t("settings.sslDescription")}</p>
@@ -719,14 +744,14 @@ export default function SettingsPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <label className="label">{t("settings.sslChallenge")}</label>
-              <select
+              <Select
                 className="input"
                 value={sslProvisionForm.challenge}
                 onChange={(e) => setSslProvisionForm((current) => ({ ...current, challenge: e.target.value as "http-01" | "dns-01" }))}
               >
                 <option value="http-01">{t("settings.sslHttpChallenge")}</option>
                 <option value="dns-01">{t("settings.sslDnsChallenge")}</option>
-              </select>
+              </Select>
             </div>
             <label className="flex items-end gap-2 text-sm text-text-300 pb-2">
               <input
@@ -750,7 +775,7 @@ export default function SettingsPage() {
             <button onClick={() => renewSsl.mutate()} disabled={renewSsl.isPending || !sslStatus?.certExists} className="btn">
               {renewSsl.isPending ? t("msg.loading") : t("settings.sslRenew")}
             </button>
-            <button onClick={() => removeSsl.mutate()} disabled={removeSsl.isPending || !sslStatus?.certExists} className="btn text-red-400">
+            <button onClick={() => void confirmAction({ title: t("settings.sslRemove"), message: t("settings.sslRemoveConfirm"), confirmLabel: t("settings.sslRemove") }).then((ok) => ok && removeSsl.mutate())} disabled={removeSsl.isPending || !sslStatus?.certExists} className="btn text-red-400">
               {removeSsl.isPending ? t("msg.loading") : t("settings.sslRemove")}
             </button>
           </div>
@@ -809,36 +834,36 @@ export default function SettingsPage() {
         <p className="text-xs text-text-500">{t("settings.sslApplyRestart")}</p>
       </div>}
 
-        {showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-4">
+        {section === "vdm" && showNodeSections && !isNodeSettingsRoute && <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">VDM Manager</h2>
 
           <div className="rounded border border-surface-500 bg-surface-700/40 px-4 py-3 text-sm">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-text-200 font-medium">
-                  {vdmManagerStatus?.joined ? "Connected to a VDM manager" : "This node is not joined to a VDM manager"}
+                  {vdmManagerStatus?.joined ? tr("Connected to a VDM manager") : tr("This node is not joined to a VDM manager")}
                 </div>
                 <div className="text-text-500 text-xs mt-1">
-                  Local node: {vdmManagerStatus?.localDisplayName || vdmManagerStatus?.localNodeName || "—"}
+                  {tr("Local node:")} {vdmManagerStatus?.localDisplayName || vdmManagerStatus?.localNodeName || "—"}
                   {vdmManagerStatus?.managerApiUrl ? ` · Manager: ${vdmManagerStatus.managerApiUrl}` : ""}
                   {vdmManagerStatus?.joinedAt ? ` · Joined: ${new Date(vdmManagerStatus.joinedAt).toLocaleString()}` : ""}
                 </div>
               </div>
               <span className={`inline-flex rounded px-2 py-1 text-2xs ${vdmManagerStatus?.joined ? "bg-green-500/20 text-green-300" : "bg-surface-600 text-text-400"}`}>
-                {vdmManagerStatus?.joined ? "Joined" : "Standalone"}
+                {vdmManagerStatus?.joined ? tr("Joined") : tr("Standalone")}
               </span>
             </div>
           </div>
 
           {!vdmManagerStatus?.nodeAuthTokenPresent && (
             <div className="rounded border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-              This node has no internal auth token configured yet, so VDM manager join cannot work until the local node token is available.
+              {tr("This node has no internal auth token configured yet, so VDM manager join cannot work until the local node token is available.")}
             </div>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="label">VDM Manager URL</label>
+              <label className="label">{tr("VDM Manager URL")}</label>
               <input
                 className="input"
                 value={vdmManagerForm.managerApiUrl}
@@ -847,19 +872,19 @@ export default function SettingsPage() {
               />
             </div>
             <div>
-              <label className="label">Join Token</label>
+              <label className="label">{tr("Join Token")}</label>
               <input
                 className="input font-mono"
                 value={vdmManagerForm.joinToken}
                 onChange={(e) => setVdmManagerForm((current) => ({ ...current, joinToken: e.target.value }))}
-                placeholder="Paste token from VDM Manager > Nodes"
+                placeholder={tr("Paste token from VDM Manager > Nodes")}
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="label">Node Display Name in VDM</label>
+              <label className="label">{tr("Node Display Name in VDM")}</label>
               <input
                 className="input"
                 value={vdmManagerForm.displayName}
@@ -868,7 +893,7 @@ export default function SettingsPage() {
               />
             </div>
             <div>
-              <label className="label">This Node API URL</label>
+              <label className="label">{tr("This Node API URL")}</label>
               <input
                 className="input"
                 value={vdmManagerForm.apiUrl}
@@ -879,7 +904,7 @@ export default function SettingsPage() {
           </div>
 
           <div className="text-xs text-text-500">
-            VDM is the manager. This action registers the current node in the VDM manager using the local node API URL and node auth token.
+            {tr("VDM is the manager. This action registers the current node in the VDM manager using the local node API URL and node auth token.")}
           </div>
 
           <div className="flex items-center gap-3">
@@ -888,14 +913,14 @@ export default function SettingsPage() {
               disabled={joinVdmManager.isPending || !vdmManagerForm.managerApiUrl.trim() || !vdmManagerForm.joinToken.trim() || !vdmManagerStatus?.nodeAuthTokenPresent}
               className="btn-primary"
             >
-              {joinVdmManager.isPending ? "Joining..." : "Join VDM Manager"}
+              {joinVdmManager.isPending ? tr("Joining...") : tr("Join VDM Manager")}
             </button>
             <button
               onClick={() => leaveVdmManager.mutate()}
               disabled={leaveVdmManager.isPending || !vdmManagerStatus?.joined}
               className="btn text-red-400"
             >
-              {leaveVdmManager.isPending ? "Leaving..." : "Clear Manager Link"}
+              {leaveVdmManager.isPending ? tr("Leaving...") : tr("Clear Manager Link")}
             </button>
           </div>
         </div>}
@@ -910,14 +935,14 @@ export default function SettingsPage() {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
                 <label className="label">{t("datacenter.mode")}</label>
-                <select
+                <Select
                   className="input"
                   value={datacenterConfig.mode}
                   onChange={(e) => setDatacenterConfig((current) => ({ ...current, mode: e.target.value as DatacenterConfig["mode"] }))}
                 >
                   <option value="standalone">{t("datacenter.modeStandalone")}</option>
                   <option value="datacenter">{t("datacenter.modeDatacenter")}</option>
-                </select>
+                </Select>
               </div>
               <div>
                 <label className="label">{t("datacenter.name")}</label>
@@ -929,7 +954,7 @@ export default function SettingsPage() {
               </div>
               <div>
                 <label className="label">{t("datacenter.primaryNode")}</label>
-                <select
+                <Select
                   className="input"
                   value={datacenterConfig.primaryNodeName}
                   onChange={(e) => setDatacenterConfig((current) => ({ ...current, primaryNodeName: e.target.value }))}
@@ -937,13 +962,13 @@ export default function SettingsPage() {
                   {nodes.map((node) => (
                     <option key={node.name} value={node.name}>{node.displayName || node.name}</option>
                   ))}
-                </select>
+                </Select>
               </div>
             </div>
 
             <div className="flex items-center gap-3">
               <button onClick={() => updateDatacenter.mutate()} disabled={updateDatacenter.isPending} className="btn-primary">
-                {updateDatacenter.isPending ? "Saving..." : t("action.save")}
+                {updateDatacenter.isPending ? tr("Saving...") : t("action.save")}
               </button>
             </div>
 
@@ -964,7 +989,7 @@ export default function SettingsPage() {
                           {node.enabled ? t("status.active") : t("status.inactive")}
                         </span>
                         {!node.isLocal && (
-                          <button onClick={() => deleteNode.mutate(node.name)} className="btn btn-sm text-red-400">
+                          <button onClick={() => void confirmAction({ title: t("action.delete"), message: t("msg.confirmDeleteNamed", { name: node.name }), confirmLabel: t("action.delete") }).then((ok) => ok && deleteNode.mutate(node.name))} className="btn btn-sm text-red-400">
                             {t("action.delete")}
                           </button>
                         )}
@@ -1006,7 +1031,7 @@ export default function SettingsPage() {
                               {(token.note || t("datacenter.noNote"))} · {t("datacenter.expiresAt")} {new Date(token.expiresAt).toLocaleString()}
                             </div>
                           </div>
-                          <button onClick={() => deleteJoinToken.mutate(token.id)} className="btn btn-sm text-red-400">{t("action.delete")}</button>
+                          <button onClick={() => void confirmAction({ title: t("action.delete"), message: t("msg.confirmDeleteNamed", { name: token.note || `#${token.id}` }), confirmLabel: t("action.delete") }).then((ok) => ok && deleteJoinToken.mutate(token.id))} className="btn btn-sm text-red-400">{t("action.delete")}</button>
                         </div>
                       </div>
                     ))}
@@ -1024,9 +1049,9 @@ export default function SettingsPage() {
                     <label className="label">{t("datacenter.joinToken")}</label>
                     <input className="input font-mono" value={joinForm.token} onChange={(e) => setJoinForm((current) => ({ ...current, token: e.target.value }))} />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="label">Node Name</label>
+                      <label className="label">{tr("Node Name")}</label>
                       <input className="input" value={joinForm.nodeName} onChange={(e) => setJoinForm((current) => ({ ...current, nodeName: e.target.value }))} placeholder={nodes.find((node) => node.isLocal)?.name || "srv02"} />
                     </div>
                     <div>
@@ -1057,21 +1082,21 @@ export default function SettingsPage() {
                 </div>
 
                 <div className="rounded border border-surface-500 bg-surface-700/50 p-3 space-y-3">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-text-400">{t("datacenter.addNode")} (legacy)</div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-text-400">{t("datacenter.addNode")} {tr("(legacy)")}</div>
                   <div>
                     <label className="label">{t("storage.name")}</label>
                     <input className="input" value={newNode.name} onChange={(e) => setNewNode((current) => ({ ...current, name: e.target.value }))} placeholder="srv02" />
                   </div>
                   <div>
                     <label className="label">{t("datacenter.displayName")}</label>
-                    <input className="input" value={newNode.displayName} onChange={(e) => setNewNode((current) => ({ ...current, displayName: e.target.value }))} placeholder="Storage Node" />
+                    <input className="input" value={newNode.displayName} onChange={(e) => setNewNode((current) => ({ ...current, displayName: e.target.value }))} placeholder={tr("Storage Node")} />
                   </div>
                   <div>
-                    <label className="label">API URL</label>
+                    <label className="label">{tr("API URL")}</label>
                     <input className="input" value={newNode.apiUrl} onChange={(e) => setNewNode((current) => ({ ...current, apiUrl: e.target.value }))} placeholder="https://node2.local:8441" />
                   </div>
                   <button onClick={() => createNode.mutate()} disabled={createNode.isPending || !newNode.name.trim()} className="btn">
-                    {createNode.isPending ? "Adding..." : t("datacenter.addNode")}
+                    {createNode.isPending ? tr("Adding...") : t("datacenter.addNode")}
                   </button>
                 </div>
               </div>
@@ -1081,12 +1106,12 @@ export default function SettingsPage() {
       </div>}
 
       {/* Security */}
-      {showNodeSections && <div className="card p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">Security</h2>
+      {section === "security" && showNodeSections && <div className="card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("settings.security")}</h2>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="label">Session Timeout (minutes)</label>
+            <label className="label">{t("settings.sessionTimeout")}</label>
             <input
               type="number"
               className="input"
@@ -1097,7 +1122,7 @@ export default function SettingsPage() {
             />
           </div>
           <div>
-            <label className="label">Max Upload Size (GB)</label>
+            <label className="label">{t("settings.maxUpload")}</label>
             <input
               type="number"
               className="input"
@@ -1117,7 +1142,7 @@ export default function SettingsPage() {
               checked={settings.enableAuditLog ?? true}
               onChange={(e) => set("enableAuditLog", e.target.checked)}
             />
-            <span className="text-sm text-text-300">Enable Audit Logging</span>
+            <span className="text-sm text-text-300">{t("settings.auditLog")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input
@@ -1126,54 +1151,47 @@ export default function SettingsPage() {
               checked={settings.enableRateLimit ?? true}
               onChange={(e) => set("enableRateLimit", e.target.checked)}
             />
-            <span className="text-sm text-text-300">Enable Login Rate Limiting (5 attempts/15min)</span>
+            <span className="text-sm text-text-300">{t("settings.rateLimit")}</span>
           </label>
         </div>
       </div>}
 
-      {/* Save */}
-      {showNodeSections && <div className="flex items-center gap-3">
-        <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-          {update.isPending ? "Saving..." : "Save Settings"}
-        </button>
-        {saved && <span className="text-green-400 text-sm">Settings saved!</span>}
-      </div>}
 
-      {showNodeSections && !isNodeSettingsRoute && <MfaSettingsCard />}
+      {section === "security" && showNodeSections && !isNodeSettingsRoute && <MfaSettingsCard />}
 
-      {showNodeSections && <div className="card p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">Resource ACL</h2>
+      {section === "access" && showNodeSections && <div className="card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("tab.acl")}</h2>
         <div className="grid grid-cols-1 md:grid-cols-[1fr_180px] gap-3">
           <div>
-            <label className="label">Search Resource</label>
+            <label className="label">{t("settings.aclSearch")}</label>
             <input
               className="input"
               value={aclSearch}
               onChange={(e) => setAclSearch(e.target.value)}
-              placeholder="Search by name, type, owner..."
+              placeholder={tr("Search by name, type, owner...")}
             />
           </div>
           <div>
             <label className="label">Type</label>
-            <select
+            <Select
               className="input"
               value={aclTypeFilter}
               onChange={(e) => setAclTypeFilter(e.target.value as "all" | "vm" | "lxc" | "docker")}
             >
-              <option value="all">All</option>
+              <option value="all">{tr("All")}</option>
               <option value="vm">VM</option>
               <option value="lxc">LXC</option>
               <option value="docker">Docker</option>
-            </select>
+            </Select>
           </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="rounded border border-surface-500 bg-surface-700/50 p-3">
-            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-400">With ACL</div>
+            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-400">{tr("With ACL")}</div>
             <div className="max-h-56 overflow-y-auto space-y-2">
               {resourcesWithAcl.length === 0 ? (
-                <div className="text-sm text-text-500">No matching resources with ACL.</div>
+                <div className="text-sm text-text-500">{tr("No matching resources with ACL.")}</div>
               ) : resourcesWithAcl.map((entry) => {
                 const key = `${entry.resourceType}:${entry.resourceName}`;
                 const active = selectedAclKey === key;
@@ -1187,7 +1205,7 @@ export default function SettingsPage() {
                   >
                     <div className="text-sm font-medium text-text-200">{entry.displayName}</div>
                     <div className="text-xs text-text-500">
-                      {entry.resourceType.toUpperCase()} · {entry.ownerUsername ? `owner ${entry.ownerUsername} · ` : ""}{aclSummaryMap.get(key)} ACL entries
+                      {entry.resourceType.toUpperCase()} · {entry.ownerUsername ? `owner ${entry.ownerUsername} · ` : ""}{aclSummaryMap.get(key)} {tr("ACL entries")}
                     </div>
                   </button>
                 );
@@ -1196,10 +1214,10 @@ export default function SettingsPage() {
           </div>
 
           <div className="rounded border border-surface-500 bg-surface-700/50 p-3">
-            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-400">Without ACL</div>
+            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-400">{tr("Without ACL")}</div>
             <div className="max-h-56 overflow-y-auto space-y-2">
               {resourcesWithoutAcl.length === 0 ? (
-                <div className="text-sm text-text-500">No matching resources without ACL.</div>
+                <div className="text-sm text-text-500">{tr("No matching resources without ACL.")}</div>
               ) : resourcesWithoutAcl.map((entry) => {
                 const key = `${entry.resourceType}:${entry.resourceName}`;
                 const active = selectedAclKey === key;
@@ -1213,7 +1231,7 @@ export default function SettingsPage() {
                   >
                     <div className="text-sm font-medium text-text-200">{entry.displayName}</div>
                     <div className="text-xs text-text-500">
-                      {entry.resourceType.toUpperCase()} · {entry.ownerUsername ? `owner ${entry.ownerUsername}` : "no owner"}
+                      {entry.resourceType.toUpperCase()} · {entry.ownerUsername ? `owner ${entry.ownerUsername}` : tr("no owner")}
                     </div>
                   </button>
                 );
@@ -1230,13 +1248,22 @@ export default function SettingsPage() {
           />
         ) : (
           <div className="rounded border border-surface-500 bg-surface-700 px-4 py-6 text-center text-sm text-text-400">
-            Select a VM, LXC, or Docker resource to manage its ACL.
+            {t("settings.aclPick")}
           </div>
         )}
       </div>}
 
+      {/* Save */}
+      {(section === "general" || section === "security") && (
+        <div className="sticky bottom-0 z-10 -mx-1 flex items-center gap-3 border-t border-surface-500 bg-surface-950 px-1 py-3">
+          <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">{t(update.isPending ? "common.saving" : "action.save")}</button>
+          {saved && <span role="status" className="text-sm text-green-400">{t("msg.saved")}</span>}
+          {update.isError && <span role="alert" className="text-sm text-red-400">{(update.error as Error).message}</span>}
+        </div>
+      )}
+
       {/* Danger Zone */}
-      {showNodeSections && <div className="card p-5 border-red-900/50">
+      {section === "power" && showNodeSections && <div className="card p-5 border-red-900/50">
         <h2 className="text-sm font-semibold text-red-400 border-b border-red-900/50 pb-2 mb-4">
           {t("settings.dangerZone")}
         </h2>
@@ -1281,6 +1308,7 @@ export default function SettingsPage() {
         open={shutdownOpen}
         title={t("settings.shutdownHost")}
         message={t("settings.shutdownMessage")}
+        requireText={hostInfo?.hostname}
         confirmLabel={t("settings.shutdown")}
         danger
         onConfirm={() => shutdown.mutate()}

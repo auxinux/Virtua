@@ -6,6 +6,9 @@ import { ConfirmModal, Modal } from "../../components/ui/Modal";
 import { formatBytes, formatDate } from "../../utils/formatBytes";
 import { useAuth } from "../../utils/useAuth";
 import PbsBackups from "./PbsBackups";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 type BackupEntry = {
   id: string;
@@ -56,31 +59,31 @@ export default function BackupsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
         <div>
-          <h1 className="text-xl font-semibold text-text-100">Backups</h1>
-          <p className="text-sm text-text-400">Central library for VM and LXC backups.</p>
+          <h1 className="text-xl font-semibold text-text-100">{tr("Backups")}</h1>
+          <p className="text-sm text-text-400">{tr("Central library for VM and LXC backups.")}</p>
         </div>
         <div className="flex items-center gap-2">
-          <select value={filter} onChange={(e) => setFilter(e.target.value as "all" | "vm" | "lxc")} className="select w-36">
-            <option value="all">All types</option>
-            <option value="vm">VM only</option>
-            <option value="lxc">LXC only</option>
-          </select>
-          <button onClick={() => setUploadOpen(true)} className="btn-primary">Upload Backup</button>
+          <Select value={filter} onChange={(e) => setFilter(e.target.value as "all" | "vm" | "lxc")} className="select w-36">
+            <option value="all">{tr("All types")}</option>
+            <option value="vm">{tr("VM only")}</option>
+            <option value="lxc">{tr("LXC only")}</option>
+          </Select>
+          <button onClick={() => setUploadOpen(true)} className="btn-primary">{tr("Upload Backup")}</button>
         </div>
       </div>
 
       <div className="card overflow-hidden">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="bg-surface-600/50">
             <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
               <th className="px-4 py-2">Type</th>
-              <th className="px-4 py-2">Resource</th>
-              <th className="px-4 py-2">Filename</th>
+              <th className="px-4 py-2">{tr("Resource")}</th>
+              <th className="px-4 py-2">{tr("Filename")}</th>
               <th className="px-4 py-2">Pool</th>
-              <th className="px-4 py-2">Size</th>
-              <th className="px-4 py-2">Created</th>
+              <th className="px-4 py-2">{tr("Size")}</th>
+              <th className="px-4 py-2">{tr("Created")}</th>
               <th className="px-4 py-2">Actions</th>
             </tr>
           </thead>
@@ -99,19 +102,19 @@ export default function BackupsPage() {
                 <td className="px-4 py-2 text-text-400">{formatDate(backup.createdAt)}</td>
                 <td className="px-4 py-2">
                   <div className="flex items-center gap-2">
-                    <button onClick={() => setRestoreTarget(backup)} className="btn-secondary btn-sm">Restore</button>
-                    <button onClick={() => setDeleteTarget(backup)} className="btn-danger btn-sm">Delete</button>
+                    <button onClick={() => setRestoreTarget(backup)} className="btn-secondary btn-sm">{tr("Restore")}</button>
+                    <button onClick={() => setDeleteTarget(backup)} className="btn-danger btn-sm">{tr("Delete")}</button>
                   </div>
                 </td>
               </tr>
             ))}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-text-500">No backups found</td>
+                <td colSpan={7} className="px-4 py-8 text-center text-text-500">{tr("No backups found")}</td>
               </tr>
             )}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
       {isAdmin && <PbsBackups pools={pools} />}
@@ -137,10 +140,11 @@ export default function BackupsPage() {
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteBackup.mutate(deleteTarget.id)}
         loading={deleteBackup.isPending}
+        errorMessage={deleteBackup.isError ? (deleteBackup.error as Error).message : undefined}
         dangerous
         title={t("modal.deleteBackup")}
-        message={deleteTarget ? `Delete backup ${deleteTarget.filename}?` : ""}
-        confirmLabel="Delete"
+        message={deleteTarget ? tr("Delete backup {{name}}?", { name: deleteTarget.filename }) : ""}
+        confirmLabel={tr("Delete")}
       />
     </div>
   );
@@ -172,7 +176,7 @@ function UploadBackupModal({
 
   const upload = useMutation({
     mutationFn: async () => {
-      if (!file) throw new Error("Backup file is required");
+      if (!file) throw new Error(tr("Backup file is required"));
       const form = new FormData();
       form.append("file", file);
       form.append("storagePool", storagePool);
@@ -198,9 +202,9 @@ function UploadBackupModal({
       title={t("modal.uploadBackup")}
       footer={
         <>
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
+          <button onClick={onClose} className="btn-secondary">{tr("Cancel")}</button>
           <button onClick={() => upload.mutate()} disabled={upload.isPending || !storagePool || !file} className="btn-primary">
-            {upload.isPending ? "Uploading..." : "Upload"}
+            {upload.isPending ? tr("Uploading...") : tr("Upload")}
           </button>
         </>
       }
@@ -208,35 +212,35 @@ function UploadBackupModal({
       <div className="space-y-3">
         <div>
           <label className="label">Type</label>
-          <select value={resourceType} onChange={(e) => setResourceType(e.target.value as "vm" | "lxc")} className="select">
+          <Select value={resourceType} onChange={(e) => setResourceType(e.target.value as "vm" | "lxc")} className="select">
             <option value="vm">VM</option>
             <option value="lxc">LXC</option>
-          </select>
+          </Select>
         </div>
         <div>
-          <label className="label">Storage Pool</label>
-          <select value={storagePool} onChange={(e) => setStoragePool(e.target.value)} className="select">
-            <option value="">Select pool...</option>
+          <label className="label">{tr("Storage Pool")}</label>
+          <Select value={storagePool} onChange={(e) => setStoragePool(e.target.value)} className="select">
+            <option value="">{tr("Select pool...")}</option>
             {pools.map((pool) => <option key={pool.name} value={pool.name}>{pool.name}</option>)}
-          </select>
+          </Select>
         </div>
         <div>
-          <label className="label">Resource Name</label>
-          <input value={resourceName} onChange={(e) => setResourceName(e.target.value)} className="input" placeholder="Recovered-VM or recovered-lxc" />
+          <label className="label">{tr("Resource Name")}</label>
+          <input value={resourceName} onChange={(e) => setResourceName(e.target.value)} className="input" placeholder={tr("Recovered-VM or recovered-lxc")} />
         </div>
         <div>
           <label className="label">Format</label>
-          <select value={format} onChange={(e) => setFormat(e.target.value as "qcow2" | "tar.gz")} className="select">
-            <option value="qcow2">qcow2 / raw disk image</option>
-            <option value="tar.gz">tar.gz archive</option>
-          </select>
+          <Select value={format} onChange={(e) => setFormat(e.target.value as "qcow2" | "tar.gz")} className="select">
+            <option value="qcow2">{tr("qcow2 / raw disk image")}</option>
+            <option value="tar.gz">{tr("tar.gz archive")}</option>
+          </Select>
         </div>
         <div>
-          <label className="label">File</label>
+          <label className="label">{tr("File")}</label>
           <input type="file" className="input" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
         </div>
         {(upload.isPending || progress > 0) && (
-          <div className="text-xs text-text-400">Upload progress: {progress}%</div>
+          <div className="text-xs text-text-400">{tr("Upload progress:")} {progress}%</div>
         )}
         {error && <div className="text-sm text-red-400">{error}</div>}
       </div>
@@ -284,7 +288,7 @@ function RestoreBackupModal({
 
   const restore = useMutation({
     mutationFn: () => {
-      if (!backup) throw new Error("No backup selected");
+      if (!backup) throw new Error(tr("No backup selected"));
       // Only send CPU/RAM when modifying; otherwise the backend preserves the
       // original resources from the backup definition.
       const resources = effectiveMode === "modify"
@@ -305,12 +309,12 @@ function RestoreBackupModal({
     <Modal
       open={!!backup}
       onClose={onClose}
-      title={backup ? `Restore ${backup.resourceType.toUpperCase()} Backup` : "Restore Backup"}
+      title={backup ? `Restore ${backup.resourceType.toUpperCase()} Backup` : tr("Restore Backup")}
       footer={
         <>
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
+          <button onClick={onClose} className="btn-secondary">{tr("Cancel")}</button>
           <button onClick={() => restore.mutate()} disabled={restore.isPending || !name} className="btn-primary">
-            {restore.isPending ? "Starting..." : "Restore"}
+            {restore.isPending ? tr("Starting...") : tr("Restore")}
           </button>
         </>
       }
@@ -330,7 +334,7 @@ function RestoreBackupModal({
                     : "border-surface-600 text-text-400 hover:text-text-200"
                 }`}
               >
-                Restaurer tel quel
+                {tr("Restore as is")}
               </button>
               <button
                 type="button"
@@ -341,63 +345,63 @@ function RestoreBackupModal({
                     : "border-surface-600 text-text-400 hover:text-text-200"
                 }`}
               >
-                Modifier (nom + CPU/RAM)
+                {tr("Change (name + CPU/RAM)")}
               </button>
             </div>
           )}
 
           <div>
-            <label className="label">New Name</label>
+            <label className="label">{tr("New Name")}</label>
             <input value={name} onChange={(e) => setName(e.target.value)} className="input" />
           </div>
           {backup.resourceType === "vm" && (
             <>
               <div>
-                <label className="label">Storage Pool</label>
-                <select value={storagePool} onChange={(e) => setStoragePool(e.target.value)} className="select">
-                  <option value="">Select pool...</option>
+                <label className="label">{tr("Storage Pool")}</label>
+                <Select value={storagePool} onChange={(e) => setStoragePool(e.target.value)} className="select">
+                  <option value="">{tr("Select pool...")}</option>
                   {pools.map((pool) => <option key={pool.name} value={pool.name}>{pool.name}</option>)}
-                </select>
+                </Select>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="label">Bridge</label>
+                  <label className="label">{tr("Bridge")}</label>
                   <input value={bridge} onChange={(e) => setBridge(e.target.value)} className="input" placeholder="virbr0" />
                 </div>
                 <div>
-                  <label className="label">MAC (optional)</label>
+                  <label className="label">{tr("MAC (optional)")}</label>
                   <input value={mac} onChange={(e) => setMac(e.target.value)} className="input" placeholder="aa:bb:cc:dd:ee:ff" />
                 </div>
               </div>
             </>
           )}
           {backup.resourceType === "lxc" && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="label">Bridge</label>
+                <label className="label">{tr("Bridge")}</label>
                 <input value={bridge} onChange={(e) => setBridge(e.target.value)} className="input" placeholder="lxcbr0" />
               </div>
               <div>
-                <label className="label">MAC (optional)</label>
+                <label className="label">{tr("MAC (optional)")}</label>
                 <input value={mac} onChange={(e) => setMac(e.target.value)} className="input" placeholder="aa:bb:cc:dd:ee:ff" />
               </div>
             </div>
           )}
           {effectiveMode === "modify" && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="label">{backup.resourceType === "vm" ? "vCPUs" : "CPU cores"}</label>
+                <label className="label">{backup.resourceType === "vm" ? "vCPUs" : tr("CPU cores")}</label>
                 <input type="number" min={1} value={cpus} onChange={(e) => setCpus(parseInt(e.target.value, 10) || 1)} className="input" />
               </div>
               <div>
-                <label className="label">Memory (MiB)</label>
+                <label className="label">{tr("Memory (MiB)")}</label>
                 <input type="number" min={128} step={128} value={memoryMb} onChange={(e) => setMemoryMb(parseInt(e.target.value, 10) || 512)} className="input" />
               </div>
             </div>
           )}
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} />
-            <span className="text-sm text-text-300">Autostart after restore</span>
+            <span className="text-sm text-text-300">{tr("Autostart after restore")}</span>
           </label>
           {error && <div className="text-sm text-red-400">{error}</div>}
         </div>

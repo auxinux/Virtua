@@ -7,6 +7,11 @@ import { ConfirmModal, Modal } from "../../components/ui/Modal";
 import { formatBytes } from "../../utils/formatBytes";
 import { useAuth } from "../../utils/useAuth";
 import type { DatacenterStorageEntry, DockerHubDetail, DockerImage, DockerRegistryImage, IsoFile, LxcTemplate, StoragePool, TaskProgress } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { confirmAction } from "../../components/ui/confirmAction";
+import { Tabs } from "../../components/ui/Tabs";
+import { tr } from "../../i18nText";
 
 type FileType = "iso" | "floppy" | "lxc_template" | "docker_image" | "vm_disk";
 
@@ -90,7 +95,7 @@ function ManagedFilesTable({
 
   return (
     <div className="card overflow-hidden">
-      <table className="w-full text-sm">
+      <DataTable className="w-full text-sm">
         <thead>
           <tr className="border-b border-surface-600">
             <th className="px-4 py-3 text-left text-text-400 font-medium">{t("storage.name")}</th>
@@ -130,7 +135,7 @@ function ManagedFilesTable({
                     <button
                       onClick={() => onToggleVisibility(file)}
                       className="p-1.5 rounded text-text-400 hover:bg-surface-700 transition-colors"
-                      title={file.isPublic ? "Make Private" : "Make Public"}
+                      title={file.isPublic ? tr("Make Private") : tr("Make Public")}
                     >
                       {file.isPublic ? (
                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -159,7 +164,7 @@ function ManagedFilesTable({
             </tr>
           ))}
         </tbody>
-      </table>
+      </DataTable>
     </div>
   );
 }
@@ -584,7 +589,7 @@ export default function IsoManager() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 flex-wrap sm:flex-nowrap">
         <div>
           <h1 className="text-xl font-bold text-text-100">{t("storage.libraryTitle")}</h1>
           <p className="text-sm text-text-400 mt-1">
@@ -592,7 +597,7 @@ export default function IsoManager() {
           </p>
         </div>
         {canUploadFiles && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button onClick={() => setUrlOpen(true)} className="btn">
               {t("action.downloadFromUrl")}
             </button>
@@ -603,21 +608,7 @@ export default function IsoManager() {
         )}
       </div>
 
-      <div className="flex gap-1 border-b border-surface-600 pb-0">
-        {visibleTabs.map((entry) => (
-          <button
-            key={entry.key}
-            onClick={() => setTab(entry.key)}
-            className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 -mb-px ${
-              tab === entry.key
-                ? "border-accent-blue text-accent-blue"
-                : "border-transparent text-text-400 hover:text-text-200"
-            }`}
-          >
-            {entry.icon} {entry.label}
-          </button>
-        ))}
-      </div>
+      <Tabs tabs={visibleTabs.map((entry) => ({ id: entry.key, label: `${entry.icon} ${entry.label}` }))} active={tab} onChange={(id) => setTab(id as typeof tab)} />
 
       {(uploadProgress || taskStates.length > 0) && (
         <div className="space-y-3">
@@ -738,7 +729,7 @@ export default function IsoManager() {
       {tab === "lxc_template" && (
         <div className="space-y-4">
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-text-200">{t("storage.cachedTemplatesTitle")}</h2>
                 <p className="text-sm text-text-400 mt-1">{t("storage.cachedTemplatesDescription")}</p>
@@ -777,7 +768,7 @@ export default function IsoManager() {
                         </button>
                         {canDeleteFiles && (
                           <button
-                            onClick={() => deleteLxcCache.mutate(template)}
+                            onClick={() => void confirmAction({ title: t("action.delete"), message: t("msg.confirmDeleteNamed", { name: template.name }), confirmLabel: t("action.delete") }).then((ok) => ok && deleteLxcCache.mutate(template))}
                             disabled={deleteLxcCache.isPending}
                             className="btn"
                             title={t("action.delete")}
@@ -794,7 +785,7 @@ export default function IsoManager() {
           </div>
 
           <div className="card p-5 space-y-4">
-            <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
               <div>
                 <h2 className="text-sm font-semibold text-text-200">{t("storage.remoteCatalog")}</h2>
                 <p className="text-sm text-text-400 mt-1">
@@ -875,7 +866,7 @@ export default function IsoManager() {
           )}
 
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
               <h2 className="text-sm font-semibold text-text-200">{t("storage.uploadedLxcArchives")}</h2>
               <span className="text-xs text-text-500">{t("storage.uploadedLxcArchivesHint")}</span>
             </div>
@@ -894,7 +885,7 @@ export default function IsoManager() {
       {tab === "docker_image" && (
         <div className="space-y-4">
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-text-200">{t("storage.localDockerImagesTitle")}</h2>
                 <p className="text-sm text-text-400 mt-1">{t("storage.localDockerImagesDescription")}</p>
@@ -930,7 +921,7 @@ export default function IsoManager() {
                       )}
                       <div className="flex items-center justify-between text-xs text-text-500">
                         <span>{formatBytes(image.size)}</span>
-                        <span>{image.repoTags?.length ?? 0} tag(s)</span>
+                        <span>{image.repoTags?.length ?? 0} {tr("tag(s)")}</span>
                       </div>
                       <div className="pt-1">
                         <div className="flex gap-2">
@@ -942,7 +933,7 @@ export default function IsoManager() {
                           </button>
                           {canDeleteFiles && (
                             <button
-                              onClick={() => deleteDockerImage.mutate(image.id)}
+                              onClick={() => void confirmAction({ title: t("action.delete"), message: t("msg.confirmDeleteNamed", { name: primaryTag }), confirmLabel: t("action.delete") }).then((ok) => ok && deleteDockerImage.mutate(image.id))}
                               disabled={deleteDockerImage.isPending}
                               className="btn"
                               title={t("action.delete")}
@@ -1002,7 +993,7 @@ export default function IsoManager() {
           )}
 
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
               <h2 className="text-sm font-semibold text-text-200">{t("storage.uploadedDockerArchives")}</h2>
               <span className="text-xs text-text-500">{t("storage.uploadedDockerArchivesHint")}</span>
             </div>
@@ -1025,11 +1016,11 @@ export default function IsoManager() {
           </p>
           <div>
             <label className="label">{t("storage.pool")}</label>
-            <select className="input" value={selectedPool} onChange={(e) => setSelectedPool(e.target.value)}>
+            <Select className="input" value={selectedPool} onChange={(e) => setSelectedPool(e.target.value)}>
               {compatibleUploadPools.map((pool) => (
                 <option key={pool.name} value={pool.name}>{pool.label}</option>
               ))}
-            </select>
+            </Select>
           </div>
           <div
             className="border-2 border-dashed border-surface-500 rounded-lg p-8 text-center cursor-pointer hover:border-accent-blue transition-colors"
@@ -1106,21 +1097,21 @@ export default function IsoManager() {
           </div>
           <div>
             <label className="label">{t("storage.fileType")}</label>
-            <select className="input" value={tab} onChange={(e) => setTab(e.target.value as FileType)}>
+            <Select className="input" value={tab} onChange={(e) => setTab(e.target.value as FileType)}>
               <option value="iso">{t("storage.isoType")}</option>
               <option value="floppy">{t("storage.floppyType", "Floppy")}</option>
               <option value="lxc_template">{t("storage.lxcTemplateType")}</option>
               <option value="vm_disk">{t("storage.vmDiskType")}</option>
               <option value="docker_image">{t("storage.dockerArchiveType")}</option>
-            </select>
+            </Select>
           </div>
           <div>
             <label className="label">{t("storage.pool")}</label>
-            <select className="input" value={selectedPool} onChange={(e) => setSelectedPool(e.target.value)}>
+            <Select className="input" value={selectedPool} onChange={(e) => setSelectedPool(e.target.value)}>
               {compatibleUploadPools.map((pool) => (
                 <option key={pool.name} value={pool.name}>{pool.label}</option>
               ))}
-            </select>
+            </Select>
           </div>
           <div className="flex gap-2 pt-1">
             <button
@@ -1147,6 +1138,7 @@ export default function IsoManager() {
         onConfirm={() => deleteTarget && deleteFile.mutate(deleteTarget)}
         onCancel={() => setDeleteTarget(null)}
         loading={deleteFile.isPending}
+        errorMessage={deleteFile.isError ? (deleteFile.error as Error).message : undefined}
       />
     </div>
   );

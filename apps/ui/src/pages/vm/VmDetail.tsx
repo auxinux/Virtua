@@ -1,18 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPost, apiDelete, apiPut } from "../../api/client";
 import { Tabs } from "../../components/ui/Tabs";
-import { StatusBadge } from "../../components/ui/Badge";
 import { Modal, ConfirmModal } from "../../components/ui/Modal";
-import { Terminal } from "../../components/Terminal";
-import { NoVncConsole } from "../../components/NoVncConsole";
-import { SpiceConsole } from "../../components/SpiceConsole";
 import { MiniGauge } from "../../components/ui/Gauge";
 import { NotesCard } from "../../components/NotesCard";
 import { DisplayNameCard } from "../../components/DisplayNameCard";
-import { LockBadge, LockButton, useResourceLock } from "../../components/LockControl";
+import { useResourceLock } from "../../components/LockControl";
 import { FirewallRulesPanel } from "../../components/firewall/FirewallRulesPanel";
 import { ResourceAclPanel } from "../../components/acl/ResourceAclPanel";
 import { HostUsbDevicesPanel } from "../../components/HostUsbDevicesPanel";
@@ -21,17 +17,27 @@ import { formatBytes, formatDate } from "../../utils/formatBytes";
 import { resourceLabel } from "../../utils/resourceLabel";
 import { useAuth } from "../../utils/useAuth";
 import { useSimpleMode } from "../../utils/useSimpleMode";
-import { motion, AnimatePresence } from "framer-motion";
 import {
-  ArrowLeft, Play, Square, RefreshCcw, Zap, Power, ShieldAlert,
-  Settings2, Activity, Database, Monitor, Network, Lock,
-  History, Archive, FileText, ChevronRight, Maximize2, ExternalLink,
-  Copy, PackagePlus, Pencil, Download
+  Activity, Copy, Database, Download, FileText, Monitor, Network, PackagePlus, Pencil, Play, Power, RotateCw, Settings2,
+  Square, Trash2, Wrench, Zap,
 } from "lucide-react";
 import type { IsoFile, TaskProgress, VmInfo, VmRdpConsoleInfo, VmStats, VmSnapshot } from "@auxinux/shared";
 import PbsBackupButton from "../storage/PbsBackupButton";
 import { cpuLabel, cpuOptionGroups, isVintageCpu, machineChoice, nicModelOptions } from "./hardwareOptions";
 import { BetaBadge, DisposableStopChoices } from "./DisposableActions";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { LoadingSpinner } from "../../components/ui/LoadingSpinner";
+import { toast, toastError } from "../../components/ui/Toaster";
+import { confirmAction } from "../../components/ui/confirmAction";
+import { MachineHeader } from "../../components/machines/MachineHeader";
+import { DeleteMachineModal } from "../../components/machines/MachineControls";
+import { tr } from "../../i18nText";
+
+// Each console engine weighs hundreds of kB: load the one that is used.
+const Terminal = lazy(() => import("../../components/Terminal").then((m) => ({ default: m.Terminal })));
+const NoVncConsole = lazy(() => import("../../components/NoVncConsole").then((m) => ({ default: m.NoVncConsole })));
+const SpiceConsole = lazy(() => import("../../components/SpiceConsole").then((m) => ({ default: m.SpiceConsole })));
 
 type TabId = "summary" | "console" | "hardware" | "network" | "firewall" | "acl" | "snapshots" | "backup" | "logs" | "crashes";
 type VmDiskLibraryEntry = IsoFile & { path: string };
@@ -53,7 +59,6 @@ export default function VmDetail() {
   const [exportTplDesc, setExportTplDesc] = useState("");
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
-  const [deleteDisks, setDeleteDisks] = useState(true);
 
   const { data: vm, isLoading } = useQuery<VmInfo>({
     queryKey: ["vm", name],
@@ -84,18 +89,24 @@ export default function VmDetail() {
 
   const vmAction = useMutation({
     mutationFn: (action: string) => apiPost(`/api/vms/${name}/${action}`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["vm", name] }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["vm", name] });
+      void qc.invalidateQueries({ queryKey: ["vms"] });
+      void qc.invalidateQueries({ queryKey: ["tasks"] });
+    },
   });
-
-  const deleteVm = useMutation({
-    mutationFn: (wipeDisks: boolean) => apiDelete(`/api/vms/${name}?deleteDisks=${wipeDisks ? "true" : "false"}`),
-    onSuccess: () => navigate("/vms"),
-  });
-
   const repairDisk = useMutation({
-    mutationFn: () => apiPost<{ ok: boolean; repaired: boolean; message: string }>(`/api/vms/${name}/repair-disk`, {}),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["vm", name] }),
+    mutationFn: () => apiPost<{ message?: string }>(`/api/vms/${name}/repair-disk`, {}),
+    onSuccess: (result) => { toast("success", result.message ?? t("vm.repairDone")); void qc.invalidateQueries({ queryKey: ["vm", name] }); },
+    onError: toastError,
   });
+  const askRepair = async () => {
+    if (await confirmAction({ title: t("vm.repairDisk"), message: t("vm.repairDiskHelp"), confirmLabel: t("vm.repairDisk"), dangerous: false })) repairDisk.mutate();
+  };
+  // Both cut the power under a running system: never on a stray click.
+  const hardPower = async (action: "reset" | "forceStop") => {
+    if (await confirmAction({ title: t(`action.${action}`), message: t("msg.hardPowerWarning"), confirmLabel: t(`action.${action}`) })) vmAction.mutate(action);
+  };
 
   const createSnapshot = useMutation({
     mutationFn: ({ snapName, desc }: { snapName: string; desc: string }) =>
@@ -115,7 +126,7 @@ export default function VmDetail() {
 
   const cloneVm = useMutation({
     mutationFn: (newName: string) => apiPost(`/api/vms/${name}/clone`, { newName }),
-    onSuccess: () => { setCloneOpen(false); setCloneName(""); qc.invalidateQueries({ queryKey: ["sidebar", "vms"] }); },
+    onSuccess: () => { setCloneOpen(false); setCloneName(""); qc.invalidateQueries({ queryKey: ["vms"] }); },
   });
 
   const exportTemplate = useMutation({
@@ -129,24 +140,23 @@ export default function VmDetail() {
     onSuccess: (result) => {
       setRenameOpen(false);
       qc.invalidateQueries({ queryKey: ["vms"] });
-      qc.invalidateQueries({ queryKey: ["sidebar", "vms"] });
       navigate(`/vms/${encodeURIComponent(result.name)}`);
     },
   });
 
   const perms = name ? getResourcePermissions("vm", name) : null;
-  const { locked, lockEntry } = useResourceLock("vm", name);
+  const { locked } = useResourceLock("vm", name);
 
   const tabs = [
-    { id: "summary", label: isSimpleMode ? "Général" : t("tab.summary") },
-    perms?.canConsole ? { id: "console", label: isSimpleMode ? "Écran" : t("tab.console") } : null,
+    { id: "summary", label: t("tab.summary") },
+    perms?.canConsole ? { id: "console", label: t("tab.console") } : null,
     !isSimpleMode && (perms?.canModify || perms?.canMedia) ? { id: "hardware", label: t("tab.hardware") } : null,
     !isSimpleMode && perms?.canModify ? { id: "network", label: t("tab.network") } : null,
-    !isSimpleMode && perms?.canModify ? { id: "firewall", label: "Firewall" } : null,
-    !isSimpleMode && perms?.canAdmin ? { id: "acl", label: "Resource ACL" } : null,
+    !isSimpleMode && perms?.canModify ? { id: "firewall", label: t("nav.firewall") } : null,
+    !isSimpleMode && perms?.canAdmin ? { id: "acl", label: t("tab.acl") } : null,
     !isSimpleMode && perms?.canSnapshot ? { id: "snapshots", label: t("tab.snapshots") } : null,
     !isSimpleMode && perms?.canBackup ? { id: "backup", label: t("tab.backup") } : null,
-    { id: "logs", label: isSimpleMode ? "Journal" : t("tab.logs") },
+    { id: "logs", label: t("tab.logs") },
     { id: "crashes", label: t("tab.crashes") },
   ].filter(Boolean) as Array<{ id: TabId; label: string }>;
 
@@ -187,6 +197,7 @@ export default function VmDetail() {
 
   const isRunning = vm.state === "running";
   const isPaused = vm.state === "paused";
+  const stopped = !isRunning && !isPaused;
 
   if (detached === "serial" || detached === "vnc" || detached === "spice") {
     return (
@@ -202,128 +213,32 @@ export default function VmDetail() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <button onClick={() => navigate("/vms")} className="p-2 hover:bg-surface-700 rounded-xl transition-colors group">
-            <ArrowLeft className="w-5 h-5 text-text-400 group-hover:text-text-100" />
+      <MachineHeader
+        type="vm"
+        machineKey={vm.name}
+        back={{ to: "/vms", label: t("nav.vms") }}
+        label={resourceLabel(vm)}
+        state={vm.state}
+        sub={isSimpleMode ? undefined : vm.uuid}
+        canLock={perms?.canAdmin}
+        menu={[
+          perms?.canPower && isRunning && { label: t("action.reset"), icon: <Zap className="h-4 w-4" />, onSelect: () => void hardPower("reset") },
+          perms?.canPower && !stopped && { label: t("action.forceStop"), icon: <Power className="h-4 w-4" />, onSelect: () => void hardPower("forceStop") },
+          perms?.canModify && !locked && { label: t("action.rename"), icon: <Pencil className="h-4 w-4" />, onSelect: () => { setRenameName(vm.name); setRenameOpen(true); } },
+          perms?.canModify && { label: t("action.clone"), icon: <Copy className="h-4 w-4" />, onSelect: () => { setCloneName(`${vm.name}-clone`); setCloneOpen(true); } },
+          isAdmin && { label: t("action.exportTemplate"), icon: <PackagePlus className="h-4 w-4" />, onSelect: () => { setExportTplName(vm.name); setExportTplOpen(true); } },
+          perms?.canModify && stopped && { label: t("vm.repairDisk"), icon: <Wrench className="h-4 w-4" />, onSelect: () => void askRepair() },
+          perms?.canDelete && !locked && { label: t("modal.deleteVm"), icon: <Trash2 className="h-4 w-4" />, danger: true, onSelect: () => setDeleteOpen(true) },
+        ]}
+      >
+        {perms?.canPower && !isRunning && (
+          <button onClick={() => vmAction.mutate(isPaused ? "resume" : "start")} disabled={vmAction.isPending} className="btn-primary">
+            <Play className="h-4 w-4" />{t(isPaused ? "action.resume" : "action.start")}
           </button>
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold text-text-100">{resourceLabel(vm)}</h1>
-              <StatusBadge state={vm.state} />
-              {locked && <LockBadge reason={lockEntry?.reason} />}
-            </div>
-            {!isSimpleMode && <p className="text-xs text-text-500 font-mono mt-1 opacity-70">{vm.uuid}</p>}
-            {isSimpleMode && <p className="text-sm text-text-400 mt-0.5">Ordinateur Virtuel</p>}
-          </div>
-        </div>
-
-        {/* Actions */}
-        <div className="flex items-center gap-2 flex-wrap">
-          {perms?.canPower && !isRunning && !isPaused && (
-            <button onClick={() => vmAction.mutate("start")} disabled={vmAction.isPending} className="btn-primary px-4 py-2 rounded-xl flex items-center gap-2 shadow-lg shadow-accent-blue/20">
-              <Play className="w-4 h-4 fill-current" />
-              <span>{t("action.start")}</span>
-            </button>
-          )}
-
-          {perms?.canPower && isPaused && (
-            <button onClick={() => vmAction.mutate("resume")} disabled={vmAction.isPending} className="btn-primary px-4 py-2 rounded-xl flex items-center gap-2 shadow-lg shadow-accent-blue/20">
-              <Play className="w-4 h-4 fill-current" />
-              <span>Reprendre</span>
-            </button>
-          )}
-
-          {perms?.canPower && (isRunning || isPaused) && (
-            <button onClick={() => vmAction.mutate("stop")} disabled={vmAction.isPending} className="btn-secondary px-4 py-2 rounded-xl flex items-center gap-2">
-              <Square className="w-4 h-4 fill-current" />
-              <span>{t("action.stop")}</span>
-            </button>
-          )}
-
-          {perms?.canPower && isRunning && (
-            <button onClick={() => vmAction.mutate("reboot")} disabled={vmAction.isPending} className="btn-secondary p-2 rounded-xl" title={t("action.reboot", "Redémarrer")}>
-              <RefreshCcw className="w-5 h-5" />
-            </button>
-          )}
-
-          {perms?.canPower && isRunning && (
-            <button
-              onClick={() => vmAction.mutate("reset")}
-              disabled={vmAction.isPending}
-              className="p-2 rounded-xl text-orange-400 hover:bg-orange-900/20 transition-all border border-transparent hover:border-orange-800"
-              title={t("action.reset", "Reset forcé (hard reset)")}
-            >
-              <Zap className="w-5 h-5" />
-            </button>
-          )}
-
-          {perms?.canPower && (isRunning || isPaused) && (
-            <button
-              onClick={() => vmAction.mutate("forceStop")}
-              disabled={vmAction.isPending}
-              className="p-2 rounded-xl text-red-500 hover:bg-red-950/40 transition-all border border-transparent hover:border-red-900"
-              title={t("action.forceStop", "Forcer l'arrêt (virsh destroy)")}
-            >
-              <Power className="w-5 h-5" />
-            </button>
-          )}
-
-          <div className="h-8 w-px bg-surface-600 mx-2" />
-
-          {perms?.canModify && (
-            <button
-              onClick={() => { setRenameName(vm.name); setRenameOpen(true); }}
-              disabled={renameVm.isPending || locked}
-              className="p-2 rounded-xl text-text-400 hover:text-accent-blue hover:bg-accent-blue/10 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-              title={locked ? "Ressource verrouillée" : t("action.rename", "Renommer")}
-            >
-              <Pencil className="w-5 h-5" />
-            </button>
-          )}
-
-          {perms?.canModify && (
-            <button
-              onClick={() => { setCloneName(`${vm.name}-clone`); setCloneOpen(true); }}
-              disabled={cloneVm.isPending}
-              className="p-2 rounded-xl text-text-400 hover:text-accent-blue hover:bg-accent-blue/10 transition-all"
-              title={t("action.clone", "Cloner la VM")}
-            >
-              <Copy className="w-5 h-5" />
-            </button>
-          )}
-
-          {isAdmin && (
-            <button
-              onClick={() => { setExportTplName(vm.name); setExportTplOpen(true); }}
-              disabled={exportTemplate.isPending}
-              className="p-2 rounded-xl text-text-400 hover:text-purple-400 hover:bg-purple-900/20 transition-all"
-              title={t("action.exportTemplate", "Exporter comme template (admin)")}
-            >
-              <PackagePlus className="w-5 h-5" />
-            </button>
-          )}
-
-          <div className="h-8 w-px bg-surface-600 mx-2" />
-
-          {perms?.canAdmin && <LockButton type="vm" name={name} />}
-
-          {perms?.canDelete && (
-            <button
-              onClick={() => {
-                setDeleteDisks(true);
-                setDeleteOpen(true);
-              }}
-              disabled={locked}
-              className="p-2 text-text-500 hover:text-state-stopped hover:bg-state-stopped/10 rounded-xl transition-all"
-              title={t("action.delete")}
-            >
-              <ShieldAlert className="w-5 h-5" />
-            </button>
-          )}
-        </div>
-      </div>
+        )}
+        {perms?.canPower && !stopped && <button onClick={() => vmAction.mutate("stop")} disabled={vmAction.isPending} className="btn-secondary"><Square className="h-4 w-4" />{t("action.stop")}</button>}
+        {perms?.canPower && isRunning && <button onClick={() => vmAction.mutate("reboot")} disabled={vmAction.isPending} className="btn-secondary"><RotateCw className="h-4 w-4" />{t("action.reboot")}</button>}
+      </MachineHeader>
 
       {vm.autoInstall && (
         <div className="card p-4 border border-accent-blue/40 text-sm text-text-300">
@@ -354,35 +269,7 @@ export default function VmDetail() {
         {vm.disposable && <DisposableStopChoices vmName={vm.name} disposable={vm.disposable} onDone={() => setStopPromptOpen(false)} />}
       </Modal>
 
-      {/* Disk repair feedback */}
-      <AnimatePresence>
-        {repairDisk.isSuccess && (
-          <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="p-4 rounded-xl border border-green-500/40 bg-green-500/10 text-sm text-green-200 flex items-center gap-3">
-            <Activity className="w-5 h-5 text-green-400" />
-            {repairDisk.data?.message ?? t("vm.repairDone", "Disque réparé. Tu peux redémarrer la VM.")}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Tabs */}
-      <div className="border-b border-surface-600">
-        <div className="flex gap-8">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setTab(t.id)}
-              className={`pb-3 text-sm font-semibold transition-all relative ${
-                tab === t.id ? "text-accent-blue" : "text-text-400 hover:text-text-200"
-              }`}
-            >
-              {t.label}
-              {tab === t.id && (
-                <motion.div layoutId="tab-active" className="absolute bottom-0 left-0 right-0 h-0.5 bg-accent-blue" />
-              )}
-            </button>
-          ))}
-        </div>
-      </div>
+      <Tabs tabs={tabs} active={tab} onChange={(id) => setTab(id as TabId)} />
 
       {/* Tab content */}
       <div className="py-2">
@@ -425,50 +312,20 @@ export default function VmDetail() {
           <div className="card p-6 bg-black/30">
             <div className="flex items-center gap-2 mb-4 text-text-400 text-sm">
                <FileText className="w-4 h-4" />
-               Journal d'activité système
+               {t("vm.logsTitle")}
             </div>
             <pre className="text-xs font-mono text-text-300 whitespace-pre-wrap max-h-[500px] overflow-y-auto custom-scrollbar">
-              {logsData?.logs || "Aucun log disponible pour le moment."}
+              {logsData?.logs || t("vm.logsEmpty")}
             </pre>
           </div>
         )}
       </div>
 
-      <Modal
-        open={deleteOpen}
+      <DeleteMachineModal
+        target={deleteOpen ? { type: "vm", key: vm.name, name: vm.name, running: !stopped } : null}
         onClose={() => setDeleteOpen(false)}
-        title={t("modal.deleteVm")}
-        footer={
-          <>
-            <button onClick={() => setDeleteOpen(false)} className="btn-secondary">Cancel</button>
-            <button
-              onClick={() => deleteVm.mutate(deleteDisks)}
-              disabled={deleteVm.isPending}
-              className="btn-danger"
-            >
-              {deleteVm.isPending ? "Deleting..." : "Delete VM"}
-            </button>
-          </>
-        }
-      >
-        <div className="space-y-4 p-4">
-          <p className="text-sm text-text-300">
-            Attention : cette action est irréversible. Choisis si tu veux supprimer seulement la VM ou aussi ses disques.
-          </p>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue"
-              checked={deleteDisks}
-              onChange={(e) => setDeleteDisks(e.target.checked)}
-            />
-            <span className="text-sm text-text-300">Supprimer aussi les disques associés</span>
-          </label>
-          <p className="text-xs text-text-500">
-            Désactive cette option pour conserver les fichiers de disque et les rattacher plus tard.
-          </p>
-        </div>
-      </Modal>
+        onDeleted={() => navigate("/vms")}
+      />
 
       <Modal open={renameOpen} onClose={() => setRenameOpen(false)} title={t("action.rename", "Renommer")}>
         <div className="space-y-4 p-4">
@@ -484,7 +341,7 @@ export default function VmDetail() {
               placeholder={vm.name}
               autoFocus
             />
-            <p className="text-xs text-text-500 mt-1">Lettre au début, puis lettres, chiffres, tirets, underscores ou points.</p>
+            <p className="text-xs text-text-500 mt-1">{t("vm.renameRule")}</p>
           </div>
           {renameVm.isError && <p className="text-xs text-red-400">{String((renameVm.error as Error)?.message ?? "Erreur")}</p>}
           <div className="flex justify-end gap-2 pt-2">
@@ -504,7 +361,7 @@ export default function VmDetail() {
       <Modal open={cloneOpen} onClose={() => setCloneOpen(false)} title={t("modal.cloneVm", "Cloner la VM")}>
         <div className="space-y-4 p-4">
           <p className="text-sm text-text-400">
-            {t("modal.cloneVmDesc", `Une copie complète de "${vm.name}" sera créée.`)}
+            {t("modal.cloneVmDesc", { name: vm.name })}
           </p>
           <div>
             <label className="block text-xs font-medium text-text-300 mb-1">{t("form.newName", "Nom de la nouvelle VM")}</label>
@@ -591,17 +448,17 @@ function AgentStatusRow({ label, tone, text }: { label: string; tone: "ok" | "wa
 function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; isSimple?: boolean }) {
   const { t } = useTranslation();
   const qemuAgent: { tone: "ok" | "warn" | "bad" | "off"; text: string } = !stats?.guestAgentEnabled
-    ? { tone: "off", text: "Canal absent" }
+    ? { tone: "off", text: t("vm.agentAbsent") }
     : stats.guestAgentRunning
-      ? { tone: "ok", text: "Communique ✓" }
+      ? { tone: "ok", text: t("vm.agentOk") }
       : stats.guestAgentConnected
-        ? { tone: "warn", text: "Connecté — ne répond pas" }
-        : { tone: "bad", text: "Non détecté dans l'invité" };
+        ? { tone: "warn", text: t("vm.agentSilent") }
+        : { tone: "bad", text: t("vm.agentMissing") };
   const spiceAgent: { tone: "ok" | "warn" | "bad" | "off"; text: string } = !stats?.spiceAgentPresent
-    ? { tone: "off", text: "Canal absent — arrêt/démarrage requis" }
+    ? { tone: "off", text: t("vm.agentNeedsRestart") }
     : stats.spiceAgentConnected
-      ? { tone: "ok", text: "Connecté ✓" }
-      : { tone: "bad", text: "Non détecté dans l'invité" };
+      ? { tone: "ok", text: t("vm.agentConnected") }
+      : { tone: "bad", text: t("vm.agentMissing") };
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
       <div className="lg:col-span-2 space-y-6">
@@ -615,7 +472,7 @@ function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; is
                  </div>
                  <div>
                     <h3 className="text-lg font-bold text-text-100">{vm.name}</h3>
-                    <p className="text-text-400">{vm.state === "running" ? "Opérationnel" : "À l'arrêt"}</p>
+                    <p className="text-text-400">{vm.state === "running" ? t("status.running") : t("status.stopped")}</p>
                  </div>
               </div>
               <div className="text-right">
@@ -629,31 +486,31 @@ function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; is
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
            <div className="card p-6">
              <h3 className="text-sm font-bold text-text-300 mb-4 flex items-center gap-2">
-                <Settings2 className="w-4 h-4" /> Configuration
+                <Settings2 className="w-4 h-4" /> {t("vm.config")}
              </h3>
              <div className="space-y-4">
                 <div className="flex justify-between items-center py-2 border-b border-surface-700/50">
-                   <span className="text-text-500 text-sm">Processeur</span>
-                   <span className="text-text-200 font-semibold">{vm.vcpus} Cœurs</span>
+                   <span className="text-text-500 text-sm">{t("vm.cpuModel")}</span>
+                   <span className="text-text-200 font-semibold">{t("dashboard.cores", { count: vm.vcpus })}</span>
                 </div>
                 <div className="flex justify-between items-center py-2 border-b border-surface-700/50">
-                   <span className="text-text-500 text-sm">Mémoire vive</span>
+                   <span className="text-text-500 text-sm">{t("vm.memory")}</span>
                    <span className="text-text-200 font-semibold">{formatBytes(vm.maxMemoryKiB * 1024)}</span>
                 </div>
                 <div className="flex justify-between items-center py-2 border-b border-surface-700/50">
-                   <span className="text-text-500 text-sm">Démarrage auto</span>
+                   <span className="text-text-500 text-sm">{t("common.autostart")}</span>
                    <span className={`text-xs px-2 py-0.5 rounded-full ${vm.autostart ? "bg-accent-blue/10 text-accent-blue" : "bg-surface-600 text-text-400"}`}>
-                      {vm.autostart ? "Oui" : "Non"}
+                      {t(vm.autostart ? "common.yes" : "common.no")}
                    </span>
                 </div>
                 {!isSimple && (
                   <>
                     <div className="flex justify-between items-center py-2 border-b border-surface-700/50">
-                      <span className="text-text-500 text-sm">Architecture</span>
+                      <span className="text-text-500 text-sm">{t("vm.arch")}</span>
                       <span className="text-text-200">{vm.arch}</span>
                     </div>
                     <div className="flex justify-between items-center py-2">
-                      <span className="text-text-500 text-sm">Type machine</span>
+                      <span className="text-text-500 text-sm">{t("vm.machineType")}</span>
                       <span className="text-text-200">{vm.machine}</span>
                     </div>
                   </>
@@ -664,32 +521,32 @@ function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; is
            {stats && (
              <div className="card p-6">
                <h3 className="text-sm font-bold text-text-300 mb-4 flex items-center gap-2">
-                  <Activity className="w-4 h-4" /> Statistiques en direct
+                  <Activity className="w-4 h-4" /> {t("vm.liveStats")}
                </h3>
                <div className="space-y-6">
-                  <MiniGauge value={stats.cpuPercent} label="Utilisation CPU" />
+                  <MiniGauge value={stats.cpuPercent} label={t("res.cpu")} />
                   <MiniGauge
                     value={stats.memPercent}
-                    label="Utilisation RAM"
-                    detail={`${formatBytes(stats.memoryUsedKiB * 1024)} utilisés`}
+                    label={t("res.memory")}
+                    detail={t("dashboard.usedOf", { used: formatBytes(stats.memoryUsedKiB * 1024), total: formatBytes(vm.maxMemoryKiB * 1024) })}
                   />
 
-                  <div className="grid grid-cols-2 gap-4 mt-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
                      <div className="p-3 bg-surface-700/50 rounded-xl">
-                        <div className="text-[10px] uppercase text-text-500 mb-1">Réseau (Reçu)</div>
+                        <div className="text-xs text-text-500 mb-1">{t("common.netRx")}</div>
                         <div className="text-sm font-mono font-bold text-text-200">{formatBytes(stats.netRxBytes)}</div>
                      </div>
                      <div className="p-3 bg-surface-700/50 rounded-xl">
-                        <div className="text-[10px] uppercase text-text-500 mb-1">Réseau (Envoyé)</div>
+                        <div className="text-xs text-text-500 mb-1">{t("common.netTx")}</div>
                         <div className="text-sm font-mono font-bold text-text-200">{formatBytes(stats.netTxBytes)}</div>
                      </div>
                   </div>
 
                   {vm.state === "running" && (
                     <div className="space-y-2 mt-4">
-                      <div className="text-[10px] uppercase text-text-500">Agents invité</div>
-                      <AgentStatusRow label="Agent QEMU" tone={qemuAgent.tone} text={qemuAgent.text} />
-                      <AgentStatusRow label="Agent SPICE" tone={spiceAgent.tone} text={spiceAgent.text} />
+                      <div className="text-xs text-text-500">{t("vm.guestAgents")}</div>
+                      <AgentStatusRow label={tr("QEMU agent")} tone={qemuAgent.tone} text={qemuAgent.text} />
+                      <AgentStatusRow label={tr("SPICE agent")} tone={spiceAgent.tone} text={spiceAgent.text} />
                     </div>
                   )}
                </div>
@@ -707,7 +564,7 @@ function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; is
          {/* Network summary card */}
          <div className="card p-6">
             <h3 className="text-sm font-bold text-text-300 mb-4 flex items-center gap-2">
-               <Network className="w-4 h-4" /> Adresses Réseau
+               <Network className="w-4 h-4" /> {t("vm.addresses")}
             </h3>
             <div className="space-y-3">
                {vm.networks.map((net, i) => (
@@ -715,18 +572,18 @@ function VmSummaryTab({ vm, stats, isSimple }: { vm: VmInfo; stats?: VmStats; is
                      <div className="text-xs text-text-500 mb-1">{net.source || "virtua-bridge"}</div>
                      <div className="font-mono text-sm text-accent-blue-light break-all">
                         {(net.ipAddresses?.length ? net.ipAddresses : (i === 0 ? stats?.ipAddresses ?? [] : []))
-                          .join(", ") || "Pas d'adresse IP"}
+                          .join(", ") || t("vm.noAddress")}
                      </div>
                   </div>
                ))}
-               {vm.networks.length === 0 && <p className="text-sm text-text-500 italic">Aucun réseau configuré</p>}
+               {vm.networks.length === 0 && <p className="text-sm text-text-500 italic">{t("vm.noNetwork")}</p>}
             </div>
          </div>
 
          {/* Storage summary card */}
          <div className="card p-6">
             <h3 className="text-sm font-bold text-text-300 mb-4 flex items-center gap-2">
-               <Database className="w-4 h-4" /> Stockage
+               <Database className="w-4 h-4" /> {t("nav.storage")}
             </h3>
             <div className="space-y-3">
                {vm.disks.map((disk, i) => (
@@ -765,22 +622,21 @@ function ConsolePanel({
   headerExtra?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const panelHeight = "clamp(32rem, calc(100vh - 14rem), 78rem)";
-
+  const { t } = useTranslation();
   return (
-    <div className="card p-2 flex flex-col gap-2" style={{ height: panelHeight }}>
-      <div className="flex items-center justify-between px-2 pt-1">
-        <div className="flex items-center gap-3">
+    <div className="card flex h-[max(24rem,calc(100dvh-15rem))] max-h-[78rem] flex-col gap-2 p-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="text-sm font-semibold text-text-200">{title}</div>
           {headerExtra}
         </div>
         <div className="flex items-center gap-2">
-          <button onClick={onFullscreen} className="btn-secondary btn-sm">Fullscreen</button>
-          <button onClick={onDetach} className="btn-secondary btn-sm">Detach</button>
+          <button onClick={onFullscreen} className="btn-secondary btn-sm">{t("console.fullscreen")}</button>
+          <button onClick={onDetach} className="btn-secondary btn-sm">{t("vm.detach")}</button>
         </div>
       </div>
       <div className="flex-1 min-h-0 overflow-hidden">
-        {children}
+        <Suspense fallback={<LoadingSpinner />}>{children}</Suspense>
       </div>
     </div>
   );
@@ -811,24 +667,24 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
   };
 
   if (!isRunning) {
-    return <div className="flex items-center justify-center h-full text-text-500">VM must be running to prepare an RDP remote console</div>;
+    return <div className="flex items-center justify-center h-full text-text-500">{tr("VM must be running to prepare an RDP remote console")}</div>;
   }
 
   return (
     <div className="h-full overflow-auto p-4">
       <div className="card p-4 space-y-4 max-w-3xl">
         <div>
-          <h3 className="text-base font-semibold text-text-100">RDP Remote Console</h3>
+          <h3 className="text-base font-semibold text-text-100">{tr("RDP Remote Console")}</h3>
           <p className="mt-1 text-sm text-text-400">
-            Starts a dedicated RDP gateway on the host for this VM (its own port, direct connection to the VM screen). Nothing needs to be installed inside the VM.
+            {tr("Starts a dedicated RDP gateway on the host for this VM (its own port, direct connection to the VM screen). Nothing needs to be installed inside the VM.")}
           </p>
         </div>
 
-        {isLoading && <div className="text-sm text-text-500">Checking xrdp and VM console status...</div>}
-        {error && <div className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">{error instanceof Error ? error.message : "RDP status failed"}</div>}
+        {isLoading && <div className="text-sm text-text-500">{tr("Checking xrdp and VM console status...")}</div>}
+        {error && <div className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">{error instanceof Error ? error.message : tr("RDP status failed")}</div>}
         {(prepare.error || actionError) && (
           <div className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">
-            {actionError ?? (prepare.error instanceof Error ? prepare.error.message : "RDP preparation failed")}
+            {actionError ?? (prepare.error instanceof Error ? prepare.error.message : tr("RDP preparation failed"))}
           </div>
         )}
 
@@ -836,26 +692,26 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
           <div className="space-y-3">
             <div className="grid gap-2 text-sm sm:grid-cols-2">
               <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2">
-                <div className="text-2xs uppercase text-text-500">Profile</div>
+                <div className="text-2xs uppercase text-text-500">{tr("Profile")}</div>
                 <div className="font-mono text-text-100">{info.profileName}</div>
               </div>
               <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2">
-                <div className="text-2xs uppercase text-text-500">Host RDP</div>
+                <div className="text-2xs uppercase text-text-500">{tr("Host RDP")}</div>
                 <div className="font-mono text-text-100">RDPS/RDP :{info.xrdpPort}</div>
               </div>
               <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2">
                 <div className="text-2xs uppercase text-text-500">QEMU VNC</div>
-                <div className="font-mono text-text-100">{info.vncHost}:{info.vncPort ?? "not active"}</div>
+                <div className="font-mono text-text-100">{info.vncHost}:{info.vncPort ?? tr("not active")}</div>
               </div>
               <div className="rounded border border-surface-500 bg-surface-800 px-3 py-2">
-                <div className="text-2xs uppercase text-text-500">RDP gateway</div>
-                <div className="font-mono text-text-100">{info.xrdpInstalled ? (info.xrdpActive ? "active" : "not started") : "xrdp not installed"}</div>
+                <div className="text-2xs uppercase text-text-500">{tr("RDP gateway")}</div>
+                <div className="font-mono text-text-100">{info.xrdpInstalled ? (info.xrdpActive ? "active" : tr("not started")) : tr("xrdp not installed")}</div>
               </div>
             </div>
 
             {info.warnings.length > 0 && (
               <div className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-100">
-                <div className="font-medium">Before RDP can connect:</div>
+                <div className="font-medium">{tr("Before RDP can connect:")}</div>
                 <ul className="mt-1 list-disc space-y-1 pl-5">
                   {info.warnings.map((warning) => <li key={warning}>{warning}</li>)}
                 </ul>
@@ -864,22 +720,22 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
 
             {prepare.data?.consolePassword && (
               <div className="rounded border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-100">
-                <div className="font-medium">Console password (requested by the RDP client):</div>
+                <div className="font-medium">{tr("Console password (requested by the RDP client):")}</div>
                 <div className="mt-1 flex items-center gap-2">
                   <span className="font-mono text-base text-emerald-50">{prepare.data.consolePassword}</span>
                   <button
                     onClick={() => void navigator.clipboard?.writeText(prepare.data.consolePassword ?? "")}
                     className="btn-secondary btn-sm"
                   >
-                    Copy
+                    {tr("Copy")}
                   </button>
                 </div>
-                <div className="mt-1 text-xs text-emerald-200/80">The gateway now supplies this console password directly to QEMU; RDP client credentials are used only to open the gateway session.</div>
+                <div className="mt-1 text-xs text-emerald-200/80">{tr("The gateway now supplies this console password directly to QEMU; RDP client credentials are used only to open the gateway session.")}</div>
               </div>
             )}
 
             <div className="rounded border border-surface-500 bg-surface-800 p-3 text-xs text-text-400">
-              The .rdp connects straight to <span className="font-mono text-text-200">{info.profileName}</span> on its dedicated port. The gateway injects the QEMU console secret itself, avoiding password conversion differences between RDP clients. This is a console bridge, not a native Windows/Linux RDP session.
+              {tr("The .rdp connects straight to")} <span className="font-mono text-text-200">{info.profileName}</span> {tr("on its dedicated port. The gateway injects the QEMU console secret itself, avoiding password conversion differences between RDP clients. This is a console bridge, not a native Windows/Linux RDP session.")}
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -891,7 +747,7 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
                 disabled={prepare.isPending || !info.xrdpInstalled || !info.xrdpLibVnc || !info.vncPort}
                 className="btn-secondary btn-sm"
               >
-                {prepare.isPending ? "Preparing..." : "Prepare RDP profile"}
+                {prepare.isPending ? tr("Preparing...") : tr("Prepare RDP profile")}
               </button>
               <button
                 onClick={() => void downloadRdp()}
@@ -899,7 +755,7 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
                 className="btn-primary btn-sm inline-flex items-center gap-2"
               >
                 <Download className="w-4 h-4" />
-                Download .rdp
+                {tr("Download .rdp")}
               </button>
             </div>
           </div>
@@ -910,6 +766,7 @@ function VmRdpRemotePanel({ vmName, isRunning }: { vmName: string; isRunning: bo
 }
 
 function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolean }) {
+  const { t } = useTranslation();
   const [mode, setMode] = useState<"vnc" | "spice" | "rdp" | "serial">("vnc");
   const navigate = useNavigate();
 
@@ -937,7 +794,7 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
         onClick={() => setMode("vnc")}
         className={`rounded px-2.5 py-1 transition-colors ${mode === "vnc" ? "bg-surface-500 text-text-100" : "text-text-400 hover:text-text-200"}`}
       >
-        Graphical
+        {tr("Graphical")}
       </button>
       <button
         onClick={() => setMode("spice")}
@@ -949,13 +806,13 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
         onClick={() => setMode("rdp")}
         className={`rounded px-2.5 py-1 transition-colors ${mode === "rdp" ? "bg-surface-500 text-text-100" : "text-text-400 hover:text-text-200"}`}
       >
-        RDP Remote
+        {tr("RDP Remote")}
       </button>
       <button
         onClick={() => setMode("serial")}
         className={`rounded px-2.5 py-1 transition-colors ${mode === "serial" ? "bg-surface-500 text-text-100" : "text-text-400 hover:text-text-200"}`}
       >
-        Serial
+        {tr("Serial")}
       </button>
     </div>
     <div id="vm-detail-spice-toolbar" className="flex items-center gap-2" />
@@ -965,7 +822,7 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
   return (
     <div>
       <ConsolePanel
-        title={mode === "vnc" ? "Graphical Console" : mode === "spice" ? "SPICE Console" : mode === "rdp" ? "RDP Remote Console" : "Serial Console"}
+        title={mode === "vnc" ? tr("Graphical Console") : mode === "spice" ? tr("SPICE Console") : mode === "rdp" ? tr("RDP Remote Console") : tr("Serial Console")}
         headerExtra={modeTabs}
         onFullscreen={() => mode === "rdp" ? undefined : openFullscreen(mode)}
         onDetach={() => mode === "rdp" ? undefined : openDetached(mode)}
@@ -980,13 +837,7 @@ function VmConsoleTab({ vmName, isRunning }: { vmName: string; isRunning: boolea
                 : <Terminal ticketPath={`/api/vms/${vmName}/console-ticket`} className="h-full" />
         ) : (
           <div className="flex items-center justify-center h-full text-text-500">
-            {mode === "vnc"
-              ? "VM must be running to access the graphical console"
-              : mode === "spice"
-                ? "VM must be running to access the SPICE console"
-                : mode === "rdp"
-                  ? "VM must be running to prepare an RDP remote console"
-                : "VM must be running to access the serial console"}
+            {t("vm.consoleStopped")}
           </div>
         )}
       </ConsolePanel>
@@ -1007,6 +858,7 @@ function DetachedVmConsole({
   fullscreen: boolean;
   onBack: () => void;
 }) {
+  const { t } = useTranslation();
   const title = mode === "serial" ? "Serial Console" : mode === "spice" ? "SPICE Console" : "Graphical Console";
   const wrapperRef = useRef<HTMLDivElement>(null);
   const showOverlay = !fullscreen;
@@ -1043,7 +895,7 @@ function DetachedVmConsole({
           </div>
           <div className="flex items-center gap-2">
             <div id="detached-spice-toolbar" className="flex items-center gap-2" />
-            <button onClick={onBack} className="btn-secondary btn-sm">Back to VM</button>
+            <button onClick={onBack} className="btn-secondary btn-sm">{tr("Back to VM")}</button>
           </div>
         </div>
       )}
@@ -1053,11 +905,11 @@ function DetachedVmConsole({
             {controlsOpen ? (
               <div className="absolute right-4 top-4 z-20 flex items-center gap-2 rounded-lg bg-black/55 p-2 backdrop-blur-sm">
                 <button onClick={() => setControlsOpen(false)} className="btn-secondary btn-sm">
-                  Hide Bar
+                  {tr("Hide Bar")}
                 </button>
                 <div id="detached-spice-toolbar" className="flex items-center gap-2" />
                 <button onClick={() => void document.exitFullscreen?.().catch(() => undefined)} className="btn-secondary btn-sm">
-                  Exit Fullscreen
+                  {tr("Exit Fullscreen")}
                 </button>
                 <button
                   onClick={() => {
@@ -1066,7 +918,7 @@ function DetachedVmConsole({
                   }}
                   className="btn-secondary btn-sm"
                 >
-                  Back to VM
+                  {tr("Back to VM")}
                 </button>
               </div>
             ) : (
@@ -1074,7 +926,7 @@ function DetachedVmConsole({
                 onClick={() => setControlsOpen(true)}
                 className="absolute right-4 top-4 z-20 rounded-full bg-black/60 px-3 py-2 text-xs font-medium text-white backdrop-blur-sm transition hover:bg-black/75"
               >
-                Open Bar
+                {tr("Open Bar")}
               </button>
             )}
           </>
@@ -1095,7 +947,7 @@ function DetachedVmConsole({
               )
           ) : (
             <div className="flex items-center justify-center h-full text-text-500">
-              VM must be running to access this console
+              {t("vm.consoleStopped")}
             </div>
           )}
         </div>
@@ -1296,26 +1148,26 @@ function VmHardwareTab({
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-end gap-2">
-        {permissions.canModify && <button onClick={() => setEditResourcesOpen(true)} className="btn-secondary btn-sm">Edit Resources</button>}
-        {permissions.canMedia && <button onClick={() => setIsoOpen(true)} className="btn-secondary btn-sm">Insert ISO</button>}
+        {permissions.canModify && <button onClick={() => setEditResourcesOpen(true)} className="btn-secondary btn-sm">{tr("Edit Resources")}</button>}
+        {permissions.canMedia && <button onClick={() => setIsoOpen(true)} className="btn-secondary btn-sm">{tr("Insert ISO")}</button>}
         {permissions.canMedia && (
-          <button onClick={() => { setGuestToolsNote(""); guestTools.mutate(); }} disabled={guestTools.isPending} className="btn-secondary btn-sm" title="Insère virtio-win.iso (pilotes VirtIO + agents Windows) ; le télécharge d'abord s'il est absent du stockage">
-            {guestTools.isPending ? "Guest Tools..." : "Guest Tools (VirtIO)"}
+          <button onClick={() => { setGuestToolsNote(""); guestTools.mutate(); }} disabled={guestTools.isPending} className="btn-secondary btn-sm" title={tr("Inserts virtio-win.iso (VirtIO drivers + Windows agents); downloads it first if it is missing from the storage")}>
+            {guestTools.isPending ? tr("Guest Tools...") : tr("Guest Tools (VirtIO)")}
           </button>
         )}
         {permissions.canMedia && currentIso && (
           <button onClick={() => ejectIso.mutate()} disabled={ejectIso.isPending} className="btn-secondary btn-sm">
-            {ejectIso.isPending ? "Ejecting..." : "Eject ISO"}
+            {ejectIso.isPending ? tr("Ejecting...") : tr("Eject ISO")}
           </button>
         )}
         {permissions.canMedia && floppyCapable && (
-          <button onClick={() => { setFloppyWritable(vm.floppyReadonly === false); setFloppyOpen(true); }} className="btn-secondary btn-sm" title="Drive A: — .img / .ima / .vfd floppy images">
-            Insert Floppy
+          <button onClick={() => { setFloppyWritable(vm.floppyReadonly === false); setFloppyOpen(true); }} className="btn-secondary btn-sm" title={tr("Drive A: — .img / .ima / .vfd floppy images")}>
+            {tr("Insert Floppy")}
           </button>
         )}
         {permissions.canMedia && vm.mountedFloppy && (
           <button onClick={() => ejectFloppy.mutate(false)} disabled={ejectFloppy.isPending} className="btn-secondary btn-sm">
-            {ejectFloppy.isPending ? "Ejecting..." : "Eject Floppy"}
+            {ejectFloppy.isPending ? tr("Ejecting...") : tr("Eject Floppy")}
           </button>
         )}
       </div>
@@ -1324,7 +1176,7 @@ function VmHardwareTab({
       )}
       {(attachFloppy.isError || ejectFloppy.isError) && (
         <p className="text-xs text-red-400 bg-red-900/20 border border-red-800/40 rounded px-2 py-1.5 text-right">
-          Floppy: {((attachFloppy.error ?? ejectFloppy.error) as Error)?.message ?? "operation failed"}
+          {tr("Floppy:")} {((attachFloppy.error ?? ejectFloppy.error) as Error)?.message ?? tr("operation failed")}
         </p>
       )}
       {guestToolsNote && (
@@ -1332,7 +1184,7 @@ function VmHardwareTab({
       )}
       {guestTools.isError && (
         <p className="text-xs text-red-400 bg-red-900/20 border border-red-800/40 rounded px-2 py-1.5 text-right">
-          Guest tools : {(guestTools.error as Error)?.message ?? "échec de l'insertion"}
+          {tr("Guest tools:")} {(guestTools.error as Error)?.message ?? tr("insertion failed")}
         </p>
       )}
 
@@ -1349,7 +1201,7 @@ function VmHardwareTab({
       {/* Disks */}
       <div className="card overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-surface-500">
-          <h3 className="text-sm font-semibold text-text-300">Disks</h3>
+          <h3 className="text-sm font-semibold text-text-300">{tr("Disks")}</h3>
           {permissions.canModify && (
             <button
               onClick={() => {
@@ -1360,18 +1212,18 @@ function VmHardwareTab({
               }}
               className="btn-secondary btn-sm"
             >
-              + Add Disk
+              {tr("+ Add Disk")}
             </button>
           )}
         </div>
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="bg-surface-600/50">
             <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
-              <th className="px-4 py-2">Device</th>
+              <th className="px-4 py-2">{tr("Device")}</th>
               <th className="px-4 py-2">Bus</th>
               <th className="px-4 py-2">Source</th>
               <th className="px-4 py-2">Format</th>
-              <th className="px-4 py-2">Size</th>
+              <th className="px-4 py-2">{tr("Size")}</th>
               <th className="px-4 py-2 text-right">Actions</th>
             </tr>
           </thead>
@@ -1380,42 +1232,42 @@ function VmHardwareTab({
               <tr key={disk.device} className="hover:bg-surface-600/20">
                 <td className="px-4 py-2 font-mono text-text-200">{disk.device}</td>
                 <td className="px-4 py-2 text-text-400">{disk.bus}</td>
-                <td className="px-4 py-2 text-text-400 max-w-xs truncate text-xs">{disk.source || "Empty removable drive"}</td>
+                <td className="px-4 py-2 text-text-400 max-w-xs truncate text-xs">{disk.source || tr("Empty removable drive")}</td>
                 <td className="px-4 py-2 text-text-400">{disk.format}</td>
                 <td className="px-4 py-2 text-text-400">{disk.sizeBytes > 0 ? formatBytes(disk.sizeBytes) : "—"}</td>
                 <td className="px-4 py-2 text-right">
                   {disk.readonly ? (
                     <span className="text-xs text-text-500">CD-ROM</span>
                   ) : permissions.canModify && !disk.readonly ? (
-                    <button onClick={() => detachDisk.mutate(disk.device)} className="btn-ghost btn-sm text-red-400">Remove</button>
+                    <button onClick={() => void confirmAction({ title: t("vm.detachDisk"), message: t("vm.detachDiskConfirm", { name: disk.device }), confirmLabel: t("action.remove") }).then((ok) => ok && detachDisk.mutate(disk.device))} className="btn-ghost btn-sm text-red-400">{tr("Remove")}</button>
                   ) : null}
                 </td>
               </tr>
             ))}
             {vm.disks.length === 0 && (
-              <tr><td colSpan={6} className="px-4 py-6 text-center text-text-500">No disks attached</td></tr>
+              <tr><td colSpan={6} className="px-4 py-6 text-center text-text-500">{tr("No disks attached")}</td></tr>
             )}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
       <div className="card p-4">
         <h3 className="text-sm font-semibold text-text-300 mb-3">ISO / CD-ROM</h3>
         <div className="flex items-center justify-between text-sm">
-          <span className="text-text-500">Current media</span>
-          <span className="text-text-200 font-mono">{currentIso?.source || "No ISO inserted"}</span>
+          <span className="text-text-500">{tr("Current media")}</span>
+          <span className="text-text-200 font-mono">{currentIso?.source || tr("No ISO inserted")}</span>
         </div>
       </div>
 
       {floppyCapable && (
         <div className="card p-4">
-          <h3 className="text-sm font-semibold text-text-300 mb-3">💾 Floppy (A:)</h3>
+          <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("💾 Floppy (A:)")}</h3>
           <div className="space-y-2 text-sm">
             <div className="flex items-center justify-between">
-              <span className="text-text-500">Current media</span>
+              <span className="text-text-500">{tr("Current media")}</span>
               <span className="text-text-200 font-mono">
-                {vm.mountedFloppy || (vm.floppyDrive ? "Empty drive" : "No floppy drive")}
-                {vm.mountedFloppy && (vm.floppyReadonly === false ? " (writable)" : " (write-protected)")}
+                {vm.mountedFloppy || (vm.floppyDrive ? tr("Empty drive") : tr("No floppy drive"))}
+                {vm.mountedFloppy && (vm.floppyReadonly === false ? tr("(writable)") : tr("(write-protected)"))}
               </span>
             </div>
             {permissions.canMedia && vm.floppyDrive && (
@@ -1424,9 +1276,9 @@ function VmHardwareTab({
                   onClick={() => ejectFloppy.mutate(true)}
                   disabled={ejectFloppy.isPending}
                   className="btn-ghost btn-sm text-red-400"
-                  title="Removes drive A: from the VM definition"
+                  title={tr("Removes drive A: from the VM definition")}
                 >
-                  Remove drive
+                  {tr("Remove drive")}
                 </button>
               </div>
             )}
@@ -1435,33 +1287,33 @@ function VmHardwareTab({
       )}
 
       <div className="card p-4">
-        <h3 className="text-sm font-semibold text-text-300 mb-3">Boot & Security</h3>
+        <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("Boot & Security")}</h3>
         <div className="space-y-2 text-sm">
-          <div className="flex justify-between"><span className="text-text-500">Firmware</span><span className="text-text-200">{vm.uefi ? "UEFI" : "BIOS"}</span></div>
-          <div className="flex justify-between"><span className="text-text-500">Secure Boot</span><span className="text-text-200">{vm.secureBoot ? "Enabled" : "Disabled"}</span></div>
-          <div className="flex justify-between"><span className="text-text-500">Primary Boot</span><span className="text-text-200">{vm.bootOrder?.[0] ?? "hd"}</span></div>
-          <div className="flex justify-between"><span className="text-text-500">Video Model</span><span className="text-text-200">{vm.videoModel ?? "vga"}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">{tr("Firmware")}</span><span className="text-text-200">{vm.uefi ? "UEFI" : "BIOS"}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">Secure Boot</span><span className="text-text-200">{vm.secureBoot ? tr("Enabled") : tr("Disabled")}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">{tr("Primary Boot")}</span><span className="text-text-200">{vm.bootOrder?.[0] ?? "hd"}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">{tr("Video Model")}</span><span className="text-text-200">{vm.videoModel ?? "vga"}</span></div>
           <div className="flex justify-between"><span className="text-text-500">{t("vm.machineType")}</span><span className="text-text-200">{vm.machine || "—"}</span></div>
           <div className="flex justify-between"><span className="text-text-500">{t("vm.cpuModel", "Processeur")}</span><span className="text-text-200">{cpuLabel(vm.cpuModel)}{vm.periodSpeed ? ` · ${t("vm.periodSpeed", "Vitesse d'époque")}` : ""}</span></div>
-          <div className="flex justify-between"><span className="text-text-500">TPM 2.0</span><span className="text-text-200">{vm.tpmEnabled ? "Enabled" : "Disabled"}</span></div>
-          <div className="flex justify-between"><span className="text-text-500">QEMU Guest Agent</span><span className="text-text-200">{vm.qemuAgentEnabled !== false ? "Enabled" : "Disabled"}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">TPM 2.0</span><span className="text-text-200">{vm.tpmEnabled ? tr("Enabled") : tr("Disabled")}</span></div>
+          <div className="flex justify-between"><span className="text-text-500">{tr("QEMU Guest Agent")}</span><span className="text-text-200">{vm.qemuAgentEnabled !== false ? tr("Enabled") : tr("Disabled")}</span></div>
         </div>
       </div>
 
       {/* CPU/Memory quick info */}
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="card p-4">
-          <h3 className="text-sm font-semibold text-text-300 mb-3">Processor</h3>
+          <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("Processor")}</h3>
           <div className="space-y-2 text-sm">
             <div className="flex justify-between"><span className="text-text-500">vCPUs</span><span className="text-text-200">{vm.vcpus}</span></div>
-            <div className="flex justify-between"><span className="text-text-500">CPU Type</span><span className="text-text-200">host</span></div>
+            <div className="flex justify-between"><span className="text-text-500">{tr("CPU Type")}</span><span className="text-text-200">host</span></div>
           </div>
         </div>
         <div className="card p-4">
-          <h3 className="text-sm font-semibold text-text-300 mb-3">Memory</h3>
+          <h3 className="text-sm font-semibold text-text-300 mb-3">{tr("Memory")}</h3>
           <div className="space-y-2 text-sm">
             <div className="flex justify-between"><span className="text-text-500">Max</span><span className="text-text-200">{formatBytes(vm.maxMemoryKiB * 1024)}</span></div>
-            <div className="flex justify-between"><span className="text-text-500">Current</span><span className="text-text-200">{formatBytes(vm.currentMemoryKiB * 1024)}</span></div>
+            <div className="flex justify-between"><span className="text-text-500">{tr("Current")}</span><span className="text-text-200">{formatBytes(vm.currentMemoryKiB * 1024)}</span></div>
           </div>
         </div>
       </div>
@@ -1470,13 +1322,13 @@ function VmHardwareTab({
       <Modal open={addDiskOpen && permissions.canModify} onClose={() => setAddDiskOpen(false)} title={t("modal.addDisk")}
         footer={
           <>
-            <button onClick={() => setAddDiskOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setAddDiskOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button
               onClick={() => attachDisk.mutate()}
               disabled={attachDisk.isPending || (diskAttachMode === "existing" ? !existingDiskPath.trim() : !diskPool)}
               className="btn-primary"
             >
-              {attachDisk.isPending ? "Adding..." : "Add Disk"}
+              {attachDisk.isPending ? tr("Adding...") : tr("Add Disk")}
             </button>
           </>
         }
@@ -1484,7 +1336,7 @@ function VmHardwareTab({
         <div className="space-y-3">
           <div>
             <label className="label">Source</label>
-            <select
+            <Select
               value={diskAttachMode}
               onChange={(e) => {
                 setDiskAttachMode(e.target.value as "new" | "existing");
@@ -1493,14 +1345,14 @@ function VmHardwareTab({
               }}
               className="select"
             >
-              <option value="new">Create a new disk</option>
-              <option value="existing">Attach an existing disk</option>
-            </select>
+              <option value="new">{tr("Create a new disk")}</option>
+              <option value="existing">{tr("Attach an existing disk")}</option>
+            </Select>
           </div>
           {diskAttachMode === "existing" ? (
             <div>
-              <label className="label">Available disk</label>
-              <select
+              <label className="label">{tr("Available disk")}</label>
+              <Select
                 value={existingDiskSelection}
                 onChange={(e) => {
                   const selected = availableVmDisks.find((disk) => `${disk.storagePool ?? ""}::${disk.filename}` === e.target.value);
@@ -1509,39 +1361,39 @@ function VmHardwareTab({
                 }}
                 className="select"
               >
-                <option value="">Select unattached disk...</option>
+                <option value="">{tr("Select unattached disk...")}</option>
                 {availableVmDisks.map((disk) => (
                   <option key={`${disk.storagePool ?? "local"}:${disk.filename}`} value={`${disk.storagePool ?? ""}::${disk.filename}`}>
                     {disk.displayName || disk.filename} · {disk.storagePool || "local"} · {formatBytes(disk.sizeBytes)}
                   </option>
                 ))}
-              </select>
+              </Select>
               {availableVmDisks.length === 0 && (
-                <p className="mt-1 text-xs text-text-500">No unattached VM disk is available in the library.</p>
+                <p className="mt-1 text-xs text-text-500">{tr("No unattached VM disk is available in the library.")}</p>
               )}
             </div>
           ) : (
           <div>
-            <label className="label">Size (GB)</label>
+            <label className="label">{tr("Size (GB)")}</label>
             <input type="number" value={newDiskSize} onChange={(e) => setNewDiskSize(parseInt(e.target.value))} className="input" min={1} max={65536} />
           </div>
           )}
           <div>
             <label className="label">Bus</label>
-            <select value={newDiskBus} onChange={(e) => setNewDiskBus(e.target.value)} className="select">
-              <option value="virtio">VirtIO (recommended)</option>
+            <Select value={newDiskBus} onChange={(e) => setNewDiskBus(e.target.value)} className="select">
+              <option value="virtio">{tr("VirtIO (recommended)")}</option>
               <option value="sata">SATA</option>
               <option value="ide">IDE</option>
               <option value="scsi">SCSI</option>
-            </select>
+            </Select>
           </div>
           {diskAttachMode === "new" && (
             <div>
-            <label className="label">Storage Pool</label>
-            <select value={diskPool} onChange={(e) => setDiskPool(e.target.value)} className="select">
-              <option value="">Select pool...</option>
+            <label className="label">{tr("Storage Pool")}</label>
+            <Select value={diskPool} onChange={(e) => setDiskPool(e.target.value)} className="select">
+              <option value="">{tr("Select pool...")}</option>
               {pools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           </div>
           )}
         </div>
@@ -1553,9 +1405,9 @@ function VmHardwareTab({
         title={t("modal.editResources")}
         footer={
           <>
-            <button onClick={() => setEditResourcesOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setEditResourcesOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => updateResources.mutate()} disabled={updateResources.isPending} className="btn-primary">
-              {updateResources.isPending ? "Saving..." : "Save"}
+              {updateResources.isPending ? tr("Saving...") : tr("Save")}
             </button>
           </>
         }
@@ -1566,53 +1418,53 @@ function VmHardwareTab({
             <input type="number" value={editVcpus} onChange={(e) => setEditVcpus(parseInt(e.target.value, 10) || 1)} className="input" min={1} max={256} />
           </div>
           <div>
-            <label className="label">Memory (MiB)</label>
+            <label className="label">{tr("Memory (MiB)")}</label>
             <input type="number" value={editMemoryMb} onChange={(e) => setEditMemoryMb(parseInt(e.target.value, 10) || 128)} className="input" min={128} step={128} />
           </div>
           <div>
-            <label className="label">Primary Boot Device</label>
-            <select value={editBootDevice} onChange={(e) => setEditBootDevice(e.target.value as "hd" | "cdrom" | "network" | "fd")} className="select">
-              <option value="hd">Disk</option>
+            <label className="label">{tr("Primary Boot Device")}</label>
+            <Select value={editBootDevice} onChange={(e) => setEditBootDevice(e.target.value as "hd" | "cdrom" | "network" | "fd")} className="select">
+              <option value="hd">{tr("Disk")}</option>
               <option value="cdrom">CD-ROM / ISO</option>
-              <option value="network">Network (PXE)</option>
+              <option value="network">{tr("Network (PXE)")}</option>
               {floppyCapable && (
-                <option value="fd" disabled={!vm.floppyDrive || editUefi}>Floppy (A:)</option>
+                <option value="fd" disabled={!vm.floppyDrive || editUefi}>{tr("Floppy (A:)")}</option>
               )}
-            </select>
+            </Select>
             {floppyCapable && editBootDevice === "fd" && editUefi && (
               <p className="mt-1.5 text-xs text-amber-400 bg-amber-900/20 border border-amber-800/40 rounded px-2 py-1.5">
-                ⚠ UEFI firmware cannot boot from a floppy: switch the firmware to BIOS.
+                {tr("⚠ UEFI firmware cannot boot from a floppy: switch the firmware to BIOS.")}
               </p>
             )}
             {floppyCapable && !vm.floppyDrive && (
-              <p className="text-xs text-text-500 mt-1">Floppy boot needs a floppy drive: insert a floppy image first.</p>
+              <p className="text-xs text-text-500 mt-1">{tr("Floppy boot needs a floppy drive: insert a floppy image first.")}</p>
             )}
             {editBootDevice === "network" && editUefi && vm.networks.some((n) => n.model === "virtio") && (
               <p className="mt-1.5 text-xs text-amber-400 bg-amber-900/20 border border-amber-800/40 rounded px-2 py-1.5">
-                ⚠ PXE UEFI + VirtIO NIC : OVMF n'a pas de ROM PXE pour VirtIO. Le boot réseau échouera (SCCM/WDS inclus). Passe le modèle NIC en <strong>e1000</strong> dans l'onglet Réseau.
+                {tr("⚠ UEFI PXE + VirtIO NIC: OVMF has no PXE ROM for VirtIO. Network boot will fail (SCCM/WDS included). Switch the NIC model to")} <strong>e1000</strong> {tr("in the Network tab.")}
               </p>
             )}
           </div>
           <div>
-            <label className="label">Display Model</label>
-            <select value={editVideoModel} onChange={(e) => setEditVideoModel(e.target.value as "vga" | "virtio" | "qxl")} className="select">
+            <label className="label">{tr("Display Model")}</label>
+            <Select value={editVideoModel} onChange={(e) => setEditVideoModel(e.target.value as "vga" | "virtio" | "qxl")} className="select">
               <option value="vga">VGA</option>
               <option value="virtio">VirtIO GPU</option>
               <option value="qxl">QXL</option>
-            </select>
+            </Select>
           </div>
           {floppyCapable && (
             <div>
               <label className="label">{t("vm.machineType")}</label>
-              <select
+              <Select
                 value={editMachine}
                 onChange={(e) => { const m = e.target.value; setEditMachine(m); if (m === "pc") setEditSecureBoot(false); }}
                 className="select"
               >
                 {editMachine !== "q35" && editMachine !== "pc" && <option value={editMachine}>{editMachine}</option>}
-                <option value="q35">q35 (PCIe, moderne)</option>
+                <option value="q35">{tr("q35 (PCIe, modern)")}</option>
                 <option value="pc">pc — i440FX (PCI + ISA, IDE)</option>
-              </select>
+              </Select>
               {editMachine !== machineChoice(vm.machine) && (
                 <p className="mt-1.5 text-xs text-amber-400 bg-amber-900/20 border border-amber-800/40 rounded px-2 py-1.5">
                   ⚠ {t("vm.machineChangeWarn", "Changer de chipset réattribue toutes les adresses PCI : le système invité redétecte son matériel au prochain démarrage. q35 n'a pas d'IDE ; Secure Boot exige q35.")}
@@ -1622,7 +1474,7 @@ function VmHardwareTab({
           )}
           <div>
             <label className="label">{t("vm.cpuModel", "Processeur")}</label>
-            <select
+            <Select
               value={editCpuModel}
               onChange={(e) => { const cpu = e.target.value; setEditCpuModel(cpu); if (!isVintageCpu(cpu)) setEditPeriodSpeed(false); }}
               className="select"
@@ -1632,7 +1484,7 @@ function VmHardwareTab({
                   {group.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </optgroup>
               ))}
-            </select>
+            </Select>
           </div>
           {floppyCapable && (
             <label className={`flex items-center gap-2 ${isVintageCpu(editCpuModel) ? "cursor-pointer" : "opacity-50"}`}>
@@ -1641,36 +1493,36 @@ function VmHardwareTab({
             </label>
           )}
           <div>
-            <label className="label">Firmware</label>
-            <select value={editUefi ? "uefi" : "bios"} onChange={(e) => { const uefi = e.target.value === "uefi"; setEditUefi(uefi); if (!uefi) setEditSecureBoot(false); if (uefi && editBootDevice === "fd") setEditBootDevice("hd"); }} className="select" disabled={vm.arch === "aarch64"}>
+            <label className="label">{tr("Firmware")}</label>
+            <Select value={editUefi ? "uefi" : "bios"} onChange={(e) => { const uefi = e.target.value === "uefi"; setEditUefi(uefi); if (!uefi) setEditSecureBoot(false); if (uefi && editBootDevice === "fd") setEditBootDevice("hd"); }} className="select" disabled={vm.arch === "aarch64"}>
               <option value="bios">BIOS (SeaBIOS)</option>
               <option value="uefi">UEFI (OVMF)</option>
-            </select>
-            <p className="text-xs text-text-500 mt-1">Requires VM to be stopped. Switching UEFI→BIOS removes NVRAM variables.</p>
+            </Select>
+            <p className="text-xs text-text-500 mt-1">{tr("Requires VM to be stopped. Switching UEFI→BIOS removes NVRAM variables.")}</p>
           </div>
           <label className={`flex items-center gap-2 ${editUefi ? "cursor-pointer" : "opacity-50"}`}>
             <input type="checkbox" className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue" checked={editSecureBoot && editUefi} disabled={!editUefi || vm.arch === "aarch64" || editMachine === "pc"} onChange={(e) => setEditSecureBoot(e.target.checked)} />
-            <span className="text-sm text-text-300">Secure Boot (required by Windows 11)</span>
+            <span className="text-sm text-text-300">{tr("Secure Boot (required by Windows 11)")}</span>
           </label>
           {editSecureBoot && editUefi && !vm.secureBoot && (
             <p className="text-xs text-amber-400 bg-amber-900/20 border border-amber-800/40 rounded px-2 py-1.5">
-              ⚠ Enabling Secure Boot resets the VM's UEFI variables (NVRAM) so the Microsoft keys get enrolled. Boot entries will be rebuilt on next start. Requires VM to be stopped.
+              {tr("⚠ Enabling Secure Boot resets the VM's UEFI variables (NVRAM) so the Microsoft keys get enrolled. Boot entries will be rebuilt on next start. Requires VM to be stopped.")}
             </p>
           )}
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue" checked={editTpmEnabled} onChange={(e) => setEditTpmEnabled(e.target.checked)} />
-            <span className="text-sm text-text-300">Emulate TPM 2.0</span>
+            <span className="text-sm text-text-300">{tr("Emulate TPM 2.0")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue" checked={editQemuAgentEnabled} onChange={(e) => setEditQemuAgentEnabled(e.target.checked)} />
-            <span className="text-sm text-text-300">Enable QEMU Guest Agent</span>
+            <span className="text-sm text-text-300">{tr("Enable QEMU Guest Agent")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue" checked={editAutostart} onChange={(e) => setEditAutostart(e.target.checked)} />
-            <span className="text-sm text-text-300">Start VM automatically with host</span>
+            <span className="text-sm text-text-300">{tr("Start VM automatically with host")}</span>
           </label>
           <p className="text-xs text-text-500">
-            The guest OS still needs the <code>qemu-guest-agent</code> package installed to use the agent inside the VM.
+            {tr("The guest OS still needs the")} <code>qemu-guest-agent</code> {tr("package installed to use the agent inside the VM.")}
           </p>
         </div>
       </Modal>
@@ -1678,25 +1530,25 @@ function VmHardwareTab({
       <Modal
         open={isoOpen && permissions.canMedia}
         onClose={() => setIsoOpen(false)}
-        title="Insert ISO"
+        title={tr("Insert ISO")}
         footer={
           <>
-            <button onClick={() => setIsoOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setIsoOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => attachIso.mutate()} disabled={attachIso.isPending || !selectedIso} className="btn-primary">
-              {attachIso.isPending ? "Inserting..." : "Insert"}
+              {attachIso.isPending ? tr("Inserting...") : tr("Insert")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">ISO image</label>
-            <select value={selectedIso} onChange={(e) => setSelectedIso(e.target.value)} className="select">
-              <option value="">Select ISO...</option>
+            <label className="label">{tr("ISO image")}</label>
+            <Select value={selectedIso} onChange={(e) => setSelectedIso(e.target.value)} className="select">
+              <option value="">{tr("Select ISO...")}</option>
               {availableIsos.map((iso) => (
                 <option key={iso.filename} value={iso.filename}>{iso.displayName || iso.filename}</option>
               ))}
-            </select>
+            </Select>
           </div>
         </div>
       </Modal>
@@ -1704,37 +1556,37 @@ function VmHardwareTab({
       <Modal
         open={floppyOpen && permissions.canMedia}
         onClose={() => setFloppyOpen(false)}
-        title="Insert Floppy (A:)"
+        title={tr("Insert Floppy (A:)")}
         footer={
           <>
-            <button onClick={() => setFloppyOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setFloppyOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => attachFloppy.mutate()} disabled={attachFloppy.isPending || !selectedFloppy} className="btn-primary">
-              {attachFloppy.isPending ? "Inserting..." : "Insert"}
+              {attachFloppy.isPending ? tr("Inserting...") : tr("Insert")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">Floppy image</label>
-            <select value={selectedFloppy} onChange={(e) => setSelectedFloppy(e.target.value)} className="select">
-              <option value="">Select floppy image...</option>
+            <label className="label">{tr("Floppy image")}</label>
+            <Select value={selectedFloppy} onChange={(e) => setSelectedFloppy(e.target.value)} className="select">
+              <option value="">{tr("Select floppy image...")}</option>
               {floppyImages.map((img) => (
                 <option key={img.filename} value={img.filename}>{img.displayName || img.filename} · {formatBytes(img.sizeBytes)}</option>
               ))}
-            </select>
+            </Select>
             {floppyImages.length === 0 && (
-              <p className="mt-1 text-xs text-text-500">No floppy image in the library. Upload one from Storage → ISO / Templates (type "Floppy").</p>
+              <p className="mt-1 text-xs text-text-500">{tr("No floppy image in the library. Upload one from Storage → ISO / Templates (type \"Floppy\").")}</p>
             )}
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4 rounded border-surface-500 bg-surface-700 accent-accent-blue" checked={floppyWritable} onChange={(e) => setFloppyWritable(e.target.checked)} />
-            <span className="text-sm text-text-300">Writable (remove write protection)</span>
+            <span className="text-sm text-text-300">{tr("Writable (remove write protection)")}</span>
           </label>
           <p className="text-xs text-text-500">
             {vm.state === "running" && !vm.floppyDrive
-              ? "This VM has no floppy drive yet: a floppy controller cannot be hot-plugged, so drive A: appears after the next full stop/start."
-              : "On a running VM with a floppy drive, the medium is swapped live. Library images are shared: keep them write-protected unless the guest must write to it."}
+              ? tr("This VM has no floppy drive yet: a floppy controller cannot be hot-plugged, so drive A: appears after the next full stop/start.")
+              : tr("On a running VM with a floppy drive, the medium is swapped live. Library images are shared: keep them write-protected unless the guest must write to it.")}
           </p>
         </div>
       </Modal>
@@ -1828,16 +1680,16 @@ function VmNetworkTab({ vm, vmName }: { vm: VmInfo; vmName: string }) {
   return (
     <div className="card overflow-hidden">
       <div className="flex items-center justify-between px-4 py-3 border-b border-surface-500">
-        <h3 className="text-sm font-semibold text-text-300">Network Interfaces</h3>
-        <button onClick={() => { resetForm(); setAddOpen(true); }} className="btn-secondary btn-sm">+ Add NIC</button>
+        <h3 className="text-sm font-semibold text-text-300">{tr("Network Interfaces")}</h3>
+        <button onClick={() => { resetForm(); setAddOpen(true); }} className="btn-secondary btn-sm">{tr("+ Add NIC")}</button>
       </div>
-      <table className="w-full text-sm">
+      <DataTable className="w-full text-sm">
         <thead className="bg-surface-600/50">
           <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
-            <th className="px-4 py-2">MAC Address</th>
-            <th className="px-4 py-2">Model</th>
-            <th className="px-4 py-2">Bridge</th>
-            <th className="px-4 py-2">IP Addresses</th>
+            <th className="px-4 py-2">{tr("MAC Address")}</th>
+            <th className="px-4 py-2">{tr("Model")}</th>
+            <th className="px-4 py-2">{tr("Bridge")}</th>
+            <th className="px-4 py-2">{tr("IP Addresses")}</th>
             <th className="px-4 py-2 text-right">Actions</th>
           </tr>
         </thead>
@@ -1849,45 +1701,45 @@ function VmNetworkTab({ vm, vmName }: { vm: VmInfo; vmName: string }) {
               <td className="px-4 py-2 text-text-400">{nic.source}</td>
               <td className="px-4 py-2 text-text-400">{(nic.ipAddresses ?? []).join(", ") || "—"}</td>
               <td className="px-4 py-2 text-right">
-                <button onClick={() => openEdit(nic)} className="btn-ghost btn-sm text-text-300">Edit</button>
-                <button onClick={() => detachNetwork.mutate(nic.mac)} className="btn-ghost btn-sm text-red-400">Remove</button>
+                <button onClick={() => openEdit(nic)} className="btn-ghost btn-sm text-text-300">{tr("Edit")}</button>
+                <button onClick={() => void confirmAction({ title: t("vm.detachNic"), message: t("vm.detachNicConfirm", { name: nic.mac }), confirmLabel: t("action.remove") }).then((ok) => ok && detachNetwork.mutate(nic.mac))} className="btn-ghost btn-sm text-red-400">{tr("Remove")}</button>
               </td>
             </tr>
           ))}
           {vm.networks.length === 0 && (
-            <tr><td colSpan={5} className="px-4 py-6 text-center text-text-500">No network interfaces</td></tr>
+            <tr><td colSpan={5} className="px-4 py-6 text-center text-text-500">{tr("No network interfaces")}</td></tr>
           )}
         </tbody>
-      </table>
+      </DataTable>
 
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title={t("modal.addNetworkInterface")}
         footer={
           <>
-            <button onClick={() => { setAddOpen(false); resetForm(); }} className="btn-secondary">Cancel</button>
+            <button onClick={() => { setAddOpen(false); resetForm(); }} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={submitAdd} disabled={attachNetwork.isPending} className="btn-primary">
-              {attachNetwork.isPending ? "Adding..." : "Add NIC"}
+              {attachNetwork.isPending ? tr("Adding...") : tr("Add NIC")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">Bridge</label>
-            <select value={bridge} onChange={(e) => setBridge(e.target.value)} className="select">
+            <label className="label">{tr("Bridge")}</label>
+            <Select value={bridge} onChange={(e) => setBridge(e.target.value)} className="select">
               {bridges.map((b) => <option key={b} value={b}>{b}</option>)}
               {bridges.length === 0 && <option value={bridge}>{bridge || "—"}</option>}
-            </select>
+            </Select>
           </div>
           <div>
-            <label className="label">Model</label>
-            <select value={model} onChange={(e) => setModel(e.target.value)} className="select">
+            <label className="label">{tr("Model")}</label>
+            <Select value={model} onChange={(e) => setModel(e.target.value)} className="select">
               {nicModelOptions(vm.arch).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
+            </Select>
           </div>
           <div>
-            <label className="label">Manual MAC (optional)</label>
+            <label className="label">{tr("Manual MAC (optional)")}</label>
             <input value={customMac} onChange={(e) => setCustomMac(e.target.value.toLowerCase())} className="input font-mono" placeholder="aa:bb:cc:dd:ee:ff" />
-            <p className="text-xs text-text-500 mt-1">Useful for provider-assigned virtual MAC (vMAC) and static MAC requirements</p>
+            <p className="text-xs text-text-500 mt-1">{tr("Useful for provider-assigned virtual MAC (vMAC) and static MAC requirements")}</p>
           </div>
           {networkError && <div className="rounded border border-red-800 bg-red-900/30 px-3 py-2 text-sm text-red-400">{networkError}</div>}
         </div>
@@ -1896,29 +1748,29 @@ function VmNetworkTab({ vm, vmName }: { vm: VmInfo; vmName: string }) {
       <Modal open={editOpen} onClose={() => { setEditOpen(false); setEditTargetMac(null); resetForm(); }} title={t("modal.editNetworkInterface")}
         footer={
           <>
-            <button onClick={() => { setEditOpen(false); setEditTargetMac(null); resetForm(); }} className="btn-secondary">Cancel</button>
+            <button onClick={() => { setEditOpen(false); setEditTargetMac(null); resetForm(); }} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={submitEdit} disabled={updateNetwork.isPending || !editTargetMac} className="btn-primary">
-              {updateNetwork.isPending ? "Saving..." : "Save Changes"}
+              {updateNetwork.isPending ? tr("Saving...") : tr("Save Changes")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">Bridge</label>
-            <select value={bridge} onChange={(e) => setBridge(e.target.value)} className="select">
+            <label className="label">{tr("Bridge")}</label>
+            <Select value={bridge} onChange={(e) => setBridge(e.target.value)} className="select">
               {bridges.map((b) => <option key={b} value={b}>{b}</option>)}
               {bridges.length === 0 && <option value={bridge}>{bridge || "—"}</option>}
-            </select>
+            </Select>
           </div>
           <div>
-            <label className="label">Model</label>
-            <select value={model} onChange={(e) => setModel(e.target.value)} className="select">
+            <label className="label">{tr("Model")}</label>
+            <Select value={model} onChange={(e) => setModel(e.target.value)} className="select">
               {nicModelOptions(vm.arch).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
+            </Select>
           </div>
           <div>
-            <label className="label">MAC Address</label>
+            <label className="label">{tr("MAC Address")}</label>
             <input value={customMac} onChange={(e) => setCustomMac(e.target.value.toLowerCase())} className="input font-mono" placeholder="aa:bb:cc:dd:ee:ff" />
           </div>
           {networkError && <div className="rounded border border-red-800 bg-red-900/30 px-3 py-2 text-sm text-red-400">{networkError}</div>}
@@ -1936,6 +1788,7 @@ function VmSnapshotsTab({ snapshots, vmName, onCreate, onRollback, onDelete, isC
   onDelete: (n: string) => void;
   isCreating: boolean;
 }) {
+  const { t } = useTranslation();
   const [createOpen, setCreateOpen] = useState(false);
   const [snapName, setSnapName] = useState("");
   const [snapDesc, setSnapDesc] = useState("");
@@ -1966,16 +1819,16 @@ function VmSnapshotsTab({ snapshots, vmName, onCreate, onRollback, onDelete, isC
   return (
     <div className="space-y-4">
       <div className="flex justify-end">
-        <button onClick={() => setCreateOpen(true)} className="btn-primary">+ Create Snapshot</button>
+        <button onClick={() => setCreateOpen(true)} className="btn-primary">{tr("+ Create Snapshot")}</button>
       </div>
 
       <div className="card overflow-hidden">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="bg-surface-600/50">
             <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
-              <th className="px-4 py-2">Name</th>
+              <th className="px-4 py-2">{tr("Name")}</th>
               <th className="px-4 py-2">Date</th>
-              <th className="px-4 py-2">Status</th>
+              <th className="px-4 py-2">{tr("Status")}</th>
               <th className="px-4 py-2 text-right">Actions</th>
             </tr>
           </thead>
@@ -1988,36 +1841,36 @@ function VmSnapshotsTab({ snapshots, vmName, onCreate, onRollback, onDelete, isC
                 <td className="px-4 py-2 text-text-400">{snap.createdAt ? formatDate(snap.createdAt) : "—"}</td>
                 <td className="px-4 py-2 text-text-400">{formatSnapshotStatus(snap)}</td>
                 <td className="px-4 py-2 text-right flex gap-1 justify-end">
-                  <button onClick={() => onRollback(snap.name)} disabled={!canActOnSnapshot(snap)} className="btn-secondary btn-sm">Rollback</button>
-                  <button onClick={() => onDelete(snap.name)} disabled={!canActOnSnapshot(snap)} className="btn-danger btn-sm">Delete</button>
+                  <button onClick={() => void confirmAction({ title: t("modal.rollbackSnapshot"), message: `${snap.name} — ${t("snapshot.rollbackWarning")}`, confirmLabel: t("snapshot.rollback") }).then((ok) => ok && onRollback(snap.name))} disabled={!canActOnSnapshot(snap)} className="btn-secondary btn-sm">{tr("Rollback")}</button>
+                  <button onClick={() => void confirmAction({ title: t("snapshot.delete"), message: t("msg.confirmDeleteNamed", { name: snap.name }), confirmLabel: t("action.delete") }).then((ok) => ok && onDelete(snap.name))} disabled={!canActOnSnapshot(snap)} className="btn-danger btn-sm">{tr("Delete")}</button>
                 </td>
               </tr>
             ))}
             {snapshots.length === 0 && (
-              <tr><td colSpan={4} className="px-4 py-6 text-center text-text-500">No snapshots</td></tr>
+              <tr><td colSpan={4} className="px-4 py-6 text-center text-text-500">{tr("No snapshots")}</td></tr>
             )}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Snapshot"
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title={tr("Create Snapshot")}
         footer={
           <>
-            <button onClick={() => setCreateOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setCreateOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => { onCreate({ snapName, desc: snapDesc }); setCreateOpen(false); setSnapName(""); setSnapDesc(""); }} disabled={isCreating || !snapName} className="btn-primary">
-              {isCreating ? "Creating..." : "Create"}
+              {isCreating ? tr("Creating...") : tr("Create")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">Snapshot Name</label>
+            <label className="label">{tr("Snapshot Name")}</label>
             <input value={snapName} onChange={(e) => setSnapName(e.target.value)} className="input" placeholder="snap1" pattern="[a-zA-Z0-9_-]+" />
           </div>
           <div>
-            <label className="label">Description (optional)</label>
-            <input value={snapDesc} onChange={(e) => setSnapDesc(e.target.value)} className="input" placeholder="Before update..." />
+            <label className="label">{tr("Description (optional)")}</label>
+            <input value={snapDesc} onChange={(e) => setSnapDesc(e.target.value)} className="input" placeholder={tr("Before update...")} />
           </div>
         </div>
       </Modal>
@@ -2108,16 +1961,16 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
     <div className="space-y-4">
       <div className="flex justify-end gap-2">
         <PbsBackupButton kind="vm" name={vmName} />
-        <button onClick={() => setBackupOpen(true)} className="btn-primary">+ Create Backup</button>
+        <button onClick={() => setBackupOpen(true)} className="btn-primary">{tr("+ Create Backup")}</button>
       </div>
 
       <div className="card overflow-hidden">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="bg-surface-600/50">
             <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
-              <th className="px-4 py-2">Filename</th>
+              <th className="px-4 py-2">{tr("Filename")}</th>
               <th className="px-4 py-2">Format</th>
-              <th className="px-4 py-2">Size</th>
+              <th className="px-4 py-2">{tr("Size")}</th>
               <th className="px-4 py-2">Date</th>
               <th className="px-4 py-2">Actions</th>
             </tr>
@@ -2131,43 +1984,43 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
                 <td className="px-4 py-2 text-text-400">{formatDate(bk.createdAt)}</td>
                 <td className="px-4 py-2">
                   <div className="flex gap-2">
-                    <button onClick={() => setRestoreTarget(bk)} className="btn-secondary btn-sm">Restore</button>
-                    <button onClick={() => setDeleteTarget(bk)} className="btn-danger btn-sm">Delete</button>
+                    <button onClick={() => setRestoreTarget(bk)} className="btn-secondary btn-sm">{tr("Restore")}</button>
+                    <button onClick={() => setDeleteTarget(bk)} className="btn-danger btn-sm">{tr("Delete")}</button>
                   </div>
                 </td>
               </tr>
             ))}
             {backups.length === 0 && (
-              <tr><td colSpan={5} className="px-4 py-6 text-center text-text-500">No backups</td></tr>
+              <tr><td colSpan={5} className="px-4 py-6 text-center text-text-500">{tr("No backups")}</td></tr>
             )}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
-      <Modal open={backupOpen} onClose={() => setBackupOpen(false)} title="Create Backup"
+      <Modal open={backupOpen} onClose={() => setBackupOpen(false)} title={tr("Create Backup")}
         footer={
           <>
-            <button onClick={() => setBackupOpen(false)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setBackupOpen(false)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => createBackup.mutate()} disabled={createBackup.isPending || !pool} className="btn-primary">
-              {createBackup.isPending ? "Backing up..." : "Backup"}
+              {createBackup.isPending ? tr("Backing up...") : tr("Backup")}
             </button>
           </>
         }
       >
         <div className="space-y-3">
           <div>
-            <label className="label">Storage Pool</label>
-            <select value={pool} onChange={(e) => setPool(e.target.value)} className="select">
-              <option value="">Select pool...</option>
+            <label className="label">{tr("Storage Pool")}</label>
+            <Select value={pool} onChange={(e) => setPool(e.target.value)} className="select">
+              <option value="">{tr("Select pool...")}</option>
               {pools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           </div>
           <div>
             <label className="label">Format</label>
-            <select value={format} onChange={(e) => setFormat(e.target.value as "tar.gz" | "qcow2")} className="select">
-              <option value="qcow2">qcow2 (native image)</option>
-              <option value="tar.gz">.tar.zst (portable archive)</option>
-            </select>
+            <Select value={format} onChange={(e) => setFormat(e.target.value as "tar.gz" | "qcow2")} className="select">
+              <option value="qcow2">{tr("qcow2 (native image)")}</option>
+              <option value="tar.gz">{tr(".tar.zst (portable archive)")}</option>
+            </Select>
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
             <input
@@ -2178,22 +2031,21 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
               disabled={format === "tar.gz"}
             />
             <span className="text-sm text-text-300">
-              Compress qcow2 backup (zstd)
+              {tr("Compress qcow2 backup (zstd)")}
             </span>
           </label>
           {format === "tar.gz" && (
             <div>
-              <label className="label">Niveau de compression (zstd)</label>
-              <select className="select" value={compressionLevel} onChange={(e) => setCompressionLevel(parseInt(e.target.value, 10))}>
-                <option value={3}>3 — Rapide (recommandé)</option>
-                <option value={9}>9 — Compact (2-4× plus lent)</option>
-                <option value={19}>19 — Maximum (plus lent)</option>
-              </select>
+              <label className="label">{tr("Compression level (zstd)")}</label>
+              <Select className="select" value={compressionLevel} onChange={(e) => setCompressionLevel(parseInt(e.target.value, 10))}>
+                <option value={3}>{tr("3 — Fast (recommended)")}</option>
+                <option value={9}>{tr("9 — Compact (2-4× slower)")}</option>
+                <option value={19}>{tr("19 — Maximum (slowest)")}</option>
+              </Select>
             </div>
           )}
           <p className="text-xs text-text-500">
-            L'archive <span className="font-mono">.tar.zst</span> (zstd) compresse les disques + la définition XML.
-            Le format <span className="font-mono">qcow2</span> compresse en interne (zstd) au prix d'un backup plus long.
+            {tr("The")} <span className="font-mono">.tar.zst</span> {tr("archive (zstd) compresses the disks + the XML definition. The")} <span className="font-mono">qcow2</span> {tr("format compresses internally (zstd) at the cost of a longer backup.")}
           </p>
         </div>
       </Modal>
@@ -2201,12 +2053,12 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
       <Modal
         open={!!restoreTarget}
         onClose={() => setRestoreTarget(null)}
-        title="Restore VM Backup"
+        title={tr("Restore VM Backup")}
         footer={
           <>
-            <button onClick={() => setRestoreTarget(null)} className="btn-secondary">Cancel</button>
+            <button onClick={() => setRestoreTarget(null)} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => restoreTarget && restoreBackup.mutate(restoreTarget.id)} disabled={restoreBackup.isPending || !restoreName} className="btn-primary">
-              {restoreBackup.isPending ? "Starting..." : "Restore"}
+              {restoreBackup.isPending ? tr("Starting...") : tr("Restore")}
             </button>
           </>
         }
@@ -2224,7 +2076,7 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
                     : "border-surface-600 text-text-400 hover:text-text-200"
                 }`}
               >
-                Restaurer tel quel
+                {tr("Restore as is")}
               </button>
               <button
                 type="button"
@@ -2235,39 +2087,39 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
                     : "border-surface-600 text-text-400 hover:text-text-200"
                 }`}
               >
-                Modifier (nom + CPU/RAM)
+                {tr("Change (name + CPU/RAM)")}
               </button>
             </div>
           )}
           <div>
-            <label className="label">New VM Name</label>
+            <label className="label">{tr("New VM Name")}</label>
             <input value={restoreName} onChange={(e) => setRestoreName(e.target.value)} className="input" />
           </div>
           <div>
-            <label className="label">Storage Pool</label>
-            <select value={restorePool} onChange={(e) => setRestorePool(e.target.value)} className="select">
-              <option value="">Select pool...</option>
+            <label className="label">{tr("Storage Pool")}</label>
+            <Select value={restorePool} onChange={(e) => setRestorePool(e.target.value)} className="select">
+              <option value="">{tr("Select pool...")}</option>
               {pools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="label">Bridge</label>
+              <label className="label">{tr("Bridge")}</label>
               <input value={restoreBridge} onChange={(e) => setRestoreBridge(e.target.value)} className="input" />
             </div>
             <div>
-              <label className="label">MAC (optional)</label>
+              <label className="label">{tr("MAC (optional)")}</label>
               <input value={restoreMac} onChange={(e) => setRestoreMac(e.target.value)} className="input" placeholder="aa:bb:cc:dd:ee:ff" />
             </div>
           </div>
           {restoreEffectiveMode === "modify" && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="label">vCPUs</label>
                 <input type="number" min={1} value={restoreVcpus} onChange={(e) => setRestoreVcpus(parseInt(e.target.value, 10) || 2)} className="input" />
               </div>
               <div>
-                <label className="label">Memory (MiB)</label>
+                <label className="label">{tr("Memory (MiB)")}</label>
                 <input type="number" min={512} step={256} value={restoreMemoryMb} onChange={(e) => setRestoreMemoryMb(parseInt(e.target.value, 10) || 2048)} className="input" />
               </div>
             </div>
@@ -2280,10 +2132,11 @@ function VmBackupTab({ vmName, nodeName }: { vmName: string; nodeName?: string }
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteBackup.mutate(deleteTarget.id)}
         loading={deleteBackup.isPending}
+        errorMessage={deleteBackup.isError ? (deleteBackup.error as Error).message : undefined}
         dangerous
-        title="Delete Backup"
-        message={deleteTarget ? `Delete backup ${deleteTarget.filename}?` : ""}
-        confirmLabel="Delete"
+        title={tr("Delete Backup")}
+        message={deleteTarget ? tr("Delete backup {{name}}?", { name: deleteTarget.filename }) : ""}
+        confirmLabel={tr("Delete")}
       />
     </div>
   );

@@ -7,6 +7,10 @@ import { AccessDenied } from "../../components/auth/AccessDenied";
 import { formatBytes } from "../../utils/formatBytes";
 import { useAuth } from "../../utils/useAuth";
 import type { StoragePool, TaskProgress, TemplateSummary } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { Tabs } from "../../components/ui/Tabs";
+import { tr } from "../../i18nText";
 
 interface DepotItem {
   id: string;
@@ -238,7 +242,7 @@ export default function TemplatesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 flex-wrap sm:flex-nowrap">
         <div>
           <h1 className="text-xl font-bold text-text-100">{t("templates.title", "Templates")}</h1>
           <p className="text-sm text-text-400 mt-1">
@@ -255,19 +259,7 @@ export default function TemplatesPage() {
         </div>
       </div>
 
-      <div className="flex gap-1 border-b border-surface-600">
-        {tabs.map((entry) => (
-          <button
-            key={entry.key}
-            onClick={() => setTab(entry.key)}
-            className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 -mb-px ${
-              tab === entry.key ? "border-accent-blue text-accent-blue" : "border-transparent text-text-400 hover:text-text-200"
-            }`}
-          >
-            {entry.icon} {entry.label}
-          </button>
-        ))}
-      </div>
+      <Tabs tabs={tabs.map((entry) => ({ id: entry.key, label: `${entry.icon} ${entry.label}` }))} active={tab} onChange={(id) => setTab(id as typeof tab)} />
 
       {uploadProgress && (
         <div className="card p-4 space-y-2">
@@ -289,7 +281,7 @@ export default function TemplatesPage() {
         </div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-3 text-left text-text-400 font-medium">{t("storage.name", "Name")}</th>
@@ -342,24 +334,24 @@ export default function TemplatesPage() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
       {/* Upload modal */}
       <Modal open={uploadOpen} title={t("templates.uploadTitle", "Upload template")} onClose={() => { setUploadOpen(false); resetUploadForm(); }}>
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="label">{t("storage.name", "Name")}</label>
               <input className="input" value={fName} onChange={(e) => setFName(e.target.value)} placeholder={tab === "vm" ? "Debian 13.5 AMD64" : "debian-13.iso"} />
             </div>
             <div>
               <label className="label">{t("templates.arch", "Arch")}</label>
-              <select className="input" value={fArch} onChange={(e) => setFArch(e.target.value as "amd64" | "arm64")}>
+              <Select className="input" value={fArch} onChange={(e) => setFArch(e.target.value as "amd64" | "arm64")}>
                 <option value="amd64">amd64</option>
                 <option value="arm64">arm64</option>
-              </select>
+              </Select>
             </div>
           </div>
           <div>
@@ -367,13 +359,13 @@ export default function TemplatesPage() {
             <input className="input" value={fDesc} onChange={(e) => setFDesc(e.target.value)} />
           </div>
           {tab === "vm" && (
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="label">CPU</label>
                 <input className="input" type="number" min={1} value={fCpu} onChange={(e) => setFCpu(e.target.value)} placeholder="auto" />
               </div>
               <div>
-                <label className="label">RAM (MB)</label>
+                <label className="label">{tr("RAM (MB)")}</label>
                 <input className="input" type="number" min={64} value={fMem} onChange={(e) => setFMem(e.target.value)} placeholder="auto" />
               </div>
               <div>
@@ -382,20 +374,20 @@ export default function TemplatesPage() {
               </div>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="label">{t("storage.visibility", "Visibility")}</label>
-              <select className="input" value={fVisibility} onChange={(e) => setFVisibility(e.target.value as "public" | "restricted")}>
+              <Select className="input" value={fVisibility} onChange={(e) => setFVisibility(e.target.value as "public" | "restricted")}>
                 <option value="restricted">{t("storage.private", "Restricted")}</option>
                 <option value="public">{t("storage.public", "Public")}</option>
-              </select>
+              </Select>
             </div>
             <div>
               <label className="label">{t("storage.pool", "Storage pool")}</label>
-              <select className="input" value={fPool} onChange={(e) => setFPool(e.target.value)}>
+              <Select className="input" value={fPool} onChange={(e) => setFPool(e.target.value)}>
                 <option value="">{t("templates.defaultStore", "Default store")}</option>
                 {compatiblePools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-              </select>
+              </Select>
             </div>
           </div>
 
@@ -552,6 +544,7 @@ export default function TemplatesPage() {
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget)}
         onCancel={() => setDeleteTarget(null)}
         loading={deleteMutation.isPending}
+        errorMessage={deleteMutation.isError ? (deleteMutation.error as Error).message : undefined}
       />
     </div>
   );
@@ -599,25 +592,25 @@ function EditTemplateForm({
         <label className="label">{t("storage.description", "Description")}</label>
         <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} />
       </div>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label className="label">{t("storage.visibility", "Visibility")}</label>
-          <select className="input" value={visibility} onChange={(e) => setVisibility(e.target.value as "public" | "restricted")}>
+          <Select className="input" value={visibility} onChange={(e) => setVisibility(e.target.value as "public" | "restricted")}>
             <option value="restricted">{t("storage.private", "Restricted")}</option>
             <option value="public">{t("storage.public", "Public")}</option>
-          </select>
+          </Select>
         </div>
         <div>
           <label className="label">{t("templates.arch", "Arch")}</label>
-          <select className="input" value={arch} onChange={(e) => setArch(e.target.value as "amd64" | "arm64")}>
+          <Select className="input" value={arch} onChange={(e) => setArch(e.target.value as "amd64" | "arm64")}>
             <option value="amd64">amd64</option>
             <option value="arm64">arm64</option>
-          </select>
+          </Select>
         </div>
       </div>
       <div>
         <label className="label">{t("templates.tags", "Tags (comma-separated)")}</label>
-        <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="debian, server" />
+        <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder={tr("debian, server")} />
       </div>
       {error && <div className="rounded-md bg-red-900/30 border border-red-700 px-3 py-2 text-sm text-red-300">{error}</div>}
       <div className="flex gap-2 pt-1">

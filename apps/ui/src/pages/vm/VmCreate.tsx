@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost } from "../../api/client";
 import type { StoragePool, IsoFile, TemplateSummary } from "@auxinux/shared";
 import { cpuOptionGroups, isVintageCpu, nicModelOptions } from "./hardwareOptions";
+import { Select } from "../../components/ui/Select";
+import { tr } from "../../i18nText";
 
 interface CreateVmPayload {
   name: string;
@@ -380,14 +382,14 @@ export default function VmCreate() {
             <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("templates.source", "Source")}</h2>
             <div>
               <label className="label">{t("templates.vmTab", "Template VM")}</label>
-              <select className="input" value={templateId} onChange={(e) => applyTemplate(e.target.value)} disabled={templates.length === 0}>
+              <Select className="input" value={templateId} onChange={(e) => applyTemplate(e.target.value)} disabled={templates.length === 0}>
                 <option value="">{t("templates.fromScratch", "Disque vierge / installation par ISO")}</option>
                 {templates.map((tpl) => (
                   <option key={tpl.id} value={tpl.id}>
                     {tpl.name} · {tpl.architecture}{tpl.cpu ? ` · ${tpl.cpu} vCPU` : ""}{tpl.memory ? ` · ${tpl.memory} MB` : ""}
                   </option>
                 ))}
-              </select>
+              </Select>
               {templates.length === 0 ? (
                 <p className="text-xs text-text-500 mt-1">
                   {t("templates.empty", "Aucun template VM disponible.")}
@@ -414,7 +416,7 @@ export default function VmCreate() {
               className="input"
               value={form.name}
               onChange={(e) => set("name", e.target.value)}
-              placeholder="e.g. vm-debian12"
+              placeholder={tr("e.g. vm-debian12")}
               required
             />
             <p className="text-xs text-text-500 mt-1">{t("vm.nameHelp")}</p>
@@ -422,18 +424,18 @@ export default function VmCreate() {
 
           <div>
             <label className="label">{t("vm.osType")}</label>
-            <select className="input" value={form.os} onChange={(e) => setOs(e.target.value)}>
+            <Select className="input" value={form.os} onChange={(e) => setOs(e.target.value)}>
               {OS_TYPES.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
+                <option key={o.value} value={o.value}>{o.value === "other" ? tr("Other") : o.label}</option>
               ))}
-            </select>
+            </Select>
           </div>
         </div>
 
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("vm.resources")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("vm.vcpus")}</label>
               <input
@@ -455,7 +457,7 @@ export default function VmCreate() {
                 value={form.memoryMb}
                 onChange={(e) => set("memoryMb", parseInt(e.target.value, 10))}
               />
-              <p className="text-xs text-text-500 mt-1">{(form.memoryMb / 1024).toFixed(1)} GiB</p>
+              <p className="text-xs text-text-500 mt-1">{(form.memoryMb / 1024).toFixed(1)} {tr("GiB")}</p>
             </div>
           </div>
 
@@ -489,9 +491,9 @@ export default function VmCreate() {
             )}
 
             {!noDisk && !useExistingDisk && (
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="label">{t("vm.diskSize")} (GB)</label>
+                  <label className="label">{t("vm.diskSize")}</label>
                   <input
                     type="number"
                     className="input"
@@ -503,16 +505,16 @@ export default function VmCreate() {
                 </div>
                 <div>
                   <label className="label">{t("vm.diskBus", "Type de bus disque")}</label>
-                  <select className="input" value={form.diskBus} onChange={(e) => setDiskBus(e.target.value)}>
-                    <option value="virtio">VirtIO (recommandé Linux)</option>
+                  <Select className="input" value={form.diskBus} onChange={(e) => setDiskBus(e.target.value)}>
+                    <option value="virtio">{tr("VirtIO (recommended for Linux)")}</option>
                     <option value="sata">SATA (Windows/FreeBSD)</option>
-                    <option value="ide" disabled={form.arch === "aarch64"}>IDE (anciens OS, machine i440FX)</option>
+                    <option value="ide" disabled={form.arch === "aarch64"}>{tr("IDE (old systems, i440FX machine)")}</option>
                     <option value="scsi">SCSI</option>
-                  </select>
+                  </Select>
                 </div>
                 <div>
                   <label className="label">{t("storage.pool")} *</label>
-                  <select
+                  <Select
                     className="input"
                     value={form.storagePool}
                     onChange={(e) => set("storagePool", e.target.value)}
@@ -522,13 +524,13 @@ export default function VmCreate() {
                     {vmPools.map((p) => (
                       <option key={p.name} value={p.name}>{p.name}</option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
               </div>
             )}
 
             {!noDisk && useExistingDisk && !selectedTemplate && (
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="label">{t("vm.existingDiskPath", "Chemin du disque existant")}</label>
                   <input
@@ -541,12 +543,12 @@ export default function VmCreate() {
                 </div>
                 <div>
                   <label className="label">{t("vm.diskBus", "Type de bus disque")}</label>
-                  <select className="input" value={form.diskBus} onChange={(e) => setDiskBus(e.target.value)}>
-                    <option value="virtio">VirtIO (recommandé Linux)</option>
+                  <Select className="input" value={form.diskBus} onChange={(e) => setDiskBus(e.target.value)}>
+                    <option value="virtio">{tr("VirtIO (recommended for Linux)")}</option>
                     <option value="sata">SATA (Windows/FreeBSD)</option>
-                    <option value="ide" disabled={form.arch === "aarch64"}>IDE (anciens OS, machine i440FX)</option>
+                    <option value="ide" disabled={form.arch === "aarch64"}>{tr("IDE (old systems, i440FX machine)")}</option>
                     <option value="scsi">SCSI</option>
-                  </select>
+                  </Select>
                 </div>
               </div>
             )}
@@ -556,36 +558,36 @@ export default function VmCreate() {
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("vm.bootInstallation")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">Architecture</label>
-              <select className="input" value={form.arch} onChange={(e) => setArch(e.target.value as "x86_64" | "aarch64")}>
+              <Select className="input" value={form.arch} onChange={(e) => setArch(e.target.value as "x86_64" | "aarch64")}>
                 {ARCH_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-              </select>
+              </Select>
             </div>
             <div>
               <label className="label">{t("vm.machineType")}</label>
-              <select className="input" value={form.machine} onChange={(e) => setMachine(e.target.value)}>
+              <Select className="input" value={form.machine} onChange={(e) => setMachine(e.target.value)}>
                 {MACHINE_OPTIONS[form.arch].map((machine) => (
                   <option key={machine} value={machine}>{MACHINE_LABELS[machine] ?? machine}</option>
                 ))}
-              </select>
+              </Select>
               {form.machine === "pc" && (
                 <p className="text-xs text-text-500 mt-1">{t("vm.pcMachineHelp", "Chipset PCI + ISA avec IDE : ce qu'attendent DOS, Windows 9x/XP et les vieux Linux. Pas de Secure Boot.")}</p>
               )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("vm.cpuModel", "Processeur")}</label>
-              <select className="input" value={form.cpuModel} onChange={(e) => setCpuModel(e.target.value)}>
+              <Select className="input" value={form.cpuModel} onChange={(e) => setCpuModel(e.target.value)}>
                 {cpuOptionGroups(form.arch).map((group) => (
                   <optgroup key={group.label} label={group.label}>
                     {group.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </optgroup>
                 ))}
-              </select>
+              </Select>
               {form.arch === "aarch64" && (
                 <p className="text-xs text-text-500 mt-1">{t("vm.armCpuHelp", "Sous KVM, une VM ARM64 utilise le processeur de l'hôte.")}</p>
               )}
@@ -616,7 +618,7 @@ export default function VmCreate() {
 
           <div>
             <label className="label">{t("vm.bootIso")}</label>
-            <select
+            <Select
               className="input"
               value={form.isoFile}
               onChange={(e) => {
@@ -640,19 +642,19 @@ export default function VmCreate() {
                 </optgroup>
               )}
               {serverIsos.length > 0 && (
-                <optgroup label="ISO du serveur">
+                <optgroup label={tr("Server ISO")}>
                   {serverIsos.map((iso) => (
                     <option key={iso.filename} value={iso.filename}>{iso.displayName || iso.filename}</option>
                   ))}
                 </optgroup>
               )}
-            </select>
-            <p className="text-xs text-text-500 mt-1">Les ISO de templates sont filtrées selon l'architecture choisie ci-dessus.</p>
+            </Select>
+            <p className="text-xs text-text-500 mt-1">{tr("Template ISOs are filtered by the architecture chosen above.")}</p>
           </div>
 
           <div>
             <label className="label">💾 {t("vm.floppyImage", "Disquette A: (optionnel)")}</label>
-            <select
+            <Select
               className="input"
               value={form.floppyFile}
               onChange={(e) => {
@@ -669,7 +671,7 @@ export default function VmCreate() {
               {floppyImages.map((img) => (
                 <option key={img.filename} value={img.filename}>{img.displayName || img.filename}</option>
               ))}
-            </select>
+            </Select>
             <p className="text-xs text-text-500 mt-1">
               {floppyAvailable
                 ? t("vm.floppyHelp", "Image .img/.ima/.vfd (1,44 Mo, 2,88 Mo…) de la bibliothèque ISO : DOS, pilotes F6 de Windows XP, etc. Insérée protégée en écriture.")
@@ -677,42 +679,42 @@ export default function VmCreate() {
             </p>
           </div>
 
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="label">{t("vm.firstBootDevice")}</label>
-              <select className="input" value={form.bootDevice} onChange={(e) => set("bootDevice", e.target.value)}>
+              <Select className="input" value={form.bootDevice} onChange={(e) => set("bootDevice", e.target.value)}>
                 <option value="hd">{t("vm.bootDisk")}</option>
                 <option value="cdrom">{t("vm.bootCdrom")}</option>
                 <option value="network">{t("vm.bootNetwork")} (PXE)</option>
                 <option value="fd" disabled={!form.floppyFile || form.uefi}>{t("vm.bootFloppy", "Disquette (A:)")}</option>
-              </select>
+              </Select>
               {form.floppyFile && form.uefi && (
                 <p className="mt-1.5 text-xs text-text-500">{t("vm.floppyBootNeedsBios", "Le démarrage sur disquette exige le BIOS (l'UEFI ne sait pas démarrer une disquette).")}</p>
               )}
               {form.bootDevice === "network" && form.uefi && (
                 <p className="mt-1.5 text-xs text-amber-400 bg-amber-900/20 border border-amber-800/40 rounded px-2 py-1.5">
-                  ⚠ PXE UEFI : utilise le modèle NIC <strong>e1000</strong> (onglet Réseau). VirtIO n'a pas de ROM PXE UEFI — SCCM/WDS ne sera pas contacté.
+                  {tr("⚠ UEFI PXE: use the NIC model")} <strong>e1000</strong> {tr("(Network tab). VirtIO has no UEFI PXE ROM — SCCM/WDS will not be reached.")}
                 </p>
               )}
             </div>
             <div>
               <label className="label">{t("vm.displayModel")}</label>
-              <select className="input" value={form.videoModel} onChange={(e) => set("videoModel", e.target.value)}>
+              <Select className="input" value={form.videoModel} onChange={(e) => set("videoModel", e.target.value)}>
                 <option value="vga">VGA</option>
                 <option value="virtio">VirtIO GPU</option>
                 <option value="qxl">QXL</option>
-              </select>
+              </Select>
             </div>
             <div>
               <label className="label">{t("vm.firmware")}</label>
-              <select className="input" value={form.uefi ? "uefi" : "bios"} onChange={(e) => setUefi(e.target.value === "uefi")} disabled={form.arch === "aarch64"}>
+              <Select className="input" value={form.uefi ? "uefi" : "bios"} onChange={(e) => setUefi(e.target.value === "uefi")} disabled={form.arch === "aarch64"}>
                 <option value="bios">BIOS</option>
                 <option value="uefi">UEFI</option>
-              </select>
+              </Select>
             </div>
           </div>
 
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap gap-x-6 gap-y-2">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -767,10 +769,10 @@ export default function VmCreate() {
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("res.network")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("vm.networkBridge")}</label>
-              <select
+              <Select
                 className="input"
                 value={form.bridge}
                 onChange={(e) => set("bridge", e.target.value)}
@@ -779,7 +781,7 @@ export default function VmCreate() {
                 {bridges.map((b) => (
                   <option key={b} value={b}>{b}</option>
                 ))}
-              </select>
+              </Select>
               <p className="text-xs text-text-500 mt-1">{t("vm.bridgeHelp")}</p>
             </div>
             <div>
@@ -794,9 +796,9 @@ export default function VmCreate() {
             </div>
             <div>
               <label className="label">{t("vm.nicModel", "Modèle de carte réseau")}</label>
-              <select className="input" value={form.networkModel} onChange={(e) => set("networkModel", e.target.value)}>
+              <Select className="input" value={form.networkModel} onChange={(e) => set("networkModel", e.target.value)}>
                 {nicModelOptions(form.arch).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-              </select>
+              </Select>
             </div>
           </div>
         </div>
@@ -807,29 +809,29 @@ export default function VmCreate() {
             <div className="flex gap-4 flex-wrap">
               <span>{t("common.name")}: <strong className="text-text-200">{form.name || "—"}</strong></span>
               <span>OS: <strong className="text-text-200">{form.os}</strong></span>
-              <span>Arch: <strong className="text-text-200">{form.arch}</strong></span>
-              <span>vCPUs: <strong className="text-text-200">{form.vcpus}</strong></span>
-              <span>{t("res.memory")}: <strong className="text-text-200">{(form.memoryMb / 1024).toFixed(1)} GiB</strong></span>
+              <span>{tr("Arch:")} <strong className="text-text-200">{form.arch}</strong></span>
+              <span>{tr("vCPUs:")} <strong className="text-text-200">{form.vcpus}</strong></span>
+              <span>{t("res.memory")}: <strong className="text-text-200">{(form.memoryMb / 1024).toFixed(1)} {tr("GiB")}</strong></span>
               {noDisk
-                ? <span>{t("res.disk")}: <strong className="text-text-200">Aucun</strong></span>
+                ? <span>{t("res.disk")}: <strong className="text-text-200">{tr("None")}</strong></span>
                 : useExistingDisk
-                  ? <span>{t("res.disk")}: <strong className="text-text-200">Existant ({form.diskBus})</strong></span>
+                  ? <span>{t("res.disk")}: <strong className="text-text-200">{tr("Existing (")}{form.diskBus})</strong></span>
                   : <span>{t("res.disk")}: <strong className="text-text-200">{form.diskGb} GB ({form.diskBus})</strong></span>}
               {!noDisk && !useExistingDisk && <span>{t("storage.pool")}: <strong className="text-text-200">{form.storagePool || "—"}</strong></span>}
               {!noDisk && useExistingDisk && <span>{t("vm.existingDiskPath", "Disque existant")}: <strong className="text-text-200 truncate">{form.existingPath || "—"}</strong></span>}
               <span>{t("vm.networkBridge")}: <strong className="text-text-200">{form.bridge}</strong></span>
               {form.mac && <span>MAC: <strong className="text-text-200 font-mono">{form.mac}</strong></span>}
-              <span>Boot: <strong className="text-text-200">{form.bootDevice}</strong></span>
-              <span>Video: <strong className="text-text-200">{form.videoModel}</strong></span>
+              <span>{tr("Boot:")} <strong className="text-text-200">{form.bootDevice}</strong></span>
+              <span>{tr("Video:")} <strong className="text-text-200">{form.videoModel}</strong></span>
               <span>{t("vm.machineType")}: <strong className="text-text-200">{form.machine}</strong></span>
               {form.cpuModel !== "auto" && <span>CPU: <strong className="text-text-200">{form.cpuModel}</strong></span>}
               {form.periodSpeed && <span className="text-amber-400">{t("vm.periodSpeed", "Vitesse d'époque")}</span>}
-              {form.networkModel !== "virtio" && <span>NIC: <strong className="text-text-200">{form.networkModel}</strong></span>}
+              {form.networkModel !== "virtio" && <span>{tr("NIC:")} <strong className="text-text-200">{form.networkModel}</strong></span>}
               {form.uefi && <span className="text-accent-blue">UEFI</span>}
               {form.secureBoot && <span className="text-accent-blue">Secure Boot</span>}
               {form.tpmEnabled && <span className="text-emerald-400">TPM 2.0</span>}
-              {form.qemuAgentEnabled && <span className="text-cyan-400">QEMU Agent</span>}
-              {form.autostart && <span className="text-green-400">Autostart</span>}
+              {form.qemuAgentEnabled && <span className="text-cyan-400">{tr("QEMU Agent")}</span>}
+              {form.autostart && <span className="text-green-400">{tr("Autostart")}</span>}
             </div>
           </div>
         </div>

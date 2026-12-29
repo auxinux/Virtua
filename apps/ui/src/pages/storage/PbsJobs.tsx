@@ -3,6 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
 import { ConfirmModal, Modal } from "../../components/ui/Modal";
 import { formatDate } from "../../utils/formatBytes";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 type Remote = { id: number; name: string; datastore: string };
 
@@ -72,21 +75,21 @@ export default function PbsJobs({ remotes }: { remotes: Remote[] }) {
     <div className="space-y-2">
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-semibold text-text-200">Scheduled backups to PBS</h3>
-          <p className="text-xs text-text-500">Guests are backed up one at a time, in Proxmox VE format (restorable by Virtua and by Proxmox VE). Retention is applied after each backup.</p>
+          <h3 className="text-sm font-semibold text-text-200">{tr("Scheduled backups to PBS")}</h3>
+          <p className="text-xs text-text-500">{tr("Guests are backed up one at a time, in Proxmox VE format (restorable by Virtua and by Proxmox VE). Retention is applied after each backup.")}</p>
         </div>
-        <button onClick={() => setEditing("new")} className="btn-secondary btn-sm">New job</button>
+        <button onClick={() => setEditing("new")} className="btn-secondary btn-sm">{tr("New job")}</button>
       </div>
 
       <div className="card overflow-hidden">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="bg-surface-600/50">
             <tr className="text-left text-xs text-text-500 uppercase tracking-wider">
-              <th className="px-4 py-2">Job</th>
-              <th className="px-4 py-2">Guests</th>
-              <th className="px-4 py-2">Schedule</th>
+              <th className="px-4 py-2">{tr("Job")}</th>
+              <th className="px-4 py-2">{tr("Guests")}</th>
+              <th className="px-4 py-2">{tr("Schedule")}</th>
               <th className="px-4 py-2">PBS</th>
-              <th className="px-4 py-2">Last run</th>
+              <th className="px-4 py-2">{tr("Last run")}</th>
               <th className="px-4 py-2">Actions</th>
             </tr>
           </thead>
@@ -112,18 +115,18 @@ export default function PbsJobs({ remotes }: { remotes: Remote[] }) {
                 </td>
                 <td className="px-4 py-2">
                   <div className="flex items-center gap-2">
-                    <button onClick={() => runJob.mutate(job.id)} disabled={job.lastStatus === "running"} className="btn-secondary btn-sm">Run now</button>
-                    <button onClick={() => setEditing(job)} className="btn-secondary btn-sm">Edit</button>
-                    <button onClick={() => setDeleting(job)} className="btn-danger btn-sm">Delete</button>
+                    <button onClick={() => runJob.mutate(job.id)} disabled={job.lastStatus === "running"} className="btn-secondary btn-sm">{tr("Run now")}</button>
+                    <button onClick={() => setEditing(job)} className="btn-secondary btn-sm">{tr("Edit")}</button>
+                    <button onClick={() => setDeleting(job)} className="btn-danger btn-sm">{tr("Delete")}</button>
                   </div>
                 </td>
               </tr>
             ))}
             {jobs.length === 0 && (
-              <tr><td colSpan={6} className="px-4 py-6 text-center text-text-500">No scheduled backup yet</td></tr>
+              <tr><td colSpan={6} className="px-4 py-6 text-center text-text-500">{tr("No scheduled backup yet")}</td></tr>
             )}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
       <JobModal job={editing} remotes={remotes} onClose={() => setEditing(null)} onSaved={() => {
@@ -136,10 +139,11 @@ export default function PbsJobs({ remotes }: { remotes: Remote[] }) {
         onClose={() => setDeleting(null)}
         onConfirm={() => deleting && deleteJob.mutate(deleting.id)}
         loading={deleteJob.isPending}
+        errorMessage={deleteJob.isError ? (deleteJob.error as Error).message : undefined}
         dangerous
-        title="Delete backup job"
-        message={deleting ? `Delete job ${deleting.name}? Backups already on the PBS are kept.` : ""}
-        confirmLabel="Delete"
+        title={tr("Delete backup job")}
+        message={deleting ? tr("Delete job {{name}}? Backups already on the PBS are kept.", { name: deleting.name }) : ""}
+        confirmLabel={tr("Delete")}
       />
     </div>
   );
@@ -157,15 +161,15 @@ function GuestPicker({ label, all, value, onChange }: {
       <div className="flex items-center gap-3">
         <span className="label mb-0">{label}</span>
         <label className="flex items-center gap-1 text-sm text-text-300 cursor-pointer">
-          <input type="radio" checked={value === "all"} onChange={() => onChange("all")} /> All (incl. future ones)
+          <input type="radio" checked={value === "all"} onChange={() => onChange("all")} /> {tr("All (incl. future ones)")}
         </label>
         <label className="flex items-center gap-1 text-sm text-text-300 cursor-pointer">
-          <input type="radio" checked={value !== "all"} onChange={() => onChange([])} /> Selected
+          <input type="radio" checked={value !== "all"} onChange={() => onChange([])} /> {tr("Selected")}
         </label>
       </div>
       {value !== "all" && (
         <div className="flex flex-wrap gap-2 rounded-md border border-surface-600 p-2 max-h-32 overflow-y-auto">
-          {all.length === 0 && <span className="text-xs text-text-500">None on this node</span>}
+          {all.length === 0 && <span className="text-xs text-text-500">{tr("None on this node")}</span>}
           {all.map((name) => (
             <label key={name} className="flex items-center gap-1 text-sm text-text-300 cursor-pointer">
               <input
@@ -252,36 +256,36 @@ function JobModal({ job, remotes, onClose, onSaved }: {
       open={!!job}
       onClose={onClose}
       size="lg"
-      title={isNew ? "New PBS backup job" : "Edit PBS backup job"}
+      title={isNew ? tr("New PBS backup job") : tr("Edit PBS backup job")}
       footer={
         <>
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
+          <button onClick={onClose} className="btn-secondary">{tr("Cancel")}</button>
           <button onClick={() => save.mutate()} disabled={save.isPending || !form.name || !form.remoteId} className="btn-primary">
-            {save.isPending ? "Saving..." : "Save"}
+            {save.isPending ? tr("Saving...") : tr("Save")}
           </button>
         </>
       }
     >
       <div className="space-y-3">
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label className="label">Job name</label>
+            <label className="label">{tr("Job name")}</label>
             <input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} className="input" />
           </div>
           <div>
-            <label className="label">Destination PBS</label>
-            <select value={form.remoteId} onChange={(e) => setForm((f) => ({ ...f, remoteId: Number(e.target.value) }))} className="select">
+            <label className="label">{tr("Destination PBS")}</label>
+            <Select value={form.remoteId} onChange={(e) => setForm((f) => ({ ...f, remoteId: Number(e.target.value) }))} className="select">
               {remotes.map((r) => <option key={r.id} value={r.id}>{r.name} — {r.datastore}</option>)}
-            </select>
+            </Select>
           </div>
         </div>
 
-        <GuestPicker label="VMs" all={vms.map((v) => v.name)} value={form.vms} onChange={(v) => setForm((f) => ({ ...f, vms: v }))} />
-        <GuestPicker label="Containers" all={cts.map((c) => c.name)} value={form.cts} onChange={(v) => setForm((f) => ({ ...f, cts: v }))} />
+        <GuestPicker label={tr("VMs")} all={vms.map((v) => v.name)} value={form.vms} onChange={(v) => setForm((f) => ({ ...f, vms: v }))} />
+        <GuestPicker label={tr("Containers")} all={cts.map((c) => c.name)} value={form.cts} onChange={(v) => setForm((f) => ({ ...f, cts: v }))} />
 
         <div className="flex flex-wrap items-end gap-3">
           <div>
-            <label className="label">Days</label>
+            <label className="label">{tr("Days")}</label>
             <div className="flex gap-1">
               {DAYS.map(([d, l]) => (
                 <button
@@ -296,14 +300,14 @@ function JobModal({ job, remotes, onClose, onSaved }: {
             </div>
           </div>
           <div>
-            <label className="label">Time (server)</label>
+            <label className="label">{tr("Time (server)")}</label>
             <input type="time" value={form.time} onChange={(e) => setForm((f) => ({ ...f, time: e.target.value }))} className="input w-32" />
           </div>
         </div>
 
         <div>
-          <div className="label">Retention (per guest, empty = no limit)</div>
-          <div className="grid grid-cols-4 gap-3">
+          <div className="label">{tr("Retention (per guest, empty = no limit)")}</div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {keepInput("keepLast", "Last")}
             {keepInput("keepDaily", "Daily")}
             {keepInput("keepWeekly", "Weekly")}
@@ -313,10 +317,10 @@ function JobModal({ job, remotes, onClose, onSaved }: {
 
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" className="w-4 h-4" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
-          <span className="text-sm text-text-300">Enabled</span>
+          <span className="text-sm text-text-300">{tr("Enabled")}</span>
         </label>
         <p className="text-xs text-text-500">
-          The PBS token needs the DatastoreBackup role (DatastorePowerUser to also restore Proxmox VE backups made by other users).
+          {tr("The PBS token needs the DatastoreBackup role (DatastorePowerUser to also restore Proxmox VE backups made by other users).")}
         </p>
         {error && <div className="text-sm text-red-400">{error}</div>}
       </div>

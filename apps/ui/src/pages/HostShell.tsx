@@ -26,8 +26,8 @@ export default function HostShell({
   });
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-end justify-between">
+    <div className="flex h-full flex-col gap-3 p-3 sm:p-4">
+      <div className="flex items-end justify-between gap-3 flex-wrap sm:flex-nowrap">
         <div>
           <h1 className="text-xl font-bold text-text-100">{title ?? t("hostShell.title")}</h1>
           <p className="text-sm text-text-500">
@@ -35,14 +35,14 @@ export default function HostShell({
           </p>
         </div>
         {info && (
-          <div className="text-right text-xs text-text-500">
+          <div className="hidden text-right text-xs text-text-500 sm:block">
             <div>{info.hostname}</div>
             <div>{info.os}</div>
           </div>
         )}
       </div>
 
-      <div className="card p-2" style={{ height: "calc(100vh - 220px)" }}>
+      <div className="card min-h-0 flex-1 overflow-hidden p-1 sm:p-2">
         <Terminal ticketPath={ticketPath} className="h-full" />
       </div>
     </div>

@@ -5,6 +5,9 @@ import { apiGet, apiPost, apiDelete } from "../../api/client";
 import { Modal, ConfirmModal } from "../../components/ui/Modal";
 import { ScopeNotice } from "../../components/ui/ScopeNotice";
 import type { NetworkBridge, LibvirtNetwork, NetworkInterface, DockerNetwork } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 // ─── Create Bridge Modal ───────────────────────────────────────────────────────
 function CreateBridgeModal({ open, onClose, onCreated, interfaces }: {
@@ -80,80 +83,75 @@ function CreateBridgeModal({ open, onClose, onCreated, interfaces }: {
     <Modal open={open} title={t("modal.createNetworkBridge")} onClose={onClose} size="lg">
       <div className="space-y-4">
         <div>
-          <label className="label">Preset</label>
-          <select className="select" value={preset} onChange={(e) => applyPreset(e.target.value as "custom" | "cloud-routed" | "cloud-bridged")}>
-            <option value="custom">Custom</option>
-            <option value="cloud-routed">Cloud / provider — Routed additional IPs (recommended)</option>
-            <option value="cloud-bridged">Cloud / provider — Bridged + virtual MAC</option>
-          </select>
+          <label className="label">{tr("Preset")}</label>
+          <Select className="select" value={preset} onChange={(e) => applyPreset(e.target.value as "custom" | "cloud-routed" | "cloud-bridged")}>
+            <option value="custom">{tr("Custom")}</option>
+            <option value="cloud-routed">{tr("Cloud / provider — Routed additional IPs (recommended)")}</option>
+            <option value="cloud-bridged">{tr("Cloud / provider — Bridged + virtual MAC")}</option>
+          </Select>
           {preset === "cloud-routed" && (
             <p className="text-xs text-text-500 mt-1">
-              No physical uplink: the host NIC is never touched (no lock-out risk). Set the bridge Host IP to a gateway address
-              for your guests, e.g. <span className="font-mono">203.0.113.254/32</span>. Then give each LXC/VM an additional IP in
-              <span className="font-mono"> /32</span> with this bridge IP as its gateway.
+              {tr("No physical uplink: the host NIC is never touched (no lock-out risk). Set the bridge Host IP to a gateway address for your guests, e.g.")} <span className="font-mono">203.0.113.254/32</span>{tr(". Then give each LXC/VM an additional IP in")}
+              <span className="font-mono"> /32</span> {tr("with this bridge IP as its gateway.")}
             </p>
           )}
           {preset === "cloud-bridged" && (
             <p className="text-xs text-text-500 mt-1">
-              Enslaves your physical NIC and migrates the host IP onto the bridge (mode <span className="font-mono">copy</span>),
-              the Proxmox-style method. The bridge automatically <span className="text-text-300">pins the NIC's MAC</span> and sends a
-              gratuitous ARP so the upstream switch keeps routing to the host — no more false lock-outs. Guests then use their
-              provider-assigned virtual MAC and the block gateway (<span className="font-mono">….254</span>). Auto-rollback still
-              restores the network if anything goes wrong.
+              {tr("Enslaves your physical NIC and migrates the host IP onto the bridge (mode")} <span className="font-mono">copy</span>{tr("), the Proxmox-style method. The bridge automatically")} <span className="text-text-300">{tr("pins the NIC's MAC")}</span> {tr("and sends a gratuitous ARP so the upstream switch keeps routing to the host — no more false lock-outs. Guests then use their provider-assigned virtual MAC and the block gateway (")}<span className="font-mono">….254</span>{tr("). Auto-rollback still restores the network if anything goes wrong.")}
             </p>
           )}
         </div>
 
         <div>
-          <label className="label">Bridge Name *</label>
+          <label className="label">{tr("Bridge Name *")}</label>
           <input className="input font-mono" value={name} onChange={(e) => setName(e.target.value)} placeholder="vmbr0" />
-          <p className="text-xs text-text-500 mt-1">e.g. vmbr0, vmbr1, br-lan</p>
+          <p className="text-xs text-text-500 mt-1">{tr("e.g. vmbr0, vmbr1, br-lan")}</p>
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="label">Physical Uplink (optional)</label>
-            <select className="select font-mono" value={uplinkInterface} onChange={(e) => setUplinkInterface(e.target.value)}>
-              <option value="">No uplink / isolated bridge</option>
+            <label className="label">{tr("Physical Uplink (optional)")}</label>
+            <Select className="select font-mono" value={uplinkInterface} onChange={(e) => setUplinkInterface(e.target.value)}>
+              <option value="">{tr("No uplink / isolated bridge")}</option>
               {uplinkChoices.map((entry) => (
                 <option key={entry.name} value={entry.name}>
                   {entry.name}{entry.addresses?.length ? ` · ${entry.addresses.join(", ")}` : ""}
                 </option>
               ))}
-            </select>
-            <p className="text-xs text-text-500 mt-1">Select the host NIC to bridge, for example `enp3s0`</p>
+            </Select>
+            <p className="text-xs text-text-500 mt-1">{tr("Select the host NIC to bridge, for example `enp3s0`")}</p>
           </div>
           <div>
-            <label className="label">Bridge MTU (optional)</label>
+            <label className="label">{tr("Bridge MTU (optional)")}</label>
             <input className="input font-mono" value={mtu} onChange={(e) => setMtu(e.target.value)} placeholder="1500" />
-            <p className="text-xs text-text-500 mt-1">Leave empty to keep the current interface MTU</p>
+            <p className="text-xs text-text-500 mt-1">{tr("Leave empty to keep the current interface MTU")}</p>
           </div>
         </div>
 
         <div>
-          <label className="label">Host IP on Bridge</label>
-          <select className="select" value={hostIpMode} onChange={(e) => setHostIpMode(e.target.value as "none" | "dhcp" | "static" | "copy")}>
-            <option value="none">None</option>
+          <label className="label">{tr("Host IP on Bridge")}</label>
+          <Select className="select" value={hostIpMode} onChange={(e) => setHostIpMode(e.target.value as "none" | "dhcp" | "static" | "copy")}>
+            <option value="none">{tr("None")}</option>
             <option value="dhcp">DHCP</option>
-            <option value="static">Static IPv4</option>
-            <option value="copy">Migrate current uplink IPv4 (advanced)</option>
-          </select>
+            <option value="static">{tr("Static IPv4")}</option>
+            <option value="copy">{tr("Migrate current uplink IPv4 (advanced)")}</option>
+          </Select>
           <p className="text-xs text-text-500 mt-1">
-            `copy` is useful for Proxmox/cloud-style bridge migration from the current host NIC to the bridge.
+            {tr("`copy` is useful for Proxmox/cloud-style bridge migration from the current host NIC to the bridge.")}
           </p>
         </div>
 
         {hostIpMode === "static" && (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="label">Bridge IPv4 (CIDR)</label>
+              <label className="label">{tr("Bridge IPv4 (CIDR)")}</label>
               <input className="input font-mono" value={ipAddress} onChange={(e) => setIpAddress(e.target.value)} placeholder={preset === "cloud-routed" ? "203.0.113.254/32" : "192.168.100.10/24"} />
             </div>
             <div>
-              <label className="label">Default Gateway (optional)</label>
+              <label className="label">{tr("Default Gateway (optional)")}</label>
               <input className="input font-mono" value={gateway} onChange={(e) => setGateway(e.target.value)} placeholder="192.168.100.1" />
               {uplinkInterface && (
-                <p className="text-xs text-text-500 mt-1">Leave empty to reuse the uplink's current default gateway.</p>
+                <p className="text-xs text-text-500 mt-1">{tr("Leave empty to reuse the uplink's current default gateway.")}</p>
               )}
             </div>
           </div>
@@ -161,35 +159,32 @@ function CreateBridgeModal({ open, onClose, onCreated, interfaces }: {
 
         {hostIpMode === "copy" && (
           <div>
-            <label className="label">Default Gateway (optional override)</label>
-            <input className="input font-mono" value={gateway} onChange={(e) => setGateway(e.target.value)} placeholder="auto-detected from current uplink" />
-            <p className="text-xs text-text-500 mt-1">Leave empty to reuse the uplink's current default gateway.</p>
+            <label className="label">{tr("Default Gateway (optional override)")}</label>
+            <input className="input font-mono" value={gateway} onChange={(e) => setGateway(e.target.value)} placeholder={tr("auto-detected from current uplink")} />
+            <p className="text-xs text-text-500 mt-1">{tr("Leave empty to reuse the uplink's current default gateway.")}</p>
           </div>
         )}
 
         {uplinkInterface && (hostIpMode === "dhcp" || hostIpMode === "static" || hostIpMode === "copy") && (
           <div className="rounded border border-yellow-700/60 bg-yellow-900/20 px-3 py-3 text-sm text-yellow-200">
-            This enslaves <span className="font-mono">{uplinkInterface}</span> and moves the host IP onto the bridge. The bridge
-            pins the NIC's MAC and announces it (gratuitous ARP) so the upstream provider keeps routing to the host. If connectivity
-            is still lost, it auto-rolls back within a few seconds. Use <span className="font-mono">copy</span> to migrate the current
-            host IPv4 (Proxmox-style).
+            {tr("This enslaves")} <span className="font-mono">{uplinkInterface}</span> {tr("and moves the host IP onto the bridge. The bridge pins the NIC's MAC and announces it (gratuitous ARP) so the upstream provider keeps routing to the host. If connectivity is still lost, it auto-rolls back within a few seconds. Use")} <span className="font-mono">copy</span> {tr("to migrate the current host IPv4 (Proxmox-style).")}
           </div>
         )}
 
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" className="w-4 h-4 accent-accent-blue" checked={stp} onChange={(e) => setStp(e.target.checked)} />
-          <span className="text-sm text-text-300">Enable STP (Spanning Tree Protocol)</span>
+          <span className="text-sm text-text-300">{tr("Enable STP (Spanning Tree Protocol)")}</span>
         </label>
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" className="w-4 h-4 accent-accent-blue" checked={persist} onChange={(e) => setPersist(e.target.checked)} />
-          <span className="text-sm text-text-300">Persist bridge in Debian network config</span>
+          <span className="text-sm text-text-300">{tr("Persist bridge in Debian network config")}</span>
         </label>
         {error && <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-sm text-red-400">{error}</div>}
         <div className="flex gap-2 pt-1">
           <button onClick={() => create.mutate()} disabled={!name || create.isPending || (hostIpMode === "static" && !ipAddress)} className="btn-primary">
-            {create.isPending ? "Creating..." : "Create Bridge"}
+            {create.isPending ? tr("Creating...") : tr("Create Bridge")}
           </button>
-          <button onClick={onClose} className="btn">Cancel</button>
+          <button onClick={onClose} className="btn">{tr("Cancel")}</button>
         </div>
       </div>
     </Modal>
@@ -219,30 +214,30 @@ function CreateNatModal({ open, onClose, onCreated }: {
     <Modal open={open} title={t("modal.createNatNetwork")} onClose={onClose}>
       <div className="space-y-4">
         <div>
-          <label className="label">Network Name *</label>
+          <label className="label">{tr("Network Name *")}</label>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="my-network" />
         </div>
         <div>
-          <label className="label">Subnet (CIDR)</label>
+          <label className="label">{tr("Subnet (CIDR)")}</label>
           <input className="input font-mono" value={subnet} onChange={(e) => setSubnet(e.target.value)} placeholder="192.168.100.0/24" />
         </div>
         <div>
           <label className="label">Mode</label>
-          <select className="input" value={mode} onChange={(e) => setMode(e.target.value as "nat" | "isolated")}>
-            <option value="nat">NAT / private</option>
-            <option value="isolated">Isolated only</option>
-          </select>
+          <Select className="input" value={mode} onChange={(e) => setMode(e.target.value as "nat" | "isolated")}>
+            <option value="nat">{tr("NAT / private")}</option>
+            <option value="isolated">{tr("Isolated only")}</option>
+          </Select>
         </div>
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" className="w-4 h-4 accent-accent-blue" checked={dhcp} onChange={(e) => setDhcp(e.target.checked)} />
-          <span className="text-sm text-text-300">Enable DHCP for this network</span>
+          <span className="text-sm text-text-300">{tr("Enable DHCP for this network")}</span>
         </label>
         {error && <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-sm text-red-400">{error}</div>}
         <div className="flex gap-2 pt-1">
           <button onClick={() => create.mutate()} disabled={!name || create.isPending} className="btn-primary">
-            {create.isPending ? "Creating..." : "Create Network"}
+            {create.isPending ? tr("Creating...") : tr("Create Network")}
           </button>
-          <button onClick={onClose} className="btn">Cancel</button>
+          <button onClick={onClose} className="btn">{tr("Cancel")}</button>
         </div>
       </div>
     </Modal>
@@ -303,35 +298,35 @@ function CreateDockerNetworkModal({ open, onClose, onCreated, interfaces, bridge
           {t("network.ovhDockerHelp")}
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="label">{t("network.networkName")} *</label>
             <input className="input font-mono" value={name} onChange={(e) => setName(e.target.value)} placeholder="public-net" />
           </div>
           <div>
             <label className="label">{t("network.driver")}</label>
-            <select className="input" value={driver} onChange={(e) => setDriver(e.target.value as "bridge" | "macvlan" | "ipvlan")}>
+            <Select className="input" value={driver} onChange={(e) => setDriver(e.target.value as "bridge" | "macvlan" | "ipvlan")}>
               <option value="macvlan">macvlan</option>
               <option value="ipvlan">ipvlan</option>
               <option value="bridge">bridge</option>
-            </select>
+            </Select>
           </div>
         </div>
 
         <div>
           <label className="label">{t("network.parentInterfaceBridge")} {parentRequired ? "*" : ""}</label>
-          <select className="input font-mono" value={parent} onChange={(e) => setParent(e.target.value)}>
+          <Select className="input font-mono" value={parent} onChange={(e) => setParent(e.target.value)}>
             <option value="">{t("network.selectParent")}</option>
             {parentChoices.map((entry) => (
               <option key={entry.name} value={entry.name}>
                 {entry.name}{entry.detail ? ` · ${entry.detail}` : ""}
               </option>
             ))}
-          </select>
+          </Select>
           <p className="text-xs text-text-500 mt-1">{t("network.parentHelp")}</p>
         </div>
 
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="label">{t("network.subnetCidr")}</label>
             <input className="input font-mono" value={subnet} onChange={(e) => setSubnet(e.target.value)} placeholder="203.0.113.0/24" />
@@ -419,23 +414,23 @@ export default function NetworkPage() {
 
   return (
     <div className="space-y-8">
-      <h1 className="text-xl font-bold text-text-100">Network</h1>
+      <h1 className="text-xl font-bold text-text-100">{tr("Network")}</h1>
       <ScopeNotice title={t("scope.localNodeTitle")} tone="warning">
         {t("scope.networkNodeDesc")}
       </ScopeNotice>
 
       {/* Host Interfaces */}
       <section>
-        <h2 className="text-sm font-semibold text-text-300 mb-3">Host Interfaces</h2>
+        <h2 className="text-sm font-semibold text-text-300 mb-3">{tr("Host Interfaces")}</h2>
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Interface</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Type</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">IP Addresses</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("IP Addresses")}</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">MAC</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">State</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("State")}</th>
               </tr>
             </thead>
             <tbody>
@@ -448,7 +443,7 @@ export default function NetworkPage() {
                   </td>
                   <td className="px-4 py-2 font-mono text-text-400 text-xs">{iface.macAddress || "—"}</td>
                   <td className="px-4 py-2">
-                    <span className={`text-xs ${iface.state === "UP" ? "text-green-400" : "text-red-400"}`}>
+                    <span className={`text-xs ${iface.state === "UP" ? "text-green-400" : "text-text-400"}`}>
                       {iface.state || "—"}
                     </span>
                   </td>
@@ -456,35 +451,35 @@ export default function NetworkPage() {
               ))}
               {interfaces.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="px-4 py-4 text-center text-text-500">No interfaces detected</td>
+                  <td colSpan={5} className="px-4 py-4 text-center text-text-500">{tr("No interfaces detected")}</td>
                 </tr>
               )}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       </section>
 
       {/* Network Bridges */}
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">Network Bridges ({bridges.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("Network Bridges (")}{bridges.length})</h2>
           <button onClick={() => setCreateBridgeOpen(true)} className="btn-primary text-sm">
-            + Create Bridge
+            {tr("+ Create Bridge")}
           </button>
         </div>
         {bridges.length === 0 ? (
-          <div className="card p-6 text-center text-text-400 text-sm">No bridges configured</div>
+          <div className="card p-6 text-center text-text-400 text-sm">{tr("No bridges configured")}</div>
         ) : (
           <div className="card overflow-hidden">
-            <table className="w-full text-sm">
+            <DataTable className="w-full text-sm">
               <thead>
                 <tr className="border-b border-surface-600">
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Bridge</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Uplink</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Host IP</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Bridge")}</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Uplink")}</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Host IP")}</th>
                   <th className="px-4 py-2 text-left text-text-400 font-medium">IP</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Gateway</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Members</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Gateway")}</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Members")}</th>
                   <th className="px-4 py-2 text-left text-text-400 font-medium">STP</th>
                   <th className="px-4 py-2 text-right text-text-400 font-medium">Actions</th>
                 </tr>
@@ -520,31 +515,31 @@ export default function NetworkPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </section>
 
       {/* Virtual Networks */}
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">Virtual Networks ({natNetworks.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("Virtual Networks (")}{natNetworks.length})</h2>
           <button onClick={() => setCreateNatOpen(true)} className="btn-primary text-sm">
-            + Create Virtual Network
+            {tr("+ Create Virtual Network")}
           </button>
         </div>
         {natNetworks.length === 0 ? (
-          <div className="card p-6 text-center text-text-400 text-sm">No virtual networks configured</div>
+          <div className="card p-6 text-center text-text-400 text-sm">{tr("No virtual networks configured")}</div>
         ) : (
           <div className="card overflow-hidden">
-            <table className="w-full text-sm">
+            <DataTable className="w-full text-sm">
               <thead>
                 <tr className="border-b border-surface-600">
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Name</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Name")}</th>
                   <th className="px-4 py-2 text-left text-text-400 font-medium">Mode</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Subnet</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">Bridge</th>
-                  <th className="px-4 py-2 text-left text-text-400 font-medium">State</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Subnet")}</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Bridge")}</th>
+                  <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("State")}</th>
                   <th className="px-4 py-2 text-right text-text-400 font-medium">Actions</th>
                 </tr>
               </thead>
@@ -576,20 +571,20 @@ export default function NetworkPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </section>
 
       <section>
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
           <h2 className="text-sm font-semibold text-text-300">{t("network.dockerNetworks")} ({dockerNetworks.length})</h2>
           <button onClick={() => setCreateDockerNetworkOpen(true)} className="btn-primary text-sm">
             + {t("network.createDockerNetwork")}
           </button>
         </div>
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-2 text-left text-text-400 font-medium">{t("common.name")}</th>
@@ -633,7 +628,7 @@ export default function NetworkPage() {
                 </tr>
               )}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       </section>
 
@@ -658,22 +653,24 @@ export default function NetworkPage() {
       <ConfirmModal
         open={!!deleteBridgeTarget}
         title={t("modal.deleteBridge")}
-        message={`Delete bridge "${deleteBridgeTarget}"? VMs using this bridge may lose connectivity.`}
-        confirmLabel="Delete"
+        message={tr("Delete bridge \"{{name}}\"? VMs using this bridge may lose connectivity.", { name: deleteBridgeTarget ?? "" })}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deleteBridgeTarget && deleteBridge.mutate(deleteBridgeTarget)}
         onCancel={() => setDeleteBridgeTarget(null)}
         loading={deleteBridge.isPending}
+        errorMessage={deleteBridge.isError ? (deleteBridge.error as Error).message : undefined}
       />
       <ConfirmModal
         open={!!deleteNatTarget}
         title={t("modal.deleteNatNetwork")}
-        message={`Delete NAT network "${deleteNatTarget}"? VMs using this network will lose connectivity.`}
-        confirmLabel="Delete"
+        message={tr("Delete NAT network \"{{name}}\"? VMs using this network will lose connectivity.", { name: deleteNatTarget ?? "" })}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deleteNatTarget && deleteNat.mutate(deleteNatTarget)}
         onCancel={() => setDeleteNatTarget(null)}
         loading={deleteNat.isPending}
+        errorMessage={deleteNat.isError ? (deleteNat.error as Error).message : undefined}
       />
       <ConfirmModal
         open={!!deleteDockerNetworkTarget}
@@ -684,6 +681,7 @@ export default function NetworkPage() {
         onConfirm={() => deleteDockerNetworkTarget && deleteDockerNetwork.mutate(deleteDockerNetworkTarget.id)}
         onCancel={() => setDeleteDockerNetworkTarget(null)}
         loading={deleteDockerNetwork.isPending}
+        errorMessage={deleteDockerNetwork.isError ? (deleteDockerNetwork.error as Error).message : undefined}
       />
     </div>
   );

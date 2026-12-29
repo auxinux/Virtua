@@ -7,7 +7,9 @@ import { Gauge } from "../components/ui/Gauge";
 import { formatBytes, formatUptime } from "../utils/formatBytes";
 import HealthPage from "./HealthPage";
 import HostShell from "./HostShell";
-import type { SystemInfo, SystemStats } from "@auxinux/shared";
+import { useHostStats } from "../utils/useHostStats";
+import type { SystemInfo } from "@auxinux/shared";
+import { tr } from "../i18nText";
 
 function HostSummaryTab() {
   const { t } = useTranslation();
@@ -17,11 +19,7 @@ function HostSummaryTab() {
     staleTime: 60_000,
   });
 
-  const { data: stats, isLoading } = useQuery<SystemStats>({
-    queryKey: ["system", "stats"],
-    queryFn: () => apiGet<SystemStats>("/api/system/stats"),
-    refetchInterval: 5_000,
-  });
+  const { data: stats, isLoading } = useHostStats();
 
   if (isLoading || !stats) {
     return (
@@ -31,14 +29,13 @@ function HostSummaryTab() {
     );
   }
 
-  const memPercent = stats.mem.total > 0 ? (stats.mem.used / stats.mem.total) * 100 : 0;
-  const diskPercent = stats.disk.total > 0 ? (stats.disk.used / stats.disk.total) * 100 : 0;
+  const { memPercent, diskPercent } = stats;
 
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] gap-4">
         <div className="card p-5">
-          <h2 className="text-sm font-semibold text-text-300 mb-4">System Information</h2>
+          <h2 className="text-sm font-semibold text-text-300 mb-4">{tr("System Information")}</h2>
           <dl className="space-y-2 text-sm">
             {[
               ["Hostname", info?.hostname ?? "—"],
@@ -56,20 +53,20 @@ function HostSummaryTab() {
         </div>
 
         <div className="card p-5">
-          <h2 className="text-sm font-semibold text-text-300 mb-4">Network Addresses</h2>
+          <h2 className="text-sm font-semibold text-text-300 mb-4">{tr("Network Addresses")}</h2>
           <div className="flex flex-wrap gap-2">
             {(info?.allIps ?? []).map((ip) => (
               <span key={ip} className="inline-flex items-center rounded bg-surface-700 px-2.5 py-1 text-xs font-mono text-text-200 border border-surface-500">
                 {ip}
               </span>
             ))}
-            {(info?.allIps ?? []).length === 0 && <div className="text-sm text-text-500">No IPs detected</div>}
+            {(info?.allIps ?? []).length === 0 && <div className="text-sm text-text-500">{tr("No IPs detected")}</div>}
           </div>
         </div>
       </div>
 
       <div className="card p-6">
-        <h2 className="text-sm font-semibold text-text-300 mb-6">Host Resources</h2>
+        <h2 className="text-sm font-semibold text-text-300 mb-6">{tr("Host Resources")}</h2>
         <div className="flex flex-wrap gap-8 justify-center xl:justify-between">
           <Gauge
             value={stats.cpuUsage}
@@ -91,7 +88,7 @@ function HostSummaryTab() {
           />
           <div className="min-w-[160px] space-y-3">
             <div>
-              <div className="text-xs text-text-400 mb-2">Network I/O</div>
+              <div className="text-xs text-text-400 mb-2">{tr("Network I/O")}</div>
               <div className="space-y-2 text-sm font-mono">
                 <div className="flex items-center justify-between gap-4">
                   <span className="text-text-500">TX</span>
@@ -104,8 +101,8 @@ function HostSummaryTab() {
               </div>
             </div>
             <div>
-              <div className="text-xs text-text-400 mb-2">Load Average</div>
-              <div className="grid grid-cols-3 gap-2 text-center text-xs font-mono">
+              <div className="text-xs text-text-400 mb-2">{tr("Load Average")}</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-center text-xs font-mono">
                 <div>
                   <div className="text-text-200">{stats.loadavg[0].toFixed(2)}</div>
                   <div className="text-text-500">1m</div>
@@ -130,16 +127,16 @@ function HostSummaryTab() {
 export default function HostOverview() {
   const [tab, setTab] = useState("summary");
   const tabs = [
-    { id: "summary", label: "Summary" },
-    { id: "health", label: "Health" },
+    { id: "summary", label: tr("Summary") },
+    { id: "health", label: tr("Health") },
     { id: "shell", label: "Shell" },
   ];
 
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-xl font-bold text-text-100">Host</h1>
-        <p className="text-sm text-text-500 mt-0.5">Overview, health and shell access for this Virtua node.</p>
+        <h1 className="text-xl font-bold text-text-100">{tr("Host")}</h1>
+        <p className="text-sm text-text-500 mt-0.5">{tr("Overview, health and shell access for this Virtua node.")}</p>
       </div>
 
       <Tabs tabs={tabs} active={tab} onChange={setTab} />

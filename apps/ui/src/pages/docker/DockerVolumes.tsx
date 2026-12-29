@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost, apiDelete } from "../../api/client";
 import { ConfirmModal } from "../../components/ui/Modal";
 import type { DockerVolume } from "@auxinux/shared";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 export default function DockerVolumes() {
   const { t } = useTranslation();
@@ -68,7 +70,7 @@ export default function DockerVolumes() {
       {creating && (
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300">{t("docker.volumeCreate")}</h2>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("docker.volumeName")}</label>
               <input className="input font-mono" value={name} onChange={(e) => setName(e.target.value)} placeholder="my-data" />
@@ -98,12 +100,12 @@ export default function DockerVolumes() {
         </div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-3 text-left text-text-400 font-medium">{t("common.name")}</th>
                 <th className="px-4 py-3 text-left text-text-400 font-medium">{t("docker.volumeDriver")}</th>
-                <th className="px-4 py-3 text-left text-text-400 font-medium">Mountpoint</th>
+                <th className="px-4 py-3 text-left text-text-400 font-medium">{tr("Mountpoint")}</th>
                 <th className="px-4 py-3 text-right text-text-400 font-medium">{t("common.actions")}</th>
               </tr>
             </thead>
@@ -129,7 +131,7 @@ export default function DockerVolumes() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
@@ -142,6 +144,7 @@ export default function DockerVolumes() {
         onConfirm={() => deleteTarget && remove.mutate(deleteTarget)}
         onCancel={() => setDeleteTarget(null)}
         loading={remove.isPending}
+        errorMessage={remove.isError ? (remove.error as Error).message : undefined}
       />
     </div>
   );

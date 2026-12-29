@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiDelete, apiGet, apiPut } from "../../api/client";
 import { ConfirmModal, Modal } from "../ui/Modal";
+import { Select } from "../ui/Select";
+import { DataTable } from "../ui/DataTable";
 
 type ResourceAclType = "vm" | "lxc" | "docker";
 
@@ -173,7 +175,7 @@ export function ResourceAclPanel({ resourceType, resourceName, title }: Resource
         <div className="card p-6 text-center text-text-400 text-sm">{t("acl.noEntries")}</div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-2 text-left text-text-400 font-medium">{t("acl.user")}</th>
@@ -211,7 +213,7 @@ export function ResourceAclPanel({ resourceType, resourceName, title }: Resource
                 );
               })}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
@@ -236,7 +238,7 @@ export function ResourceAclPanel({ resourceType, resourceName, title }: Resource
         <div className="space-y-4">
           <div>
             <label className="label">{t("acl.user")}</label>
-            <select
+            <Select
               className="input"
               value={selectedUserId}
               onChange={(e) => setSelectedUserId(e.target.value ? Number(e.target.value) : "")}
@@ -248,11 +250,11 @@ export function ResourceAclPanel({ resourceType, resourceName, title }: Resource
                   {user.displayName ? `${user.displayName} (${user.username})` : user.username}
                 </option>
               ))}
-            </select>
+            </Select>
             {currentUser && <p className="mt-1 text-xs text-text-500">{currentUser.role}{currentUser.email ? ` · ${currentUser.email}` : ""}</p>}
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
             {([
               ["canView", t("acl.view")],
               ["canConsole", t("acl.console")],
@@ -287,6 +289,7 @@ export function ResourceAclPanel({ resourceType, resourceName, title }: Resource
         onConfirm={() => deleteTarget && remove.mutate(deleteTarget.userId)}
         onCancel={() => setDeleteTarget(null)}
         loading={remove.isPending}
+        errorMessage={remove.isError ? (remove.error as Error).message : undefined}
       />
     </div>
   );

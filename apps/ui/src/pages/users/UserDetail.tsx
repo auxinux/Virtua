@@ -5,6 +5,9 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPut } from "../../api/client";
 import { Tabs } from "../../components/ui/Tabs";
 import type { ResourceAclEntry, ResourceCatalogEntry, User, UserLimits } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { DataTable } from "../../components/ui/DataTable";
+import { tr } from "../../i18nText";
 
 const TABS = [
   { key: "profile", label: "Profile" },
@@ -34,23 +37,23 @@ function ProfileTab({ user }: { user: User }) {
   return (
     <div className="card p-5 max-w-md space-y-4">
       <div>
-        <label className="label">Username</label>
+        <label className="label">{tr("Username")}</label>
         <input className="input" value={user.username} disabled />
       </div>
       <div>
-        <label className="label">Display Name</label>
+        <label className="label">{tr("Display Name")}</label>
         <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
       </div>
       <div>
-        <label className="label">Email</label>
+        <label className="label">{tr("Email")}</label>
         <input type="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} />
       </div>
       <div>
-        <label className="label">Role</label>
-        <select className="input" value={role} onChange={(e) => setRole(e.target.value as "ADMIN" | "USER")}>
+        <label className="label">{tr("Role")}</label>
+        <Select className="input" value={role} onChange={(e) => setRole(e.target.value as "ADMIN" | "USER")}>
           <option value="USER">USER</option>
           <option value="ADMIN">ADMIN</option>
-        </select>
+        </Select>
       </div>
       <label className="flex items-center gap-2 cursor-pointer">
         <input
@@ -59,13 +62,13 @@ function ProfileTab({ user }: { user: User }) {
           checked={mustChangePwd}
           onChange={(e) => setMustChangePwd(e.target.checked)}
         />
-        <span className="text-sm text-text-300">Force password change on next login</span>
+        <span className="text-sm text-text-300">{tr("Force password change on next login")}</span>
       </label>
       <div className="flex items-center gap-3">
         <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-          {update.isPending ? "Saving..." : "Save Changes"}
+          {update.isPending ? tr("Saving...") : tr("Save Changes")}
         </button>
-        {saved && <span className="text-green-400 text-sm">Saved!</span>}
+        {saved && <span className="text-green-400 text-sm">{tr("Saved!")}</span>}
       </div>
     </div>
   );
@@ -99,19 +102,19 @@ function PasswordTab({ userId }: { userId: number }) {
     <div className="card p-5 max-w-md">
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="label">New Password</label>
+          <label className="label">{tr("New Password")}</label>
           <input type="password" className="input" value={newPass} onChange={(e) => setNewPass(e.target.value)} />
         </div>
         <div>
-          <label className="label">Confirm Password</label>
+          <label className="label">{tr("Confirm Password")}</label>
           <input type="password" className="input" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
         </div>
         {error && <div className="bg-red-900/30 border border-red-800 rounded px-3 py-2 text-sm text-red-400">{error}</div>}
         <div className="flex items-center gap-3">
           <button type="submit" disabled={update.isPending} className="btn-primary">
-            {update.isPending ? "Saving..." : "Set Password"}
+            {update.isPending ? tr("Saving...") : tr("Set Password")}
           </button>
-          {saved && <span className="text-green-400 text-sm">Password updated!</span>}
+          {saved && <span className="text-green-400 text-sm">{tr("Password updated!")}</span>}
         </div>
       </form>
     </div>
@@ -156,7 +159,7 @@ function LimitsTab({ userId }: { userId: number }) {
           value={(limits[key] as number) ?? -1}
           onChange={(e) => setLimit(key, parseInt(e.target.value, 10))}
         />
-        <span className="text-xs text-text-500">(-1 = unlimited)</span>
+        <span className="text-xs text-text-500">{tr("(-1 = unlimited)")}</span>
       </div>
     </div>
   );
@@ -176,8 +179,8 @@ function LimitsTab({ userId }: { userId: number }) {
   return (
     <div className="space-y-5">
       <div className="card p-5">
-        <h3 className="text-sm font-semibold text-text-300 mb-4">Resource Quotas</h3>
-        <div className="grid grid-cols-2 gap-4">
+        <h3 className="text-sm font-semibold text-text-300 mb-4">{tr("Resource Quotas")}</h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {numLimit("maxVms", "Max VMs")}
           {numLimit("maxLxc", "Max LXC Containers")}
           {numLimit("maxDocker", "Max Docker Containers")}
@@ -187,7 +190,7 @@ function LimitsTab({ userId }: { userId: number }) {
 
       <div className="card p-5">
         <h3 className="text-sm font-semibold text-text-300 mb-4">Permissions</h3>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {permission("allowVmCreate", "Create VMs")}
           {permission("allowVmDelete", "Delete VMs")}
           {permission("allowVmModify", "Modify VMs")}
@@ -204,9 +207,9 @@ function LimitsTab({ userId }: { userId: number }) {
 
       <div className="flex items-center gap-3">
         <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-          {update.isPending ? "Saving..." : "Save Limits"}
+          {update.isPending ? tr("Saving...") : tr("Save Limits")}
         </button>
-        {saved && <span className="text-green-400 text-sm">Saved!</span>}
+        {saved && <span className="text-green-400 text-sm">{tr("Saved!")}</span>}
       </div>
     </div>
   );
@@ -308,19 +311,19 @@ function AclTab({ userId }: { userId: number }) {
   return (
     <div className="space-y-4">
       <div className="card p-5 overflow-x-auto">
-        <table className="w-full text-sm">
+        <DataTable className="w-full text-sm">
           <thead className="text-left text-text-500">
             <tr className="border-b border-surface-500">
-              <th className="px-3 py-2">Resource</th>
-              <th className="px-3 py-2">Owner</th>
-              <th className="px-3 py-2">View</th>
+              <th className="px-3 py-2">{tr("Resource")}</th>
+              <th className="px-3 py-2">{tr("Owner")}</th>
+              <th className="px-3 py-2">{tr("View")}</th>
               <th className="px-3 py-2">Console</th>
-              <th className="px-3 py-2">Power</th>
-              <th className="px-3 py-2">Media</th>
-              <th className="px-3 py-2">Modify</th>
-              <th className="px-3 py-2">Snapshot</th>
-              <th className="px-3 py-2">Backup</th>
-              <th className="px-3 py-2">Delete</th>
+              <th className="px-3 py-2">{tr("Power")}</th>
+              <th className="px-3 py-2">{tr("Media")}</th>
+              <th className="px-3 py-2">{tr("Modify")}</th>
+              <th className="px-3 py-2">{tr("Snapshot")}</th>
+              <th className="px-3 py-2">{tr("Backup")}</th>
+              <th className="px-3 py-2">{tr("Delete")}</th>
               <th className="px-3 py-2">Admin</th>
             </tr>
           </thead>
@@ -354,7 +357,7 @@ function AclTab({ userId }: { userId: number }) {
                     <div className="font-medium text-text-200">{resource.displayName}</div>
                     <div className="text-xs text-text-500 uppercase">{resource.resourceType}</div>
                   </td>
-                  <td className="px-3 py-3 text-text-400">{resource.ownerUsername ?? "Unassigned"}</td>
+                  <td className="px-3 py-3 text-text-400">{resource.ownerUsername ?? tr("Unassigned")}</td>
                   <td className="px-3 py-3">{checkbox("canView")}</td>
                   <td className="px-3 py-3">{checkbox("canConsole")}</td>
                   <td className="px-3 py-3">{checkbox("canPower")}</td>
@@ -368,14 +371,14 @@ function AclTab({ userId }: { userId: number }) {
               );
             })}
           </tbody>
-        </table>
+        </DataTable>
       </div>
 
       <div className="flex items-center gap-3">
         <button onClick={() => update.mutate()} disabled={update.isPending} className="btn-primary">
-          {update.isPending ? "Saving..." : "Save ACL"}
+          {update.isPending ? tr("Saving...") : tr("Save ACL")}
         </button>
-        {saved && <span className="text-green-400 text-sm">Saved!</span>}
+        {saved && <span className="text-green-400 text-sm">{tr("Saved!")}</span>}
       </div>
     </div>
   );
@@ -401,7 +404,7 @@ export default function UserDetail() {
   }
 
   if (error || !user) {
-    return <div className="card p-6 text-red-400">User not found</div>;
+    return <div className="card p-6 text-red-400">{tr("User not found")}</div>;
   }
 
   return (
@@ -415,12 +418,12 @@ export default function UserDetail() {
         <div>
           <h1 className="text-xl font-bold text-text-100">{user.username}</h1>
           <p className="text-sm text-text-500">
-            {user.role} {user.suspended && "· Suspended"}
+            {user.role} {user.suspended && tr("· Suspended")}
           </p>
         </div>
       </div>
 
-      <Tabs tabs={TABS} active={tab} onChange={setTab} />
+      <Tabs tabs={TABS.map((entry) => ({ ...entry, label: tr(entry.label) }))} active={tab} onChange={setTab} />
 
       <div>
         {tab === "profile" && <ProfileTab user={user} />}

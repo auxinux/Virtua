@@ -7,6 +7,8 @@ import { Modal, ConfirmModal } from "../../components/ui/Modal";
 import { ScopeNotice } from "../../components/ui/ScopeNotice";
 import { formatBytes } from "../../utils/formatBytes";
 import type { MountedFilesystem, PhysicalDisk, RaidArray, StoragePool } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { tr } from "../../i18nText";
 
 type RaidLevel = 0 | 1 | 5 | 10;
 
@@ -43,17 +45,17 @@ function DiskActionModal({ target, action, onClose, onDone }: {
   });
 
   return (
-    <Modal open={!!target} title={action === "format" ? `Format ${device}` : `Wipe ${device}`} onClose={onClose}>
+    <Modal open={!!target} title={action === "format" ? tr("Format {{device}}", { device }) : tr("Wipe {{device}}", { device })} onClose={onClose}>
       <div className="space-y-4">
         <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">
-          This erases everything on <span className="font-mono">{device}</span> ({formatBytes(target?.size ?? 0)}
-          {target?.fstype ? `, currently ${target.fstype}` : ", no filesystem detected"}). There is no undo.
+          {tr("This erases everything on")} <span className="font-mono">{device}</span> ({formatBytes(target?.size ?? 0)}
+          {target?.fstype ? `, currently ${target.fstype}` : tr(", no filesystem detected")}{tr("). There is no undo.")}
         </div>
         {action === "format" && (
           <>
             <div>
-              <label className="label">Filesystem *</label>
-              <div className="grid grid-cols-3 gap-2">
+              <label className="label">{tr("Filesystem *")}</label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {(["ext4", "xfs", "btrfs"] as const).map((fs) => (
                   <button key={fs} type="button" onClick={() => setFstype(fs)}
                     className={`px-3 py-2 rounded text-sm border transition-colors ${
@@ -65,20 +67,20 @@ function DiskActionModal({ target, action, onClose, onDone }: {
               </div>
             </div>
             <div>
-              <label className="label">Label (optional)</label>
+              <label className="label">{tr("Label (optional)")}</label>
               <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="hdd-storage" />
             </div>
           </>
         )}
         <div>
-          <label className="label">Type <span className="font-mono">{device}</span> to confirm</label>
+          <label className="label">Type <span className="font-mono">{device}</span> {tr("to confirm")}</label>
           <input className="input font-mono" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={device} />
         </div>
         {error && <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</div>}
         <div className="flex justify-end gap-2">
-          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
           <button className="btn-danger" disabled={typed !== device || run.isPending} onClick={() => { setError(""); run.mutate(); }}>
-            {run.isPending ? "Working…" : action === "format" ? "Format" : "Wipe"}
+            {run.isPending ? tr("Working…") : action === "format" ? "Format" : tr("Wipe")}
           </button>
         </div>
       </div>
@@ -128,15 +130,14 @@ function PartitionModal({ disk, onClose, onDone }: {
     || rows.some((row) => row.sizeGb.trim() !== "" && !(parseFloat(row.sizeGb) > 0));
 
   return (
-    <Modal open={!!disk} title={`Partition ${device}`} onClose={onClose}>
+    <Modal open={!!disk} title={tr("Partition {{device}}", { device })} onClose={onClose}>
       <div className="space-y-4">
         <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">
-          This writes a new partition table on <span className="font-mono">{device}</span> ({formatBytes(disk?.size ?? 0)}).
-          Every existing partition and all data on the disk are lost.
+          {tr("This writes a new partition table on")} <span className="font-mono">{device}</span> ({formatBytes(disk?.size ?? 0)}{tr("). Every existing partition and all data on the disk are lost.")}
         </div>
         <div>
-          <label className="label">Partition table *</label>
-          <div className="grid grid-cols-2 gap-2">
+          <label className="label">{tr("Partition table *")}</label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {([["gpt", "GPT (recommended)"], ["msdos", "MBR / msdos"]] as const).map(([value, text]) => (
               <button key={value} type="button" onClick={() => setTable(value)}
                 className={`px-3 py-2 rounded text-sm border transition-colors ${
@@ -154,31 +155,31 @@ function PartitionModal({ disk, onClose, onDone }: {
               <div key={row.id} className="flex items-center gap-2">
                 <span className="text-xs text-text-500 w-6">{index + 1}</span>
                 <input className="input flex-1" value={row.sizeGb} onChange={(e) => update(row.id, { sizeGb: e.target.value })}
-                  placeholder={index === rows.length - 1 ? "Size in GB — empty = remaining space" : "Size in GB"} />
+                  placeholder={index === rows.length - 1 ? tr("Size in GB — empty = remaining space") : tr("Size in GB")} />
                 <input className="input w-32" value={row.label} onChange={(e) => update(row.id, { label: e.target.value })} placeholder="label" />
                 <button className="btn-ghost text-xs" disabled={rows.length === 1}
-                  onClick={() => setRows((prev) => prev.filter((r) => r.id !== row.id))}>Remove</button>
+                  onClick={() => setRows((prev) => prev.filter((r) => r.id !== row.id))}>{tr("Remove")}</button>
               </div>
             ))}
           </div>
           <button className="btn-ghost text-xs mt-2"
             onClick={() => setRows((prev) => [...prev, { id: Math.max(0, ...prev.map((r) => r.id)) + 1, sizeGb: "", label: "" }])}>
-            + Add partition
+            {tr("+ Add partition")}
           </button>
           <p className="text-xs text-text-500 mt-1">
-            Leave the last size empty to use all remaining space. Partitions are aligned automatically.
+            {tr("Leave the last size empty to use all remaining space. Partitions are aligned automatically.")}
           </p>
         </div>
         <div>
-          <label className="label">Type <span className="font-mono">{device}</span> to confirm</label>
+          <label className="label">Type <span className="font-mono">{device}</span> {tr("to confirm")}</label>
           <input className="input font-mono" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={device} />
         </div>
         {error && <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</div>}
         <div className="flex justify-end gap-2">
-          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
           <button className="btn-danger" disabled={typed !== device || planInvalid || run.isPending}
             onClick={() => { setError(""); run.mutate(); }}>
-            {run.isPending ? "Partitioning…" : "Write partition table"}
+            {run.isPending ? tr("Partitioning…") : tr("Write partition table")}
           </button>
         </div>
       </div>
@@ -206,16 +207,16 @@ function DiskCard({ disk, onChanged }: { disk: PhysicalDisk; onChanged: () => vo
           <div className="text-xs text-text-500 mt-0.5">{disk.path}</div>
         </div>
         <span className={`text-xs font-medium ${stateColor}`}>
-          {disk.inRaid ? "RAID" : disk.inUse ? "Used" : "Free"}
+          {disk.inRaid ? "RAID" : disk.inUse ? tr("Used") : tr("Free")}
         </span>
       </div>
       <div className="space-y-1 text-sm">
         <div className="flex justify-between">
-          <span className="text-text-500">Size</span>
+          <span className="text-text-500">{tr("Size")}</span>
           <span className="font-mono text-text-200">{formatBytes(disk.size)}</span>
         </div>
         <div className="flex justify-between">
-          <span className="text-text-500">Model</span>
+          <span className="text-text-500">{tr("Model")}</span>
           <span className="text-text-300 truncate max-w-[60%]">{disk.model || "—"}</span>
         </div>
         <div className="flex justify-between">
@@ -250,31 +251,31 @@ function DiskCard({ disk, onChanged }: { disk: PhysicalDisk; onChanged: () => vo
         <button
           className="btn-ghost text-xs disabled:opacity-30 disabled:cursor-not-allowed"
           disabled={diskLocked}
-          title={diskLocked ? "Disk is mounted or part of a RAID array" : undefined}
+          title={diskLocked ? tr("Disk is mounted or part of a RAID array") : undefined}
           onClick={() => openAction("format", { path: disk.path, size: disk.size })}
         >
-          Format whole disk
+          {tr("Format whole disk")}
         </button>
         <button
           className="btn-ghost text-xs disabled:opacity-30 disabled:cursor-not-allowed"
           disabled={diskLocked}
-          title={diskLocked ? "Disk is mounted or part of a RAID array" : undefined}
+          title={diskLocked ? tr("Disk is mounted or part of a RAID array") : undefined}
           onClick={() => setPartitioning(true)}
         >
-          Partition
+          {tr("Partition")}
         </button>
         <button
           className="btn-ghost text-xs text-red-400 disabled:opacity-30 disabled:cursor-not-allowed"
           disabled={diskLocked}
-          title={diskLocked ? "Disk is mounted or part of a RAID array" : undefined}
+          title={diskLocked ? tr("Disk is mounted or part of a RAID array") : undefined}
           onClick={() => openAction("wipe", { path: disk.path, size: disk.size })}
         >
-          Wipe
+          {tr("Wipe")}
         </button>
       </div>
       {diskLocked && (
         <p className="text-xs text-text-500 mt-1">
-          {disk.inRaid ? `Member of ${disk.inRaid}` : "In use — unmount it first"}
+          {disk.inRaid ? `Member of ${disk.inRaid}` : tr("In use — unmount it first")}
         </p>
       )}
 
@@ -306,23 +307,23 @@ function RaidCard({ array, onDelete }: { array: RaidArray; onDelete: () => void 
       </div>
       <div className="space-y-1 text-sm mb-3">
         <div className="flex justify-between">
-          <span className="text-text-500">Size</span>
+          <span className="text-text-500">{tr("Size")}</span>
           <span className="font-mono text-text-200">{formatBytes(array.size)}</span>
         </div>
         <div className="flex justify-between">
-          <span className="text-text-500">Members</span>
+          <span className="text-text-500">{tr("Members")}</span>
           <span className="text-text-300">{array.members?.length ?? 0} drives</span>
         </div>
         <div className="flex justify-between">
-          <span className="text-text-500">Usage</span>
+          <span className="text-text-500">{tr("Usage")}</span>
           <span className={array.inUse ? "text-yellow-400" : "text-text-300"}>
-            {array.inUse ? "Mounted/System" : "Free"}
+            {array.inUse ? tr("Mounted/System") : tr("Free")}
           </span>
         </div>
         {array.rebuildPercent !== undefined && (
           <div>
             <div className="flex justify-between mb-1">
-              <span className="text-text-500">Rebuild</span>
+              <span className="text-text-500">{tr("Rebuild")}</span>
               <span className="text-yellow-400">{array.rebuildPercent.toFixed(1)}%</span>
             </div>
             <div className="w-full bg-surface-600 rounded-full h-1.5">
@@ -335,7 +336,7 @@ function RaidCard({ array, onDelete }: { array: RaidArray; onDelete: () => void 
         )}
       </div>
       <div className="pt-2 border-t border-surface-600">
-        <div className="text-xs text-text-500 mb-1">Member Drives</div>
+        <div className="text-xs text-text-500 mb-1">{tr("Member Drives")}</div>
         <div className="space-y-0.5">
           {array.members?.map((m) => (
             <div key={m.device} className="flex justify-between text-xs">
@@ -347,7 +348,7 @@ function RaidCard({ array, onDelete }: { array: RaidArray; onDelete: () => void 
       </div>
       {!!array.mountpoints?.length && (
         <div className="mt-3 pt-2 border-t border-surface-600">
-          <div className="text-xs text-text-500 mb-1">Mounted On</div>
+          <div className="text-xs text-text-500 mb-1">{tr("Mounted On")}</div>
           <div className="space-y-0.5">
             {array.mountpoints.map((mountpoint) => (
               <div key={mountpoint} className="text-xs font-mono text-yellow-400">{mountpoint}</div>
@@ -360,7 +361,7 @@ function RaidCard({ array, onDelete }: { array: RaidArray; onDelete: () => void 
         disabled={array.inUse}
         className="mt-3 text-xs text-red-400 hover:text-red-300 transition-colors disabled:cursor-not-allowed disabled:opacity-40"
       >
-        {array.inUse ? "Cannot delete mounted array" : "Delete array"}
+        {array.inUse ? tr("Cannot delete mounted array") : tr("Delete array")}
       </button>
     </div>
   );
@@ -396,7 +397,7 @@ function CreateRaidModal({ open, disks, onClose, onCreated }: {
     <Modal open={open} title={t("modal.createRaidArray")} onClose={onClose}>
       <div className="space-y-4">
         <div>
-          <label className="label">RAID Level</label>
+          <label className="label">{tr("RAID Level")}</label>
           <div className="flex gap-2">
             {([0, 1, 5, 10] as RaidLevel[]).map((l) => (
               <button
@@ -414,24 +415,24 @@ function CreateRaidModal({ open, disks, onClose, onCreated }: {
             ))}
           </div>
           <p className="text-xs text-text-500 mt-1">
-            {level === 0 && "Striping — fastest, no redundancy. Min 2 drives."}
-            {level === 1 && "Mirroring — 50% storage, 1 drive fault tolerance. Min 2 drives."}
-            {level === 5 && "Striping + parity — 1 drive fault tolerance. Min 3 drives."}
-            {level === 10 && "Striping + mirroring — 50% storage, best performance. Min 4 drives."}
+            {level === 0 && tr("Striping — fastest, no redundancy. Min 2 drives.")}
+            {level === 1 && tr("Mirroring — 50% storage, 1 drive fault tolerance. Min 2 drives.")}
+            {level === 5 && tr("Striping + parity — 1 drive fault tolerance. Min 3 drives.")}
+            {level === 10 && tr("Striping + mirroring — 50% storage, best performance. Min 4 drives.")}
           </p>
         </div>
 
         <div>
-          <label className="label">Name (optional)</label>
+          <label className="label">{tr("Name (optional)")}</label>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="md-storage" />
         </div>
 
         <div>
           <label className="label">
-            Select Drives (min {minDisks[level]}, selected: {selected.length})
+            {tr("Select Drives (min")} {minDisks[level]}{tr(", selected:")} {selected.length})
           </label>
           {availableDisks.length === 0 ? (
-            <p className="text-sm text-yellow-400">No free drives available</p>
+            <p className="text-sm text-yellow-400">{tr("No free drives available")}</p>
           ) : (
             <div className="space-y-1 max-h-40 overflow-y-auto">
               {availableDisks.map((d) => (
@@ -458,9 +459,9 @@ function CreateRaidModal({ open, disks, onClose, onCreated }: {
             disabled={selected.length < minDisks[level] || create.isPending}
             className="btn-primary"
           >
-            {create.isPending ? "Creating..." : "Create RAID"}
+            {create.isPending ? tr("Creating...") : tr("Create RAID")}
           </button>
-          <button onClick={onClose} className="btn">Cancel</button>
+          <button onClick={onClose} className="btn">{tr("Cancel")}</button>
         </div>
       </div>
     </Modal>
@@ -487,13 +488,13 @@ function PoolCard({ pool }: { pool: StoragePool }) {
             ? "bg-green-900/20 text-green-400 border-green-800"
             : "bg-surface-700 text-text-400 border-surface-500"
         }`}>
-          {pool.enabled ? "Active" : "Disabled"}
+          {pool.enabled ? tr("Active") : tr("Disabled")}
         </span>
       </div>
 
       <div className="space-y-2">
         <div className="flex justify-between text-sm">
-          <span className="text-text-500">Used</span>
+          <span className="text-text-500">{tr("Used")}</span>
           <span className="font-mono text-text-200">
             {formatBytes(pool.usedBytes)} / {formatBytes(pool.totalBytes)}
           </span>
@@ -524,19 +525,19 @@ function MountCard({ mount }: { mount: MountedFilesystem }) {
           <div className="mt-0.5 text-xs text-text-500">{mount.source}</div>
         </div>
         <span className={`text-xs font-medium ${mount.isRoot ? "text-accent-blue" : "text-text-400"}`}>
-          {mount.isRoot ? "System Root" : mount.fstype}
+          {mount.isRoot ? tr("System Root") : mount.fstype}
         </span>
       </div>
       <div className="space-y-2">
         <div className="flex justify-between text-sm">
-          <span className="text-text-500">Used</span>
+          <span className="text-text-500">{tr("Used")}</span>
           <span className="font-mono text-text-200">{formatBytes(mount.usedBytes)} / {formatBytes(mount.totalBytes)}</span>
         </div>
         <div className="w-full bg-surface-700 rounded-full h-1.5">
           <div className={`${barColor} h-1.5 rounded-full`} style={{ width: `${usedPercent}%` }} />
         </div>
         <div className="flex justify-between text-xs text-text-500">
-          <span>Free {formatBytes(mount.freeBytes)}</span>
+          <span>{tr("Free")} {formatBytes(mount.freeBytes)}</span>
           <span>{usedPercent.toFixed(1)}%</span>
         </div>
       </div>
@@ -624,15 +625,15 @@ function CreatePoolModal({ open, onClose, onCreated }: {
     <Modal open={open} title={t("modal.createStoragePool")} onClose={onClose}>
       <div className="space-y-4">
         <div>
-          <label className="label">Pool Name *</label>
+          <label className="label">{tr("Pool Name *")}</label>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="vm-storage" />
         </div>
         <div>
-          <label className="label">Pool Type *</label>
-          <div className="grid grid-cols-4 gap-2">
+          <label className="label">{tr("Pool Type *")}</label>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {[
-              { value: "directory", label: "Directory" },
-              { value: "disk", label: "Disk" },
+              { value: "directory", label: tr("Directory") },
+              { value: "disk", label: tr("Disk") },
               { value: "nfs", label: "NFS" },
               { value: "cifs", label: "SMB / CIFS" },
             ].map((entry) => (
@@ -652,36 +653,36 @@ function CreatePoolModal({ open, onClose, onCreated }: {
           </div>
         </div>
         <div>
-          <label className="label">{type === "directory" ? "Directory Path *" : "Mount Point *"}</label>
+          <label className="label">{type === "directory" ? tr("Directory Path *") : tr("Mount Point *")}</label>
           <input className="input font-mono" value={path} onChange={(e) => setPath(e.target.value)}
             placeholder={type === "disk" ? `/mnt/${name || "pool"}` : "/var/lib/auxinux/pools/vm-storage"} />
           <p className="text-xs text-text-500 mt-1">
             {type === "directory"
-              ? "Directory will be created if it doesn't exist"
+              ? tr("Directory will be created if it doesn't exist")
               : type === "disk"
-                ? "Where Virtua mounts the disk. Give a directory such as /mnt/… — never the device node itself (/dev/sda1)."
-                : "Local mount point used by Virtua for this remote share"}
+                ? tr("Where Virtua mounts the disk. Give a directory such as /mnt/… — never the device node itself (/dev/sda1).")
+                : tr("Local mount point used by Virtua for this remote share")}
           </p>
         </div>
         {type === "disk" && (
           <div className="space-y-3">
             <div>
-              <label className="label">Disk / Partition *</label>
-              <select className="input font-mono" value={diskDevice} onChange={(e) => setDiskDevice(e.target.value)}>
-                <option value="">{blockDevices.length ? "Select a device…" : "No unmounted device available"}</option>
+              <label className="label">{tr("Disk / Partition *")}</label>
+              <Select className="input font-mono" value={diskDevice} onChange={(e) => setDiskDevice(e.target.value)}>
+                <option value="">{blockDevices.length ? tr("Select a device…") : tr("No unmounted device available")}</option>
                 {blockDevices.map((device) => (
                   <option key={device.path} value={device.path}>
-                    {device.path} — {formatBytes(device.size)}{device.fstype ? ` · ${device.fstype}` : " · unformatted"}{device.label ? ` · ${device.label}` : ""}
+                    {device.path} — {formatBytes(device.size)}{device.fstype ? ` · ${device.fstype}` : tr("· unformatted")}{device.label ? ` · ${device.label}` : ""}
                   </option>
                 ))}
-              </select>
+              </Select>
               <p className="text-xs text-text-500 mt-1">
-                Only devices that are not currently mounted are listed.
+                {tr("Only devices that are not currently mounted are listed.")}
               </p>
             </div>
             <div>
-              <label className="label">Filesystem *</label>
-              <div className="grid grid-cols-3 gap-2">
+              <label className="label">{tr("Filesystem *")}</label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {(["ext4", "xfs", "btrfs"] as const).map((fs) => (
                   <button key={fs} type="button" onClick={() => setDiskFstype(fs)}
                     className={`px-3 py-2 rounded text-sm border transition-colors ${
@@ -693,12 +694,12 @@ function CreatePoolModal({ open, onClose, onCreated }: {
               </div>
               {selectedDevice && !selectedDevice.fstype && (
                 <p className="text-xs text-accent-amber mt-1">
-                  This device has no filesystem yet. Format it first from the disk list — creating the pool only mounts an existing filesystem, it does not erase anything.
+                  {tr("This device has no filesystem yet. Format it first from the disk list — creating the pool only mounts an existing filesystem, it does not erase anything.")}
                 </p>
               )}
               {selectedDevice && selectedDevice.fstype && selectedDevice.fstype !== diskFstype && (
                 <p className="text-xs text-accent-amber mt-1">
-                  The device already holds {selectedDevice.fstype}. Select that filesystem, or the mount will fail.
+                  {tr("The device already holds")} {selectedDevice.fstype}{tr(". Select that filesystem, or the mount will fail.")}
                 </p>
               )}
             </div>
@@ -706,7 +707,7 @@ function CreatePoolModal({ open, onClose, onCreated }: {
         )}
         {(type === "nfs" || type === "cifs") && (
           <div>
-            <label className="label">Remote Source *</label>
+            <label className="label">{tr("Remote Source *")}</label>
             <input
               className="input font-mono"
               value={mountSource}
@@ -714,29 +715,29 @@ function CreatePoolModal({ open, onClose, onCreated }: {
               placeholder={type === "nfs" ? "192.168.1.10:/volume1/virtua" : "//192.168.1.10/virtua"}
             />
             <p className="text-xs text-text-500 mt-1">
-              {type === "nfs" ? "Example: server:/export/path" : "Example: //server/share"}
+              {type === "nfs" ? tr("Example: server:/export/path") : tr("Example: //server/share")}
             </p>
           </div>
         )}
         {type === "cifs" && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
-              <label className="label">Username</label>
+              <label className="label">{tr("Username")}</label>
               <input className="input" value={smbUsername} onChange={(e) => setSmbUsername(e.target.value)} placeholder="virtua" />
             </div>
             <div>
-              <label className="label">Password</label>
+              <label className="label">{tr("Password")}</label>
               <input type="password" className="input" value={smbPassword} onChange={(e) => setSmbPassword(e.target.value)} placeholder="••••••••" />
             </div>
             <div className="md:col-span-2">
-              <label className="label">Domain / Workgroup (optional)</label>
+              <label className="label">{tr("Domain / Workgroup (optional)")}</label>
               <input className="input" value={smbDomain} onChange={(e) => setSmbDomain(e.target.value)} placeholder="WORKGROUP" />
             </div>
           </div>
         )}
         {type !== "directory" && (
           <div>
-            <label className="label">Mount Options</label>
+            <label className="label">{tr("Mount Options")}</label>
             <input
               className="input font-mono"
               value={mountOptions}
@@ -744,12 +745,12 @@ function CreatePoolModal({ open, onClose, onCreated }: {
               placeholder={type === "nfs" ? "defaults,_netdev" : "guest,iocharset=utf8,vers=3.0,_netdev"}
             />
             <p className="text-xs text-text-500 mt-1">
-              {type === "cifs" ? "Leave empty to use sane defaults. If username is set, Virtua creates a credentials file automatically." : "Leave empty to use sane defaults"}
+              {type === "cifs" ? tr("Leave empty to use sane defaults. If username is set, Virtua creates a credentials file automatically.") : tr("Leave empty to use sane defaults")}
             </p>
           </div>
         )}
         <div>
-          <label className="label">Content Types</label>
+          <label className="label">{tr("Content Types")}</label>
           <div className="flex gap-2 flex-wrap">
             {["vm", "iso", "backup", "template", "disk"].map((c) => (
               <button
@@ -777,9 +778,9 @@ function CreatePoolModal({ open, onClose, onCreated }: {
               || create.isPending}
             className="btn-primary"
           >
-            {create.isPending ? "Creating..." : "Create Pool"}
+            {create.isPending ? tr("Creating...") : tr("Create Pool")}
           </button>
-          <button onClick={onClose} className="btn">Cancel</button>
+          <button onClick={onClose} className="btn">{tr("Cancel")}</button>
         </div>
       </div>
     </Modal>
@@ -828,18 +829,18 @@ export default function StorageDashboard() {
 
   return (
     <div className="space-y-8">
-      <h1 className="text-xl font-bold text-text-100">Storage</h1>
+      <h1 className="text-xl font-bold text-text-100">{tr("Storage")}</h1>
       <ScopeNotice title={t("scope.localNodeTitle")} tone="warning">
         {t("scope.storageNodeDesc")}
       </ScopeNotice>
 
       {/* Physical Disks */}
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">Physical Disks ({disks.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("Physical Disks (")}{disks.length})</h2>
         </div>
         {disks.length === 0 ? (
-          <div className="card p-6 text-center text-text-400 text-sm">No disks detected</div>
+          <div className="card p-6 text-center text-text-400 text-sm">{tr("No disks detected")}</div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {disks.map((d) => <DiskCard key={d.path} disk={d} onChanged={() => { void refetchDisks(); }} />)}
@@ -849,15 +850,15 @@ export default function StorageDashboard() {
 
       {/* RAID Arrays */}
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">RAID Arrays ({raids.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("RAID Arrays (")}{raids.length})</h2>
           <button onClick={() => setCreateRaidOpen(true)} className="btn-primary text-sm">
-            + Create RAID
+            {tr("+ Create RAID")}
           </button>
         </div>
         {raids.length === 0 ? (
           <div className="card p-6 text-center text-text-400 text-sm">
-            No RAID arrays. Create one to combine disks.
+            {tr("No RAID arrays. Create one to combine disks.")}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -869,11 +870,11 @@ export default function StorageDashboard() {
       </section>
 
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">Mounted Filesystems ({mounts.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("Mounted Filesystems (")}{mounts.length})</h2>
         </div>
         {mounts.length === 0 ? (
-          <div className="card p-6 text-center text-text-400 text-sm">No mounted filesystems detected</div>
+          <div className="card p-6 text-center text-text-400 text-sm">{tr("No mounted filesystems detected")}</div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {mounts.map((mount) => <MountCard key={`${mount.mountpoint}-${mount.source}`} mount={mount} />)}
@@ -883,18 +884,18 @@ export default function StorageDashboard() {
 
       {/* Storage Pools */}
       <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-text-300">Storage Pools ({pools.length})</h2>
+        <div className="flex items-center justify-between mb-3 flex-wrap sm:flex-nowrap gap-3">
+          <h2 className="text-sm font-semibold text-text-300">{tr("Storage Pools (")}{pools.length})</h2>
           <div className="flex gap-2">
-            <Link to="/storage/isos" className="btn text-sm">ISO Manager</Link>
+            <Link to="/storage/isos" className="btn text-sm">{tr("ISO Manager")}</Link>
             <button onClick={() => setCreatePoolOpen(true)} className="btn-primary text-sm">
-              + Create Pool
+              {tr("+ Create Pool")}
             </button>
           </div>
         </div>
         {pools.length === 0 ? (
           <div className="card p-6 text-center text-text-400 text-sm">
-            No storage pools configured.
+            {tr("No storage pools configured.")}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -922,12 +923,14 @@ export default function StorageDashboard() {
       <ConfirmModal
         open={!!deleteRaidTarget}
         title={t("modal.deleteRaidArray")}
-        message={`Stop and remove RAID array "${deleteRaidTarget}"? Member drives will be released but data may be lost.`}
-        confirmLabel="Delete"
+        message={tr("Stop and remove RAID array \"{{name}}\"? Member drives will be released but data may be lost.", { name: deleteRaidTarget ?? "" })}
+        requireText={deleteRaidTarget ?? undefined}
+        confirmLabel={tr("Delete")}
         danger
         onConfirm={() => deleteRaidTarget && deleteRaid.mutate(deleteRaidTarget)}
         onCancel={() => setDeleteRaidTarget(null)}
         loading={deleteRaid.isPending}
+        errorMessage={deleteRaid.isError ? (deleteRaid.error as Error).message : undefined}
       />
     </div>
   );

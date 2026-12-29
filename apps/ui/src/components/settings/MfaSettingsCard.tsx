@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPut, apiPost } from "../../api/client";
+import { tr } from "../../i18nText";
 
 interface MfaSettings {
   sms: { enabled: boolean; twilio: { accountSid: string; fromNumber: string; hasAuthToken: boolean } };
@@ -97,7 +98,7 @@ export function MfaSettingsCard() {
           </div>
           <div className="sm:col-span-2">
             <label className="label">Auth Token {hasAuthToken && <span className="text-2xs text-emerald-400">({t("mfa.configured", "configuré")})</span>}</label>
-            <input className="input" type="password" value={authToken} onChange={(e) => setAuthToken(e.target.value)} placeholder={hasAuthToken ? "•••••••• (laisser vide pour garder)" : "Auth Token"} />
+            <input className="input" type="password" value={authToken} onChange={(e) => setAuthToken(e.target.value)} placeholder={hasAuthToken ? tr("•••••••• (leave empty to keep)") : "Auth Token"} />
           </div>
         </div>
         <div className="flex flex-wrap items-end gap-2">
@@ -132,7 +133,7 @@ export function MfaSettingsCard() {
           </div>
           <div>
             <label className="label">{t("mfa.smtpPass", "Mot de passe")} {hasPass && <span className="text-2xs text-emerald-400">({t("mfa.configured", "configuré")})</span>}</label>
-            <input className="input" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} placeholder={hasPass ? "•••••••• (laisser vide pour garder)" : ""} autoComplete="new-password" />
+            <input className="input" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} placeholder={hasPass ? tr("•••••••• (leave empty to keep)") : ""} autoComplete="new-password" />
           </div>
           <div className="sm:col-span-2">
             <label className="label">{t("mfa.smtpFrom", "Adresse expéditeur (From)")}</label>

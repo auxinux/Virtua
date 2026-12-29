@@ -3,6 +3,8 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPost, apiDelete } from "../api/client";
 import { Modal } from "./ui/Modal";
+import { confirmAction } from "./ui/confirmAction";
+import { tr } from "../i18nText";
 
 interface SnapshotEntry {
   name: string;
@@ -98,7 +100,7 @@ export function SnapshotModal({ open, onClose, type, name }: SnapshotModalProps)
                 <div key={s.name} className="flex items-center justify-between gap-3 rounded border border-surface-600 bg-surface-800/60 px-3 py-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="text-sm text-text-100 font-mono font-medium truncate">{s.name || "(sans nom)"}</span>
+                      <span className="text-sm text-text-100 font-mono font-medium truncate">{s.name || tr("(unnamed)")}</span>
                       {s.isCurrent && <span className="text-2xs px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">{t("snapshot.current", "actuel")}</span>}
                     </div>
                     <div className="text-2xs text-text-500 truncate">
@@ -119,7 +121,7 @@ export function SnapshotModal({ open, onClose, type, name }: SnapshotModalProps)
                         <button className="btn-secondary btn-sm" onClick={() => setConfirmRollback(s.name)} title={t("snapshot.rollback", "Revenir à ce snapshot")}>
                           {t("snapshot.rollback", "Rollback")}
                         </button>
-                        <button className="btn-ghost btn-sm text-red-400" disabled={remove.isPending} onClick={() => remove.mutate(s.name)} title={t("action.delete", "Supprimer")}>
+                        <button className="btn-ghost btn-sm text-red-400" disabled={remove.isPending} onClick={() => void confirmAction({ title: t("snapshot.delete"), message: t("msg.confirmDeleteNamed", { name: s.name }), confirmLabel: t("action.delete") }).then((ok) => ok && remove.mutate(s.name))} title={t("action.delete", "Supprimer")}>
                           ✕
                         </button>
                       </>

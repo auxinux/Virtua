@@ -410,8 +410,8 @@ export async function initializeI18n() {
       interpolation: { escapeValue: false },
     });
 
-  await ensureLanguageLoaded("EN").catch(() => undefined);
-  await ensureLanguageLoaded("FR").catch(() => undefined);
+  // English is the fallback of every other language: both in one round trip.
+  await Promise.all([DEFAULT_LANGUAGE, savedLanguage].map((code) => ensureLanguageLoaded(code).catch(() => undefined)));
 
   if (savedLanguage !== DEFAULT_LANGUAGE) {
     await changeAppLanguage(savedLanguage).catch(() => {

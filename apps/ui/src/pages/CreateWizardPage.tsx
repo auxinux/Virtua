@@ -56,7 +56,7 @@ export default function CreateWizardPage() {
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
         <div>
           <h1 className="text-xl font-bold text-text-100">{t("wizard.new")}</h1>
           <p className="text-sm text-text-500 mt-0.5">{t("wizard.subtitle")}</p>

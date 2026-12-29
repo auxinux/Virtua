@@ -1,7 +1,14 @@
+/** Fired after every successful change: the task list refreshes at once. */
+export const MUTATION_EVENT = "virtua-mutation";
+
+/** Fired when the API answers 401: the session may be over (see main.tsx). */
+export const UNAUTHORIZED_EVENT = "virtua-unauthorized";
+
 let csrfToken: string | null = null;
 
 async function fetchCsrf() {
   const res = await fetch("/api/auth/csrf");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json() as { token: string };
   csrfToken = data.token;
 }
@@ -9,6 +16,7 @@ async function fetchCsrf() {
 export async function apiGet<T>(path: string): Promise<T> {
   const res = await fetch(path, { credentials: "include" });
   if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
     throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
   }
@@ -46,6 +54,7 @@ async function apiMutate<T>(method: "POST" | "PUT" | "DELETE", path: string, bod
       const err = await res.json().catch(() => ({ error: res.statusText })) as { error?: string; message?: string };
       throw new Error(err.message ?? err.error ?? `HTTP ${res.status}`);
     }
+    window.dispatchEvent(new Event(MUTATION_EVENT));
     return res.json() as Promise<T>;
   }
 }
@@ -67,7 +76,8 @@ export async function apiUpload<T>(
   formData: FormData,
   onProgress?: (progress: { percent: number; loadedBytes: number; totalBytes: number }) => void
 ): Promise<T> {
-  if (!csrfToken) await fetchCsrf();
+  // An upload cannot be replayed cheaply when the token turns out stale.
+  await fetchCsrf();
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const fileEntry = formData.get("file");
@@ -101,11 +111,15 @@ export async function apiUpload<T>(
           totalBytes: fallbackTotal,
         });
       }
+      // A proxy in front (413, 502) answers in HTML, not JSON.
+      let body: { error?: string; message?: string } | null = null;
+      try { body = JSON.parse(xhr.responseText || "{}"); } catch { /* not JSON */ }
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(JSON.parse(xhr.responseText) as T);
+        window.dispatchEvent(new Event(MUTATION_EVENT));
+        resolve(body as T);
       } else {
-        const err = JSON.parse(xhr.responseText || "{}") as { error?: string };
-        reject(new Error(err.error ?? `HTTP ${xhr.status}`));
+        if (xhr.status === 403 && /csrf/i.test(`${body?.error ?? ""} ${body?.message ?? ""}`)) csrfToken = null;
+        reject(new Error(body?.error ?? body?.message ?? `HTTP ${xhr.status}`));
       }
     };
     xhr.onerror = () => reject(new Error("Network error"));

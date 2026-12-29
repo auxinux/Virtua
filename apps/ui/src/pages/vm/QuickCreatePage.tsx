@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { apiGet, apiPost } from "../../api/client";
 import type { StoragePool } from "@auxinux/shared";
 import { BetaBadge } from "./DisposableActions";
+import { Select } from "../../components/ui/Select";
 
 type QuickOs = "windows11" | "debian13";
 
@@ -64,7 +65,7 @@ export default function QuickCreatePage() {
 
   return (
     <div className="space-y-6 max-w-2xl">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
         <div>
           <h1 className="text-xl font-bold text-text-100">⚡ {t("quickCreate.title", "Création rapide")}</h1>
           <p className="text-xs text-text-500 mt-1">
@@ -95,19 +96,19 @@ export default function QuickCreatePage() {
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={makeBase ? `base-${os}` : os === "windows11" ? "windows-11" : "debian-13"} />
           <p className="text-xs text-text-500 mt-1">{t("quickCreate.nameHelp", "Laissez vide pour un nom automatique. Sert aussi de nom d'hôte.")}</p>
         </div>
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="label">{t("storage.pool")}</label>
-            <select className="input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
+            <Select className="input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
               {vmPools.length === 0 && <option value="">—</option>}
               {vmPools.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           </div>
           <div>
             <label className="label">{t("vm.networkBridge")}</label>
-            <select className="input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
+            <Select className="input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
               {(bridges.data ?? [bridge]).map((b) => <option key={b} value={b}>{b}</option>)}
-            </select>
+            </Select>
           </div>
         </div>
         <label className="flex items-start gap-2 cursor-pointer">

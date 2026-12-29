@@ -5,6 +5,10 @@ import { apiDelete, apiGet, apiPost, apiPut } from "../../api/client";
 import { ConfirmModal, Modal } from "../ui/Modal";
 import { FirewallProtectionPanel } from "./FirewallProtectionPanel";
 import type { FirewallChangeResult, FirewallRule, FirewallStatus } from "@auxinux/shared";
+import { Select } from "../ui/Select";
+import { DataTable } from "../ui/DataTable";
+import { confirmAction } from "../ui/confirmAction";
+import { tr } from "../../i18nText";
 
 interface FirewallRulesPanelProps {
   title?: string;
@@ -90,9 +94,9 @@ export function FirewallRulesPanel({
     if (!result?.changeId) return;
     try {
       await apiPost("/api/firewall/confirm", { changeId: result.changeId });
-      setNotice({ tone: "ok", text: "Firewall change applied and confirmed." });
+      setNotice({ tone: "ok", text: tr("Firewall change applied and confirmed.") });
     } catch (err) {
-      setNotice({ tone: "error", text: `Firewall change not confirmed: ${(err as Error).message}. It will be reverted automatically.` });
+      setNotice({ tone: "error", text: tr("Firewall change not confirmed: {{error}}. It will be reverted automatically.", { error: (err as Error).message }) });
     }
   };
 
@@ -149,7 +153,7 @@ export function FirewallRulesPanel({
   const syncFirewall = useMutation({
     mutationFn: () => apiPost("/api/firewall/sync", {}),
     onSuccess: () => {
-      setNotice({ tone: "ok", text: "Configuration re-applied to the kernel." });
+      setNotice({ tone: "ok", text: tr("Configuration re-applied to the kernel.") });
       refresh();
     },
     onError: (err: Error) => setNotice({ tone: "error", text: err.message }),
@@ -193,36 +197,37 @@ export function FirewallRulesPanel({
               <h3 className="text-sm font-semibold text-text-200">{title}</h3>
               <div className="mt-2 flex flex-wrap gap-2">
                 <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${status.enforced ? "bg-green-500/15 text-green-400" : "bg-red-500/15 text-red-400"}`}>
-                  {status.enforced ? "Enforced — default deny (IPv4 + IPv6)" : "Not enforced — host ports are not filtered by Virtua"}
+                  {status.enforced ? tr("Enforced — default deny (IPv4 + IPv6)") : tr("Not enforced — host ports are not filtered by Virtua")}
                 </span>
                 <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${status.inSync ? "bg-green-500/15 text-green-400" : "bg-amber-500/15 text-amber-400"}`}>
-                  {status.inSync ? "Kernel matches configuration" : "Kernel differs from configuration"}
+                  {status.inSync ? tr("Kernel matches configuration") : tr("Kernel differs from configuration")}
                 </span>
               </div>
               <div className="mt-3 space-y-1 text-sm text-text-400">
-                <div>Backend: <span className="font-mono text-text-200">{status.backend} (table inet auxinux_virtua)</span></div>
+                <div>{tr("Backend:")} <span className="font-mono text-text-200">{status.backend} (table inet auxinux_virtua)</span></div>
                 <div>
-                  Always allowed:{" "}
+                  {tr("Always allowed:")}{" "}
                   <span className="font-mono text-text-200">
                     {status.protectedPorts.map((p) => `${p.port}/${p.protocol} (${p.label})`).join(", ")}
                   </span>
                 </div>
-                <div>Blocked packets since last load: <span className="font-mono text-text-200">{status.defaultDenyPackets}</span></div>
-                <div>Rules: <span className="font-mono text-text-200">{status.rulesCount}</span></div>
-                {status.lastAppliedAt && <div>Last applied: <span className="font-mono text-text-200">{status.lastAppliedAt}</span></div>}
+                <div>{tr("Blocked packets since last load:")} <span className="font-mono text-text-200">{status.defaultDenyPackets}</span></div>
+                <div>{tr("Rules:")} <span className="font-mono text-text-200">{status.rulesCount}</span></div>
+                {status.lastAppliedAt && <div>{tr("Last applied:")} <span className="font-mono text-text-200">{status.lastAppliedAt}</span></div>}
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
               <button onClick={() => updateFirewall.mutate({ enabled: !status.enabled, protectSsh: status.protectSsh })} disabled={updateFirewall.isPending} className={status.enabled ? "btn-danger" : "btn-primary"}>
-                {status.enabled ? "Disable Firewall" : "Enable Firewall"}
+                {status.enabled ? tr("Disable Firewall") : tr("Enable Firewall")}
               </button>
               <button
-                onClick={() => {
+                onClick={async () => {
                   const ports = (status.sshPorts?.length ? status.sshPorts : [status.sshPort]).join(", ");
-                  if (status.protectSsh && status.enabled && !window.confirm(
-                    `Close SSH (${ports}) to the Internet?\n\nOn a remote server (datacenter, no screen) this web page then becomes your only way in. ` +
-                    "Trusted interfaces (VPN…) keep SSH access. You will have to confirm the change from this page, otherwise it is reverted automatically.",
-                  )) return;
+                  if (status.protectSsh && status.enabled && !await confirmAction({
+                    title: t("firewall.closeSshTitle", { ports }),
+                    message: t("firewall.closeSshWarning"),
+                    confirmLabel: t("firewall.closeSsh"),
+                  })) return;
                   updateFirewall.mutate({ enabled: status.enabled, protectSsh: !status.protectSsh });
                 }}
                 disabled={updateFirewall.isPending}
@@ -230,11 +235,11 @@ export function FirewallRulesPanel({
               >
                 {(() => {
                   const ports = (status.sshPorts?.length ? status.sshPorts : [status.sshPort]).join(", ");
-                  return status.protectSsh ? `Close SSH Port (${ports})` : `Open SSH Port (${ports})`;
+                  return status.protectSsh ? tr("Close SSH Port ({{ports}})", { ports }) : tr("Open SSH Port ({{ports}})", { ports });
                 })()}
               </button>
               <button onClick={() => syncFirewall.mutate()} disabled={syncFirewall.isPending} className="btn-secondary">
-                {syncFirewall.isPending ? "Syncing..." : "Resync"}
+                {syncFirewall.isPending ? tr("Syncing...") : tr("Resync")}
               </button>
             </div>
           </div>
@@ -246,12 +251,12 @@ export function FirewallRulesPanel({
           )}
           {status.lastRollback && (
             <div className="rounded border border-amber-800 bg-amber-900/20 px-3 py-2 text-xs text-amber-400">
-              Last unconfirmed change was reverted automatically at {status.lastRollback.at} ({status.lastRollback.reason}).
+              {tr("Last unconfirmed change was reverted automatically at")} {status.lastRollback.at} ({status.lastRollback.reason}).
             </div>
           )}
 
           <div>
-            <label className="label">Trusted interfaces (all traffic from them reaches the host — e.g. <span className="font-mono">wt0</span> for NetBird)</label>
+            <label className="label">{tr("Trusted interfaces (all traffic from them reaches the host — e.g.")} <span className="font-mono">wt0</span> {tr("for NetBird)")}</label>
             <div className="flex gap-2">
               <input
                 className="input font-mono"
@@ -268,20 +273,20 @@ export function FirewallRulesPanel({
                   trustedInterfaces: (trustedDraft ?? "").split(/[\s,]+/).map((v) => v.trim()).filter(Boolean),
                 })}
               >
-                Save
+                {tr("Save")}
               </button>
             </div>
             <p className="mt-1 text-xs text-text-500">
-              Guest bridges ({status.guestBridges.join(", ")}) only get DHCP/DNS from the host. VM/LXC/Docker traffic routed through the host (FORWARD) is not affected by these host rules.
+              {tr("Guest bridges (")}{status.guestBridges.join(", ")}{tr(") only get DHCP/DNS from the host. VM/LXC/Docker traffic routed through the host (FORWARD) is not affected by these host rules.")}
             </p>
           </div>
 
           <details className="text-sm">
-            <summary className="cursor-pointer text-text-300">Effective kernel rules ({status.effectiveInputRules.length})</summary>
+            <summary className="cursor-pointer text-text-300">{tr("Effective kernel rules (")}{status.effectiveInputRules.length})</summary>
             {status.effectiveInputRules.length === 0 ? (
-              <p className="mt-2 text-xs text-text-500">No Virtua default-deny table is loaded.</p>
+              <p className="mt-2 text-xs text-text-500">{tr("No Virtua default-deny table is loaded.")}</p>
             ) : (
-              <table className="mt-2 w-full text-xs">
+              <DataTable className="mt-2 w-full text-xs">
                 <tbody>
                   {status.effectiveInputRules.map((r, i) => (
                     <tr key={`${r.comment}-${i}`} className="border-b border-surface-700">
@@ -291,23 +296,23 @@ export function FirewallRulesPanel({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </DataTable>
             )}
           </details>
 
           {status.thirdPartyInputRules.length > 0 && (
             <details className="text-sm" open={!status.enforced && status.thirdPartyInputRules.some((r) => r.opens)}>
               <summary className="cursor-pointer text-text-300">
-                Rules from other software in INPUT ({status.thirdPartyInputRules.length}) — policy IPv4 {status.inputPolicy.ipv4 ?? "?"}, IPv6 {status.inputPolicy.ipv6 ?? "?"}
+                {tr("Rules from other software in INPUT (")}{status.thirdPartyInputRules.length}{tr(") — policy IPv4")} {status.inputPolicy.ipv4 ?? "?"}, IPv6 {status.inputPolicy.ipv6 ?? "?"}
               </summary>
               <ul className="mt-2 space-y-1 text-xs">
                 {status.thirdPartyInputRules.map((r, i) => (
                   <li key={`${r.rule}-${i}`} className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-text-300">[{r.family}] {r.rule}</span>
                     {r.opens && (status.enforced
-                      ? <span className="rounded bg-green-500/15 px-1.5 text-green-400">blocked by Virtua default deny</span>
-                      : <span className="rounded bg-red-500/15 px-1.5 text-red-400">EXPOSED</span>)}
-                    {r.legacyInstaller && <span className="rounded bg-amber-500/15 px-1.5 text-amber-400">left by an old Virtua installer</span>}
+                      ? <span className="rounded bg-green-500/15 px-1.5 text-green-400">{tr("blocked by Virtua default deny")}</span>
+                      : <span className="rounded bg-red-500/15 px-1.5 text-red-400">{tr("EXPOSED")}</span>)}
+                    {r.legacyInstaller && <span className="rounded bg-amber-500/15 px-1.5 text-amber-400">{tr("left by an old Virtua installer")}</span>}
                   </li>
                 ))}
               </ul>
@@ -316,15 +321,13 @@ export function FirewallRulesPanel({
 
           {status.migrationLog && (
             <details className="text-sm">
-              <summary className="cursor-pointer text-text-300">0.8.16 security migration log</summary>
+              <summary className="cursor-pointer text-text-300">{tr("0.8.16 security migration log")}</summary>
               <pre className="mt-2 whitespace-pre-wrap text-xs text-text-400">{status.migrationLog}</pre>
             </details>
           )}
 
           <p className="text-xs text-text-500">
-            Every change is applied atomically and must be confirmed by this page; if the confirmation does not arrive (for example
-            because the change cut your access), it is reverted automatically after about 45 seconds. SSH and the web UI ports can never
-            be removed by a rule.
+            {tr("Every change is applied atomically and must be confirmed by this page; if the confirmation does not arrive (for example because the change cut your access), it is reverted automatically after about 45 seconds. SSH and the web UI ports can never be removed by a rule.")}
           </p>
         </div>
       )}
@@ -344,22 +347,22 @@ export function FirewallRulesPanel({
           }}
           className="btn-primary text-sm"
         >
-          + Add Rule
+          {tr("+ Add Rule")}
         </button>
       </div>
 
       {rules.length === 0 ? (
-        <div className="card p-6 text-center text-text-400 text-sm">No firewall rules configured</div>
+        <div className="card p-6 text-center text-text-400 text-sm">{tr("No firewall rules configured")}</div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Status</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Status")}</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Type</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Port</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Target</th>
-                <th className="px-4 py-2 text-left text-text-400 font-medium">Linked To</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Target")}</th>
+                <th className="px-4 py-2 text-left text-text-400 font-medium">{tr("Linked To")}</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Source</th>
                 <th className="px-4 py-2 text-left text-text-400 font-medium">Description</th>
                 <th className="px-4 py-2 text-right text-text-400 font-medium">Actions</th>
@@ -375,28 +378,28 @@ export function FirewallRulesPanel({
                           : rule.appliedState === "missing" ? "bg-red-500/15 text-red-400"
                             : "bg-amber-500/15 text-amber-400"
                     }`}>
-                      {rule.sourceKind === "auto" ? "Auto" : "Manual"} · {!rule.enabled ? "Disabled"
-                        : rule.appliedState === "applied" ? "Applied"
-                          : rule.appliedState === "missing" ? "NOT applied"
-                            : "Firewall off"}
+                      {rule.sourceKind === "auto" ? "Auto" : tr("Manual")} · {!rule.enabled ? tr("Disabled")
+                        : rule.appliedState === "applied" ? tr("Applied")
+                          : rule.appliedState === "missing" ? tr("NOT applied")
+                            : tr("Firewall off")}
                     </span>
                   </td>
                   <td className="px-4 py-2 text-text-200 uppercase">{rule.type}</td>
                   <td className="px-4 py-2 font-mono text-text-200">{rule.hostPort}/{rule.protocol}</td>
                   <td className="px-4 py-2 font-mono text-text-300">
-                    {rule.type === "forward" ? `${rule.targetIp}:${rule.targetPort}` : "Host"}
+                    {rule.type === "forward" ? `${rule.targetIp}:${rule.targetPort}` : tr("Host")}
                   </td>
                   <td className="px-4 py-2 text-text-300">
                     {rule.linkedResourceType && rule.linkedResourceName ? `${rule.linkedResourceType}:${rule.linkedResourceName}` : "—"}
                   </td>
-                  <td className="px-4 py-2 font-mono text-text-300">{rule.sourceCidr || "any (IPv4 + IPv6)"}</td>
+                  <td className="px-4 py-2 font-mono text-text-300">{rule.sourceCidr || tr("any (IPv4 + IPv6)")}</td>
                   <td className="px-4 py-2 text-text-400">{rule.description || rule.relation || "—"}</td>
                   <td className="px-4 py-2">
                     <div className="flex justify-end gap-2">
                       {rule.sourceKind === "manual" && (
                         <>
-                          <button onClick={() => { setEditing(rule); setModalOpen(true); }} className="btn-secondary btn-sm">Edit</button>
-                          <button onClick={() => setDeleteTarget(rule)} className="btn-danger btn-sm">Delete</button>
+                          <button onClick={() => { setEditing(rule); setModalOpen(true); }} className="btn-secondary btn-sm">{tr("Edit")}</button>
+                          <button onClick={() => setDeleteTarget(rule)} className="btn-danger btn-sm">{tr("Delete")}</button>
                         </>
                       )}
                     </div>
@@ -404,60 +407,60 @@ export function FirewallRulesPanel({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
       <Modal
         open={modalOpen}
-        title={editing ? "Edit Firewall Rule" : "Add Firewall Rule"}
+        title={editing ? tr("Edit Firewall Rule") : tr("Add Firewall Rule")}
         onClose={() => { setModalOpen(false); setEditing(null); }}
         footer={
           <>
-            <button onClick={() => { setModalOpen(false); setEditing(null); }} className="btn-secondary">Cancel</button>
+            <button onClick={() => { setModalOpen(false); setEditing(null); }} className="btn-secondary">{tr("Cancel")}</button>
             <button onClick={() => saveRule.mutate()} disabled={saveRule.isPending || !form.hostPort} className="btn-primary">
-              {saveRule.isPending ? "Saving..." : "Save"}
+              {saveRule.isPending ? tr("Saving...") : tr("Save")}
             </button>
           </>
         }
       >
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="label">Rule Type</label>
-              <select className="select" value={form.type} onChange={(e) => setForm((current) => ({ ...current, type: e.target.value as "allow" | "forward" }))}>
-                <option value="allow">Allow host port</option>
-                <option value="forward">Forward to guest</option>
-              </select>
+              <label className="label">{tr("Rule Type")}</label>
+              <Select className="select" value={form.type} onChange={(e) => setForm((current) => ({ ...current, type: e.target.value as "allow" | "forward" }))}>
+                <option value="allow">{tr("Allow host port")}</option>
+                <option value="forward">{tr("Forward to guest")}</option>
+              </Select>
             </div>
             <div>
-              <label className="label">Protocol</label>
-              <select className="select" value={form.protocol} onChange={(e) => setForm((current) => ({ ...current, protocol: e.target.value as "tcp" | "udp" }))}>
+              <label className="label">{tr("Protocol")}</label>
+              <Select className="select" value={form.protocol} onChange={(e) => setForm((current) => ({ ...current, protocol: e.target.value as "tcp" | "udp" }))}>
                 <option value="tcp">TCP</option>
                 <option value="udp">UDP</option>
-              </select>
+              </Select>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="label">Host Port</label>
+              <label className="label">{tr("Host Port")}</label>
               <input className="input font-mono" value={form.hostPort} onChange={(e) => setForm((current) => ({ ...current, hostPort: e.target.value }))} placeholder="8080" />
             </div>
             <div>
-              <label className="label">Allowed Source (optional)</label>
-              <input className="input font-mono" value={form.sourceCidr} onChange={(e) => setForm((current) => ({ ...current, sourceCidr: e.target.value }))} placeholder="any, 192.168.1.0/24 or 2001:db8::/32" />
+              <label className="label">{tr("Allowed Source (optional)")}</label>
+              <input className="input font-mono" value={form.sourceCidr} onChange={(e) => setForm((current) => ({ ...current, sourceCidr: e.target.value }))} placeholder={tr("any, 192.168.1.0/24 or 2001:db8::/32")} />
             </div>
           </div>
 
           {form.type === "forward" && (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="label">Target IP</label>
+                <label className="label">{tr("Target IP")}</label>
                 <input className="input font-mono" value={form.targetIp} onChange={(e) => setForm((current) => ({ ...current, targetIp: e.target.value }))} placeholder="192.168.122.10" />
               </div>
               <div>
-                <label className="label">Target Port</label>
+                <label className="label">{tr("Target Port")}</label>
                 <input className="input font-mono" value={form.targetPort} onChange={(e) => setForm((current) => ({ ...current, targetPort: e.target.value }))} placeholder="80" />
               </div>
             </div>
@@ -465,19 +468,19 @@ export function FirewallRulesPanel({
 
           <div>
             <label className="label">Description</label>
-            <input className="input" value={form.description} onChange={(e) => setForm((current) => ({ ...current, description: e.target.value }))} placeholder="Public HTTPS for this VM" />
+            <input className="input" value={form.description} onChange={(e) => setForm((current) => ({ ...current, description: e.target.value }))} placeholder={tr("Public HTTPS for this VM")} />
           </div>
 
           {!linkedResourceName && (
             <div>
               <label className="label">Relation</label>
-              <input className="input" value={form.relation} onChange={(e) => setForm((current) => ({ ...current, relation: e.target.value }))} placeholder="Host app / VM / service name" />
+              <input className="input" value={form.relation} onChange={(e) => setForm((current) => ({ ...current, relation: e.target.value }))} placeholder={tr("Host app / VM / service name")} />
             </div>
           )}
 
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" className="w-4 h-4 accent-accent-blue" checked={form.enabled} onChange={(e) => setForm((current) => ({ ...current, enabled: e.target.checked }))} />
-            <span className="text-sm text-text-300">Rule enabled</span>
+            <span className="text-sm text-text-300">{tr("Rule enabled")}</span>
           </label>
 
           {error && <div className="rounded border border-red-800 bg-red-900/30 px-3 py-2 text-sm text-red-400">{error}</div>}
@@ -489,10 +492,11 @@ export function FirewallRulesPanel({
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteRule.mutate(deleteTarget.id)}
         title={t("modal.deleteFirewallRule")}
-        message={`Delete firewall rule on port ${deleteTarget?.hostPort}/${deleteTarget?.protocol}?`}
-        confirmLabel="Delete"
+        message={tr("Delete firewall rule on port {{port}}/{{protocol}}?", { port: deleteTarget?.hostPort, protocol: deleteTarget?.protocol })}
+        confirmLabel={tr("Delete")}
         dangerous
         loading={deleteRule.isPending}
+        errorMessage={deleteRule.isError ? (deleteRule.error as Error).message : undefined}
       />
     </div>
   );

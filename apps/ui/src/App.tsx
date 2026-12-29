@@ -1,37 +1,11 @@
 import React, { Suspense, lazy } from "react";
-import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
-import { Sidebar } from "./components/Layout/Sidebar";
-import { TopBar } from "./components/Layout/TopBar";
-import { TaskDrawer } from "./components/Layout/TaskDrawer";
-import { AppContextMenu } from "./components/ui/AppContextMenu";
+import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
+import { ProtectedLayout } from "./components/Layout/AppShell";
+import { LoadingSpinner } from "./components/ui/LoadingSpinner";
 import { useAuth } from "./utils/useAuth";
 import { initializeTheme } from "./utils/theme";
 import { AccessDenied } from "./components/auth/AccessDenied";
-
-class RouteErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; message?: string }> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false, message: undefined };
-  }
-
-  static getDerivedStateFromError(error: unknown) {
-    return {
-      hasError: true,
-      message: error instanceof Error ? error.message : "Unexpected interface error",
-    };
-  }
-
-  componentDidCatch(error: unknown) {
-    console.error("Route render failed", error);
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return <AccessDenied title="Page failed to render" message={this.state.message ?? "Unexpected interface error"} />;
-    }
-    return this.props.children;
-  }
-}
+import { tr } from "./i18nText";
 
 // Lazy-loaded pages
 const Login = lazy(() => import("./pages/Login"));
@@ -70,52 +44,6 @@ const CrashesPage = lazy(() => import("./pages/CrashesPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const AboutPage = lazy(() => import("./pages/AboutPage"));
 const ChangePassword = lazy(() => import("./pages/ChangePassword"));
-
-function LoadingSpinner() {
-  return (
-    <div className="flex items-center justify-center h-full">
-      <div className="w-6 h-6 border-2 border-accent-blue border-t-transparent rounded-full animate-spin" />
-    </div>
-  );
-}
-
-function ProtectedLayout({ children }: { children: React.ReactNode }) {
-  const { user, isLoading } = useAuth();
-  const location = useLocation();
-
-  if (isLoading) return <LoadingSpinner />;
-  if (!user) return <Navigate to="/login" replace />;
-  if (user.mustChangePassword) return <Navigate to="/change-password" replace />;
-
-  const params = new URLSearchParams(location.search);
-  const detachedConsole = location.pathname.startsWith("/vms/") && (params.get("detached") === "serial" || params.get("detached") === "vnc" || params.get("detached") === "spice");
-
-  if (detachedConsole) {
-    return (
-      <div className="h-full bg-surface-800">
-        <Suspense fallback={<LoadingSpinner />}>
-          <RouteErrorBoundary>{children}</RouteErrorBoundary>
-        </Suspense>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex flex-col h-full">
-      <TopBar />
-      <div className="flex flex-1 overflow-hidden">
-        <Sidebar />
-        <main className="flex-1 overflow-y-auto bg-surface-800 p-4">
-          <Suspense fallback={<LoadingSpinner />}>
-            <RouteErrorBoundary>{children}</RouteErrorBoundary>
-          </Suspense>
-        </main>
-      </div>
-      <TaskDrawer />
-      <AppContextMenu />
-    </div>
-  );
-}
 
 function HomeRedirect() {
   const { capabilities, isLoading } = useAuth();
@@ -162,7 +90,7 @@ function ResourceRoute({
         : capabilities.resources.docker.some((entry) => entry.id === resourceName || entry.id.startsWith(resourceName) || resourceName.startsWith(entry.id));
 
   if (!allowed) {
-    return <AccessDenied message="You do not have the required rights to access this resource." />;
+    return <AccessDenied message={tr("You do not have the required rights to access this resource.")} />;
   }
   return <>{children}</>;
 }
@@ -178,56 +106,58 @@ export default function App() {
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/change-password" element={<ChangePassword />} />
-          <Route path="/access-denied" element={<ProtectedLayout><AccessDenied /></ProtectedLayout>} />
+          <Route element={<ProtectedLayout />}>
+          <Route path="/access-denied" element={<AccessDenied />} />
 
-          <Route path="/" element={<ProtectedLayout><HomeRedirect /></ProtectedLayout>} />
-          <Route path="/nodes/:name" element={<ProtectedLayout><SectionRoute section="host"><NodeOverviewPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/nodes/:name/settings" element={<ProtectedLayout><SectionRoute section="settings"><SettingsPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/host" element={<ProtectedLayout><SectionRoute section="host"><HostOverview /></SectionRoute></ProtectedLayout>} />
-          <Route path="/dashboard" element={<ProtectedLayout><SectionRoute section="dashboard"><Dashboard /></SectionRoute></ProtectedLayout>} />
-          <Route path="/console" element={<ProtectedLayout><ConsolePage /></ProtectedLayout>} />
-          <Route path="/account" element={<ProtectedLayout><DesktopDevicesPage /></ProtectedLayout>} />
-          <Route path="/about" element={<ProtectedLayout><AboutPage /></ProtectedLayout>} />
+          <Route path="/" element={<HomeRedirect />} />
+          <Route path="/nodes/:name" element={<SectionRoute section="host"><NodeOverviewPage /></SectionRoute>} />
+          <Route path="/nodes/:name/settings" element={<SectionRoute section="settings"><SettingsPage /></SectionRoute>} />
+          <Route path="/host" element={<SectionRoute section="host"><HostOverview /></SectionRoute>} />
+          <Route path="/dashboard" element={<SectionRoute section="dashboard"><Dashboard /></SectionRoute>} />
+          <Route path="/console" element={<ConsolePage />} />
+          <Route path="/account" element={<DesktopDevicesPage />} />
+          <Route path="/about" element={<AboutPage />} />
           {/* Legacy path kept so old links/bookmarks still resolve. */}
           <Route path="/desktop" element={<Navigate to="/account" replace />} />
-          <Route path="/health" element={<ProtectedLayout><SectionRoute section="health"><HealthPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/host/shell" element={<ProtectedLayout><SectionRoute section="hostShell"><HostShell /></SectionRoute></ProtectedLayout>} />
-          <Route path="/create" element={<ProtectedLayout><SectionRoute section="createWizard"><CreateWizardPage /></SectionRoute></ProtectedLayout>} />
+          <Route path="/health" element={<SectionRoute section="health"><HealthPage /></SectionRoute>} />
+          <Route path="/host/shell" element={<SectionRoute section="hostShell"><HostShell /></SectionRoute>} />
+          <Route path="/create" element={<SectionRoute section="createWizard"><CreateWizardPage /></SectionRoute>} />
 
-          <Route path="/vms" element={<ProtectedLayout><SectionRoute section="vms"><VmList /></SectionRoute></ProtectedLayout>} />
-          <Route path="/vms/create" element={<ProtectedLayout><SectionRoute section="vmCreate"><VmCreate /></SectionRoute></ProtectedLayout>} />
-          <Route path="/vms/quick-create" element={<ProtectedLayout><SectionRoute section="vmCreate"><QuickCreatePage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/vms/disposable" element={<ProtectedLayout><SectionRoute section="vms"><DisposablePage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/vms/:name" element={<ProtectedLayout><ResourceRoute resourceType="vm" paramName="name"><VmDetail /></ResourceRoute></ProtectedLayout>} />
+          <Route path="/vms" element={<SectionRoute section="vms"><VmList /></SectionRoute>} />
+          <Route path="/vms/create" element={<SectionRoute section="vmCreate"><VmCreate /></SectionRoute>} />
+          <Route path="/vms/quick-create" element={<SectionRoute section="vmCreate"><QuickCreatePage /></SectionRoute>} />
+          <Route path="/vms/disposable" element={<SectionRoute section="vms"><DisposablePage /></SectionRoute>} />
+          <Route path="/vms/:name" element={<ResourceRoute resourceType="vm" paramName="name"><VmDetail /></ResourceRoute>} />
 
-          <Route path="/lxc" element={<ProtectedLayout><SectionRoute section="lxc"><LxcList /></SectionRoute></ProtectedLayout>} />
-          <Route path="/lxc/create" element={<ProtectedLayout><SectionRoute section="lxcCreate"><LxcCreate /></SectionRoute></ProtectedLayout>} />
-          <Route path="/lxc/:name" element={<ProtectedLayout><ResourceRoute resourceType="lxc" paramName="name"><LxcDetail /></ResourceRoute></ProtectedLayout>} />
+          <Route path="/lxc" element={<SectionRoute section="lxc"><LxcList /></SectionRoute>} />
+          <Route path="/lxc/create" element={<SectionRoute section="lxcCreate"><LxcCreate /></SectionRoute>} />
+          <Route path="/lxc/:name" element={<ResourceRoute resourceType="lxc" paramName="name"><LxcDetail /></ResourceRoute>} />
 
-          <Route path="/docker" element={<ProtectedLayout><SectionRoute section="docker"><DockerList /></SectionRoute></ProtectedLayout>} />
-          <Route path="/docker/create" element={<ProtectedLayout><SectionRoute section="dockerCreate"><DockerCreate /></SectionRoute></ProtectedLayout>} />
-          <Route path="/docker/compose" element={<ProtectedLayout><SectionRoute section="docker"><DockerCompose /></SectionRoute></ProtectedLayout>} />
-          <Route path="/docker/volumes" element={<ProtectedLayout><SectionRoute section="docker"><DockerVolumes /></SectionRoute></ProtectedLayout>} />
-          <Route path="/docker/:id" element={<ProtectedLayout><ResourceRoute resourceType="docker" paramName="id"><DockerDetail /></ResourceRoute></ProtectedLayout>} />
+          <Route path="/docker" element={<SectionRoute section="docker"><DockerList /></SectionRoute>} />
+          <Route path="/docker/create" element={<SectionRoute section="dockerCreate"><DockerCreate /></SectionRoute>} />
+          <Route path="/docker/compose" element={<SectionRoute section="docker"><DockerCompose /></SectionRoute>} />
+          <Route path="/docker/volumes" element={<SectionRoute section="docker"><DockerVolumes /></SectionRoute>} />
+          <Route path="/docker/:id" element={<ResourceRoute resourceType="docker" paramName="id"><DockerDetail /></ResourceRoute>} />
 
-          <Route path="/storage" element={<ProtectedLayout><SectionRoute section="storageOverview"><StorageDashboard /></SectionRoute></ProtectedLayout>} />
-          <Route path="/storage/pools/:name" element={<ProtectedLayout><SectionRoute section="storageOverview"><PoolDetail /></SectionRoute></ProtectedLayout>} />
-          <Route path="/nodes/:nodeName/storage/pools/:name" element={<ProtectedLayout><SectionRoute section="storageOverview"><PoolDetail /></SectionRoute></ProtectedLayout>} />
-          <Route path="/storage/isos" element={<ProtectedLayout><SectionRoute section="isoLibrary"><IsoManager /></SectionRoute></ProtectedLayout>} />
-          <Route path="/templates" element={<ProtectedLayout><TemplatesPage /></ProtectedLayout>} />
-          <Route path="/storage/backups" element={<ProtectedLayout><SectionRoute section="backups"><BackupsPage /></SectionRoute></ProtectedLayout>} />
+          <Route path="/storage" element={<SectionRoute section="storageOverview"><StorageDashboard /></SectionRoute>} />
+          <Route path="/storage/pools/:name" element={<SectionRoute section="storageOverview"><PoolDetail /></SectionRoute>} />
+          <Route path="/nodes/:nodeName/storage/pools/:name" element={<SectionRoute section="storageOverview"><PoolDetail /></SectionRoute>} />
+          <Route path="/storage/isos" element={<SectionRoute section="isoLibrary"><IsoManager /></SectionRoute>} />
+          <Route path="/templates" element={<TemplatesPage />} />
+          <Route path="/storage/backups" element={<SectionRoute section="backups"><BackupsPage /></SectionRoute>} />
 
-          <Route path="/network" element={<ProtectedLayout><SectionRoute section="network"><NetworkPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/network/firewall" element={<ProtectedLayout><SectionRoute section="firewall"><FirewallPage /></SectionRoute></ProtectedLayout>} />
+          <Route path="/network" element={<SectionRoute section="network"><NetworkPage /></SectionRoute>} />
+          <Route path="/network/firewall" element={<SectionRoute section="firewall"><FirewallPage /></SectionRoute>} />
 
-          <Route path="/users" element={<ProtectedLayout><SectionRoute section="users"><UserList /></SectionRoute></ProtectedLayout>} />
-          <Route path="/users/:id" element={<ProtectedLayout><SectionRoute section="users"><UserDetail /></SectionRoute></ProtectedLayout>} />
+          <Route path="/users" element={<SectionRoute section="users"><UserList /></SectionRoute>} />
+          <Route path="/users/:id" element={<SectionRoute section="users"><UserDetail /></SectionRoute>} />
 
-          <Route path="/audit" element={<ProtectedLayout><SectionRoute section="audit"><AuditPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/crashes" element={<ProtectedLayout><SectionRoute section="crashes"><CrashesPage /></SectionRoute></ProtectedLayout>} />
-          <Route path="/settings" element={<ProtectedLayout><SectionRoute section="settings"><SettingsPage /></SectionRoute></ProtectedLayout>} />
+          <Route path="/audit" element={<SectionRoute section="audit"><AuditPage /></SectionRoute>} />
+          <Route path="/crashes" element={<SectionRoute section="crashes"><CrashesPage /></SectionRoute>} />
+          <Route path="/settings" element={<SectionRoute section="settings"><SettingsPage /></SectionRoute>} />
 
-          <Route path="*" element={<ProtectedLayout><HomeRedirect /></ProtectedLayout>} />
+          <Route path="*" element={<HomeRedirect />} />
+          </Route>
         </Routes>
       </Suspense>
     </BrowserRouter>

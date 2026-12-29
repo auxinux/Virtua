@@ -5,6 +5,8 @@ import { AlertTriangle, RotateCcw, XCircle, Ban, ChevronDown, ChevronRight } fro
 import { apiGet, apiDelete, apiPut } from "../api/client";
 import type { GuestCrashEvent } from "@auxinux/shared";
 import { useAuth } from "../utils/useAuth";
+import { DataTable } from "./ui/DataTable";
+import { confirmAction } from "./ui/confirmAction";
 
 /**
  * Journal des pannes — utilisé à deux endroits :
@@ -68,7 +70,7 @@ export function CrashLog({ resource, limit = 100 }: CrashLogProps) {
         <span className="text-sm text-text-500">{total} {t("crash.eventsCount")}</span>
         {isAdmin && total > 0 && (
           <button
-            onClick={() => { if (confirm(t("crash.confirmClear"))) clear.mutate(); }}
+            onClick={() => void confirmAction({ title: t("logs.clear"), message: t("crash.confirmClear"), confirmLabel: t("logs.clear") }).then((ok) => ok && clear.mutate())}
             disabled={clear.isPending}
             className="btn text-xs disabled:opacity-40"
           >
@@ -83,7 +85,7 @@ export function CrashLog({ resource, limit = 100 }: CrashLogProps) {
         </div>
       ) : (
         <div className="card overflow-hidden">
-          <table className="w-full text-sm">
+          <DataTable className="w-full text-sm">
             <thead>
               <tr className="border-b border-surface-600">
                 <th className="px-4 py-3 text-left text-text-400 font-medium">{t("crash.colTime")}</th>
@@ -151,7 +153,7 @@ export function CrashLog({ resource, limit = 100 }: CrashLogProps) {
                 </tr>
               )}
             </tbody>
-          </table>
+          </DataTable>
 
           {totalPages > 1 && (
             <div className="flex items-center justify-between px-4 py-3 border-t border-surface-600">

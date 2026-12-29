@@ -139,10 +139,10 @@ export function AppContextMenu() {
     if (!(await writeClipboard(text))) notify(t("ctx.clipboardBlocked"));
   }, [notify, t]);
 
-  /** Running state and display name from the sidebar's cached lists. */
+  /** Running state and display name from the shared machine lists. */
   const describe = useCallback((ref: ResourceRef) => {
     const key = ref.type === "vm" ? "vms" : ref.type;
-    const list = qc.getQueryData<Array<{ name: string; id?: string; state?: string; displayName?: string }>>(["sidebar", key]) ?? [];
+    const list = qc.getQueryData<Array<{ name: string; id?: string; state?: string; displayName?: string }>>([key, "list"]) ?? [];
     const entry = list.find((item) => item.name === ref.name || (item.id && (item.id === ref.name || item.id.startsWith(ref.name))));
     return {
       label: entry?.displayName || entry?.name || ref.name,

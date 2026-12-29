@@ -4,6 +4,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiGet, apiPost } from "../../api/client";
 import type { DockerImage, DockerNetwork, StoragePool } from "@auxinux/shared";
+import { Select } from "../../components/ui/Select";
+import { tr } from "../../i18nText";
 
 interface PortMapping {
   hostPort: number;
@@ -236,7 +238,7 @@ export default function DockerCreate() {
               className="input font-mono"
               value={form.image}
               onChange={(e) => set("image", e.target.value)}
-              placeholder="nginx:latest or ubuntu:22.04"
+              placeholder={tr("nginx:latest or ubuntu:22.04")}
               required
             />
             <p className="text-xs text-text-500 mt-1">
@@ -276,24 +278,24 @@ export default function DockerCreate() {
         <div className="card p-5 space-y-4">
           <h2 className="text-sm font-semibold text-text-300 border-b border-surface-500 pb-2">{t("common.details")}</h2>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("docker.containerName")}</label>
               <input
                 className="input"
                 value={form.name}
                 onChange={(e) => set("name", e.target.value)}
-                placeholder="Required (e.g. web-nginx)"
+                placeholder={tr("Required (e.g. web-nginx)")}
               />
             </div>
             <div>
               <label className="label">{t("docker.restartPolicy")}</label>
-              <select className="input" value={form.restartPolicy} onChange={(e) => set("restartPolicy", e.target.value)}>
+              <Select className="input" value={form.restartPolicy} onChange={(e) => set("restartPolicy", e.target.value)}>
                 <option value="no">{t("docker.restartNo")}</option>
                 <option value="always">{t("docker.restartAlways")}</option>
                 <option value="unless-stopped">{t("docker.restartUnlessStopped")}</option>
                 <option value="on-failure">{t("docker.restartOnFailure")}</option>
-              </select>
+              </Select>
             </div>
           </div>
 
@@ -303,7 +305,7 @@ export default function DockerCreate() {
               className="input font-mono"
               value={form.command}
               onChange={(e) => set("command", e.target.value)}
-              placeholder="e.g. /bin/bash -c 'echo hello'"
+              placeholder={tr("e.g. /bin/bash -c 'echo hello'")}
             />
           </div>
 
@@ -324,7 +326,7 @@ export default function DockerCreate() {
 
           <div>
             <label className="label">{t("docker.network")}</label>
-            <select
+            <Select
               className="input font-mono"
               value={form.network ?? ""}
               onChange={(e) => set("network", e.target.value)}
@@ -335,11 +337,11 @@ export default function DockerCreate() {
                   {network.name} ({network.driver}{network.subnet ? ` · ${network.subnet}` : ""})
                 </option>
               ))}
-            </select>
+            </Select>
             <p className="text-xs text-text-500 mt-1">{t("docker.networkHelp")}</p>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("docker.staticIp")}</label>
               <input
@@ -362,7 +364,7 @@ export default function DockerCreate() {
         </div>
 
         <div className="card p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
             <h2 className="text-sm font-semibold text-text-300">{t("docker.portMappings")}</h2>
             <button type="button" onClick={addPort} className="text-xs btn">+ {t("docker.addPort")}</button>
           </div>
@@ -370,16 +372,16 @@ export default function DockerCreate() {
             <div key={i} className="flex gap-2 items-center">
               <input type="number" className="input w-24 text-sm" value={p.hostPort}
                 onChange={(e) => updatePort(i, { hostPort: parseInt(e.target.value, 10) })}
-                placeholder="Host" />
+                placeholder={tr("Host")} />
               <span className="text-text-500">:</span>
               <input type="number" className="input w-24 text-sm" value={p.containerPort}
                 onChange={(e) => updatePort(i, { containerPort: parseInt(e.target.value, 10) })}
-                placeholder="Container" />
-              <select className="input w-20 text-sm" value={p.protocol}
+                placeholder={tr("Container")} />
+              <Select className="input w-20 text-sm" value={p.protocol}
                 onChange={(e) => updatePort(i, { protocol: e.target.value as "tcp" | "udp" })}>
                 <option value="tcp">TCP</option>
                 <option value="udp">UDP</option>
-              </select>
+              </Select>
               <button type="button" onClick={() => removePort(i)} className="text-red-400 hover:text-red-300 ml-1">✕</button>
             </div>
           ))}
@@ -389,14 +391,14 @@ export default function DockerCreate() {
         </div>
 
         <div className="card p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
             <h2 className="text-sm font-semibold text-text-300">{t("docker.volumeMounts")}</h2>
             <button type="button" onClick={addVolume} className="text-xs btn">+ {t("docker.addVolume")}</button>
           </div>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">{t("storage.pool")}</label>
-              <select
+              <Select
                 className="input"
                 value={form.storagePool ?? ""}
                 onChange={(e) => set("storagePool", e.target.value)}
@@ -405,7 +407,7 @@ export default function DockerCreate() {
                 {containerPools.map((pool) => (
                   <option key={pool.name} value={pool.name}>{pool.name}</option>
                 ))}
-              </select>
+              </Select>
             </div>
           </div>
           {form.volumes.map((v, i) => (
@@ -426,7 +428,7 @@ export default function DockerCreate() {
         </div>
 
         <div className="card p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap sm:flex-nowrap gap-3">
             <h2 className="text-sm font-semibold text-text-300">{t("docker.environmentVariables")}</h2>
             <button type="button" onClick={addEnv} className="text-xs btn">+ {t("docker.addVariable")}</button>
           </div>
@@ -434,7 +436,7 @@ export default function DockerCreate() {
             <div key={i} className="flex gap-2 items-center">
               <input className="input text-sm font-mono w-40" value={e.key}
                 onChange={(ev) => updateEnv(i, { key: ev.target.value })}
-                placeholder="KEY" />
+                placeholder={tr("KEY")} />
               <span className="text-text-500">=</span>
               <input className="input text-sm font-mono flex-1" value={e.value}
                 onChange={(ev) => updateEnv(i, { value: ev.target.value })}
