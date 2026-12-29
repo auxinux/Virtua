@@ -30,7 +30,8 @@ import {
   removeInitialAdminPasswordFile,
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
-import { callRunner, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
+import { mapLimit } from "./concurrency.js";
+import { callRunner, callRunnerFresh, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
 import { desktopVmCreateInput, registerDesktopApi, revokeDesktopDevicesOfUser, type DesktopResourceRow } from "./desktop.js";
 import { registerVirtuaOsApi } from "./virtuaos.js";
@@ -41,8 +42,10 @@ import {
   generateNumericCode, maskPhone, maskEmail, isLikelyPhone, isLikelyEmail, normalizePhone,
   sendSms, sendEmail, type TwilioConfig, type SmtpConfig,
 } from "./mfa.js";
+import { existingDiskViolation, libraryDeleteViolation, libraryWriteViolation, type LibraryFileRow } from "./library.js";
 import { checkQuota, checkPermission, checkStorageQuota, replyQuotaError, storageRemainingBytes } from "./quota.js";
 import {
+  isPathInside,
   curlResolveArg,
   dockerIdSqlMatch,
   dockerIdSqlParams,
@@ -2796,19 +2799,114 @@ function managedFileAbsolutePath(entry: { filename: string; type: ManagedFileTyp
   return baseDir ? path.join(baseDir, entry.filename) : undefined;
 }
 
-async function listAttachedVmDiskSources() {
-  const attached = new Set<string>();
-  const vms = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vms) {
-    const info = await callRunner<{ disks?: Array<{ source?: string; readonly?: boolean }> }>("qemu_info", { name: vm.name }).catch(() => null);
-    for (const disk of info?.disks ?? []) {
-      if (!disk.source || disk.readonly) continue;
+interface VmDiskSource { device?: string; source?: string; readonly?: boolean; deviceType?: string }
+
+/**
+ * Real path of every file used by a VM -> VM name. Deleting, overwriting or
+ * attaching a disk twice destroys data, so a runner failure is an error here,
+ * never "no disk attached". A VM deleted meanwhile is simply skipped.
+ */
+async function vmDiskSourceMap(options: { writableOnly?: boolean } = {}): Promise<Map<string, string>> {
+  const vms = await callRunnerFresh<Array<{ name: string }>>("qemu_vms");
+  const lists = await mapLimit(vms, 6, async (vm) => {
+    try {
+      return { name: vm.name, disks: (await callRunner<{ disks?: VmDiskSource[] }>("qemu_info", { name: vm.name }))?.disks ?? [] };
+    } catch (error) {
+      const still = await callRunnerFresh<Array<{ name: string }>>("qemu_vms");
+      if (still.some((entry) => entry.name === vm.name)) throw error;
+      return { name: vm.name, disks: [] as VmDiskSource[] };
+    }
+  });
+  const sources = new Map<string, string>();
+  for (const { name, disks } of lists) {
+    for (const disk of disks) {
+      if (!disk.source || (options.writableOnly && disk.readonly)) continue;
       const source = disk.source;
-      const resolved = await fs.promises.realpath(source).catch(() => source);
-      attached.add(resolved);
+      sources.set(await fs.promises.realpath(source).catch(() => source), name);
     }
   }
-  return attached;
+  return sources;
+}
+
+async function listAttachedVmDiskSources() {
+  return new Set((await vmDiskSourceMap({ writableOnly: true })).keys());
+}
+
+/** Library entry of this exact file (the same name may exist in several pools). */
+async function vmDiskLibraryRow(diskPath: string): Promise<LibraryFileRow | undefined> {
+  const filename = path.basename(diskPath);
+  const row = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ? AND type = 'vm_disk'").get(filename) as LibraryFileRow | undefined;
+  const dir = row && (row.storage_pool ? resolveManagedStoragePool(row.storage_pool)?.path : getManagedStorageDir("vm_disk"));
+  if (!row || !dir) return undefined;
+  const realDir = await fs.promises.realpath(dir).catch(() => dir);
+  return [dir, realDir].some((base) => path.join(base, filename) === diskPath) ? row : undefined;
+}
+
+/** 403 when a non-admin names a disk that is not theirs to attach. */
+async function assertExistingDiskUsable(actor: { userId: number; role: string }, rawPath: string) {
+  if (actor.role === "ADMIN") return;
+  const normalized = path.normalize(rawPath.trim());
+  const real = await fs.promises.realpath(normalized).catch(() => normalized);
+  const violation = existingDiskViolation(actor.userId, await vmDiskLibraryRow(real));
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 403 });
+}
+
+/** Writable disk files of a local VM (empty when it has none or cannot be read). */
+async function writableVmDisks(name: string): Promise<Array<{ device: string; source: string }>> {
+  const info = await callRunner<{ disks?: VmDiskSource[] }>("qemu_info", { name }).catch(() => null);
+  return (info?.disks ?? [])
+    .filter((disk) => disk.source && !disk.readonly && disk.deviceType !== "cdrom")
+    .map((disk) => ({ device: disk.device ?? "", source: disk.source! }));
+}
+
+/**
+ * A disk that leaves its machine but stays on the storage enters the library
+ * under the machine's owner: otherwise nobody but an administrator could attach
+ * it again. Returns the size of the file.
+ */
+async function registerReleasedVmDisk(source: string, ownerId: number): Promise<number> {
+  const real = await fs.promises.realpath(source).catch(() => source);
+  const stat = await fs.promises.stat(real).catch(() => null);
+  const filename = path.basename(real);
+  if (!stat?.isFile() || !isAllowedManagedFile(filename, "vm_disk")) return 0;
+  const dir = path.dirname(real);
+  let storagePool: string | null | undefined;
+  if (await fs.promises.realpath(getManagedStorageDir("vm_disk")).catch(() => "") === dir) storagePool = null;
+  for (const pool of db.prepare("SELECT name, path FROM storage_pools WHERE enabled = 1").all() as Array<{ name: string; path: string }>) {
+    if (storagePool !== undefined) break;
+    if (await fs.promises.realpath(pool.path).catch(() => pool.path) === dir) storagePool = pool.name;
+  }
+  if (storagePool === undefined) return 0;
+  const inserted = db.prepare("INSERT OR IGNORE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'vm_disk', ?, ?, 0, ?)")
+    .run(filename, filename, stat.size, ownerId, storagePool).changes;
+  return inserted ? stat.size : 0;
+}
+
+/** After a VM is deleted: register the disks that were kept, forget the entries of those that are gone. */
+async function settleDeletedVmDisks(disks: Array<{ source: string }>, ownerId: number) {
+  for (const { source } of disks) {
+    const gone = await fs.promises.stat(source).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+    if (!gone) await registerReleasedVmDisk(source, ownerId);
+    else if (await vmDiskLibraryRow(source)) db.prepare("DELETE FROM iso_files WHERE filename = ? AND type = 'vm_disk'").run(path.basename(source));
+  }
+}
+
+/** Throws when `destination` may not be written by this actor (see library.ts), or is a disk in use. */
+async function assertLibraryWritable(actor: { userId: number; admin: boolean }, filename: string, type: ManagedFileType, storagePool: string | undefined, destination: string) {
+  const row = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ?").get(filename) as LibraryFileRow | undefined;
+  const rowDir = row && (row.storage_pool ? resolveManagedStoragePool(row.storage_pool)?.path : getManagedStorageDir(row.type as ManagedFileType));
+  const exists = (file: string) => fs.promises.lstat(file).then(() => true, () => false);
+  const destinationExists = await exists(destination);
+  const violation = libraryWriteViolation({
+    ...actor, filename, type, storagePool: storagePool ?? null, row, destinationExists,
+    rowFileExists: rowDir ? await exists(path.join(rowDir, filename)) : false,
+  });
+  if (violation) throw Object.assign(new Error(violation), { statusCode: 409 });
+  if (destinationExists && isAllowedManagedFile(filename, "vm_disk")) {
+    const real = await fs.promises.realpath(destination).catch(() => destination);
+    const vm = await isManagedVmDiskAttached(real);
+    if (vm) throw Object.assign(new Error(`This file is used by VM ${vm}`), { statusCode: 409 });
+  }
 }
 
 async function repairVmIsoSourcesBeforeStart(name: string) {
@@ -4259,19 +4357,7 @@ async function ensureVmRdpFirewallRule(vmName: string, port: number, userId: num
 }
 
 async function isManagedVmDiskAttached(realDiskPath: string) {
-  const vms = await callRunner<Array<{ name: string }>>("qemu_vms").catch(() => []);
-  for (const vm of vms) {
-    const info = await callRunner<{ disks?: Array<{ source?: string }> }>("qemu_info", { name: vm.name }).catch(() => null);
-    const disks = info?.disks ?? [];
-    for (const disk of disks) {
-      if (!disk.source) continue;
-      const realSource = await fs.promises.realpath(disk.source).catch(() => disk.source);
-      if (realSource === realDiskPath) {
-        return vm.name;
-      }
-    }
-  }
-  return null;
+  return (await vmDiskSourceMap()).get(realDiskPath) ?? null;
 }
 
 interface StoragePoolContentItem {
@@ -4292,7 +4378,7 @@ async function getQemuBackingReference(filePath: string) {
   const ext = path.extname(filePath).toLowerCase();
   if (![".qcow2", ".img"].includes(ext)) return null;
   try {
-    const { stdout } = await execFileAsync("qemu-img", ["info", "--output=json", filePath]);
+    const { stdout } = await execFileAsync("qemu-img", ["info", "-U", "--output=json", filePath], { timeout: 20_000 });
     const parsed = JSON.parse(stdout) as {
       "backing-filename"?: string;
       "full-backing-filename"?: string;
@@ -4862,7 +4948,24 @@ async function downloadUrlToFileWithProgress(
   });
 }
 
-async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string, maxBytes?: number) {
+/**
+ * Move a finished transfer over its final name. The checks run again: a large
+ * transfer lasts long enough for the name, the quota or the disk's use to have
+ * changed since it started.
+ */
+async function publishLibraryFile(actor: { userId: number; admin: boolean }, temporary: string, destination: string, filename: string, type: ManagedFileType, storagePool: string | undefined) {
+  await assertLibraryWritable(actor, filename, type, storagePool, destination);
+  if (!actor.admin) {
+    const replaced = (db.prepare("SELECT size_bytes FROM iso_files WHERE filename = ? AND owner_id = ?").get(filename, actor.userId) as { size_bytes: number | null } | undefined)?.size_bytes ?? 0;
+    const { size } = await fs.promises.stat(temporary);
+    const quota = checkStorageQuota(db, actor.userId, "USER", Math.max(0, size - replaced));
+    if (!quota.ok) throw Object.assign(new Error(quota.reason), { statusCode: 403 });
+  }
+  await fs.promises.rename(temporary, destination);
+  await ensureLibvirtManagedFileAccess(destination, type);
+}
+
+async function saveManagedDownloadWithProgress(taskId: string, url: string, fileType: ManagedFileType, displayName?: string, storagePool?: string, maxBytes?: number, actor: { userId: number; admin: boolean } = { userId: 0, admin: true }) {
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(url);
@@ -4906,7 +5009,9 @@ async function saveManagedDownloadWithProgress(taskId: string, url: string, file
   }
   await fs.promises.mkdir(targetDir, { recursive: true });
   const destination = path.join(targetDir, filename);
-  const temporary = `${destination}.part`;
+  await assertLibraryWritable(actor, filename, fileType, storagePool, destination);
+  // Unique: two downloads of the same file must not write into each other.
+  const temporary = `${destination}.part-${randomUUID()}`;
 
   try {
     await withUrlDownloadSlot(taskId, async () => {
@@ -4915,8 +5020,7 @@ async function saveManagedDownloadWithProgress(taskId: string, url: string, file
       await downloadUrlToFileWithProgress(taskId, url, temporary, { pinned, maxBytes: fileType === "floppy" ? Math.min(maxBytes ?? Infinity, FLOPPY_MAX_BYTES) : maxBytes });
     });
     if (fileType === "floppy") await assertFloppyImageFile(temporary);
-    await fs.promises.rename(temporary, destination);
-    await ensureLibvirtManagedFileAccess(destination, fileType);
+    await publishLibraryFile(actor, temporary, destination, filename, fileType, storagePool);
   } catch (error) {
     await fs.promises.unlink(temporary).catch(() => {});
     throw error;
@@ -5848,7 +5952,7 @@ app.delete("/api/internal/storage/isos/:filename", async (req, reply) => {
   }
   const fullPath = path.join(managedDir, safeName);
   const realPath = await fs.promises.realpath(fullPath).catch(() => null);
-  if (!realPath || !realPath.startsWith(managedDir)) return reply.status(400).send({ error: "Invalid path" });
+  if (!realPath || !isPathInside(realPath, await fs.promises.realpath(managedDir).catch(() => managedDir))) return reply.status(400).send({ error: "Invalid path" });
   if (fileType === "vm_disk") {
     const attachedVm = await isManagedVmDiskAttached(realPath);
     if (attachedVm) return reply.status(409).send({ error: `Disk image is attached to VM ${attachedVm}` });
@@ -7584,6 +7688,7 @@ app.post("/api/vms", async (req, reply) => {
   }
   if (parsed.data.isoFile) assertManagedFileUsable(req, parsed.data.isoFile, "iso");
   if (parsed.data.floppyFile) assertManagedFileUsable(req, parsed.data.floppyFile, "floppy");
+  if (parsed.data.existingPath) await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, parsed.data.existingPath);
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "create", action: "vm.create", label: `Create VM ${parsed.data.name}`, resourceType: "vm", resourceName: parsed.data.name, message: "Creating virtual machine" });
@@ -7641,7 +7746,10 @@ app.delete("/api/vms/:name", async (req, reply) => {
     if (node && !node.isLocal) {
       await fetchRemoteNode(node, `/api/internal/vms/${encodeURIComponent(name)}?deleteDisks=${deleteDisks ? "true" : "false"}`, { method: "DELETE" });
     } else {
+      const disks = await writableVmDisks(name);
+      const ownerId = vmOwnerId(name) ?? req.session.userId!;
       await callRunner("qemu_delete", { name, deleteDisks });
+      await settleDeletedVmDisks(disks, ownerId);
     }
     db.prepare("DELETE FROM qemu_vms WHERE vm_name = ?").run(name);
     db.prepare("DELETE FROM snapshots WHERE resource_type = 'vm' AND resource_name = ?").run(name);
@@ -7809,6 +7917,26 @@ async function buildAttachDiskPayload(name: string, data: ReturnType<typeof Atta
   return { name, ...data, existingPath: realExistingPath, storagePool: storagePath };
 }
 
+function vmOwnerId(name: string): number | null {
+  return (db.prepare("SELECT user_id FROM qemu_vms WHERE vm_name = ?").get(name) as { user_id: number | null } | undefined)?.user_id ?? null;
+}
+
+/** Disk size a VM is charged for (storage quota of its owner). */
+function addVmDiskGb(name: string, deltaGb: number) {
+  db.prepare("UPDATE qemu_vms SET disk_gb = MAX(0, COALESCE(disk_gb, 0) + ?) WHERE vm_name = ?").run(Math.trunc(deltaGb), name);
+}
+
+/** Virtual size of a disk image in GiB, or null when it cannot be read from here. */
+async function diskVirtualSizeGb(source: string): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync("qemu-img", ["info", "-U", "--output=json", source], { timeout: 20_000 });
+    const size = Number((JSON.parse(stdout) as { "virtual-size"?: number })["virtual-size"]);
+    return size > 0 ? size / 1024 ** 3 : null;
+  } catch {
+    return null;
+  }
+}
+
 app.post("/api/vms/:name/disk/attach", async (req, reply) => {
   requireAuth(req, reply);
   const { name } = req.params as { name: string };
@@ -7817,9 +7945,21 @@ app.post("/api/vms/:name/disk/attach", async (req, reply) => {
   if (!parsed.success) return reply.status(400).send({ error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  if (parsed.data.sizeGb && !parsed.data.existingPath) {
+    const storageCheck = checkStorageQuota(db, req.session.userId!, req.session.role!, parsed.data.sizeGb * 1024 ** 3);
+    if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
+  }
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.attach", label: `Attach disk to VM ${name}`, resourceType: "vm", resourceName: name, message: "Attaching disk" });
-  return runInstantTask(task, ip, async () => callRunner("qemu_attach_disk", await buildAttachDiskPayload(name, parsed.data)));
+  return runInstantTask(task, ip, async () => {
+    const payload = await buildAttachDiskPayload(name, parsed.data);
+    if (typeof payload.existingPath === "string") {
+      await assertExistingDiskUsable({ userId: req.session.userId!, role: req.session.role! }, payload.existingPath);
+    }
+    const result = await callRunner("qemu_attach_disk", payload);
+    if (!payload.existingPath && parsed.data.sizeGb) addVmDiskGb(name, parsed.data.sizeGb);
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/disk/detach", async (req, reply) => {
@@ -7833,7 +7973,15 @@ app.post("/api/vms/:name/disk/detach", async (req, reply) => {
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.detach", label: `Detach disk from VM ${name}`, resourceType: "vm", resourceName: name, message: `Detaching ${device}` });
-  return runInstantTask(task, ip, () => callRunner("qemu_detach_disk", { name, device }));
+  return runInstantTask(task, ip, async () => {
+    const source = (await writableVmDisks(name)).find((disk) => disk.device === device)?.source;
+    const result = await callRunner("qemu_detach_disk", { name, device });
+    if (source) {
+      const released = await registerReleasedVmDisk(source, vmOwnerId(name) ?? req.session.userId!);
+      if (released) addVmDiskGb(name, -Math.floor(released / 1024 ** 3));
+    }
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/disk/resize", async (req, reply) => {
@@ -7845,9 +7993,24 @@ app.post("/api/vms/:name/disk/resize", async (req, reply) => {
   const { device, sizeGb } = parsed.data;
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_vm_modify");
   if (!permCheck.ok) return replyQuotaError(reply, permCheck);
+  const disks = await writableVmDisks(name);
+  const source = disks.find((disk) => disk.device === device)?.source;
+  const recordedGb = disks.length === 1 ? (db.prepare("SELECT disk_gb FROM qemu_vms WHERE vm_name = ?").get(name) as { disk_gb: number | null } | undefined)?.disk_gb ?? null : null;
+  const currentGb = (source ? await diskVirtualSizeGb(source) : null) ?? recordedGb;
+  // Cutting a disk cuts its last partition: never what a resize form means.
+  if (currentGb !== null && sizeGb < Math.floor(currentGb)) {
+    return reply.status(400).send({ error: `This disk is already ${Math.floor(currentGb)} GB: a disk can only be enlarged` });
+  }
+  const addedGb = Math.max(0, Math.ceil(sizeGb - (currentGb ?? 0)));
+  const storageCheck = addedGb > 0 ? checkStorageQuota(db, req.session.userId!, req.session.role!, addedGb * 1024 ** 3) : { ok: true };
+  if (!storageCheck.ok) return replyQuotaError(reply, storageCheck);
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", { kind: "action", action: "vm.disk.resize", label: `Resize disk ${device} on VM ${name}`, resourceType: "vm", resourceName: name, message: `Resize to ${sizeGb} GB` });
-  return runInstantTask(task, ip, () => callRunner("qemu_resize_disk", { name, device, sizeGb }));
+  return runInstantTask(task, ip, async () => {
+    const result = await callRunner("qemu_resize_disk", { name, device, sizeGb });
+    if (currentGb !== null) addVmDiskGb(name, addedGb);
+    return result;
+  });
 });
 
 app.post("/api/vms/:name/network/attach", async (req, reply) => {
@@ -8048,8 +8211,11 @@ const quickCreateDeps: QuickCreateDeps = {
   createTask: (actor, options) => createTask(actor.userId, actor.username, options),
   runTrackedTask: (task, ip, fn) => runTrackedTask(task as BackgroundTask, ip, ({ update }) => fn({ update: (patch) => update(patch as Partial<BackgroundTask>) })),
   publicTask: (task) => sanitizeTask(getTaskRecord(task.id) ?? (task as BackgroundTask)),
-  listLibraryIsos: async () => (await listManagedFiles())
+  // The ISO is picked by its name: one uploaded by another regular user, even
+  // public, must not become the installer of somebody else's machine.
+  listLibraryIsos: async (actor) => (await listManagedFiles())
     .filter((entry) => entry.type === "iso")
+    .filter((entry) => !entry.ownerId || entry.ownerId === actor.userId || adminUserIds().has(entry.ownerId))
     .map((entry) => ({ filename: entry.filename, sizeBytes: entry.sizeBytes, path: managedFileAbsolutePath(entry) ?? "" }))
     .filter((entry) => !!entry.path),
   downloadIso: async (taskId, url, filename, displayName) => {
@@ -8137,8 +8303,8 @@ app.post("/api/vms/:name/guest-tools", async (req, reply) => {
   });
   void saveManagedDownloadWithProgress(task.id, GUEST_TOOLS_ISO_URL, "iso", GUEST_TOOLS_ISO_FILENAME)
     .then(async (download) => {
-      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'iso', ?, ?, 1, NULL)")
-        .run(download.filename, "VirtIO guest tools (Windows)", download.sizeBytes, req.session.userId!);
+      db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, 'iso', ?, NULL, 1, NULL)")
+        .run(download.filename, "VirtIO guest tools (Windows)", download.sizeBytes);
       const isoPath = await resolveManagedIsoPath(download.filename);
       await callRunner("qemu_attach_iso", { name, isoPath });
       updateTask(task.id, {
@@ -10032,10 +10198,11 @@ app.get("/api/storage/vm-disks/available", async (req, reply) => {
   const visibleDisks = [];
   for (const entry of managedFiles) {
     if (entry.type !== "vm_disk") continue;
-    if (role !== "ADMIN" && entry.ownerId && entry.ownerId !== userId && !entry.isPublic) continue;
     const fullPath = managedFileAbsolutePath(entry);
     if (!fullPath) continue;
     const realPath = await fs.promises.realpath(fullPath).catch(() => fullPath);
+    // Same rule as the attach itself.
+    if (role !== "ADMIN" && existingDiskViolation(userId, await vmDiskLibraryRow(realPath))) continue;
     if (attachedSources.has(realPath)) continue;
     visibleDisks.push({ ...entry, path: realPath });
   }
@@ -10105,12 +10272,6 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
     await data.file.resume();
     return reply.status(403).send({ error: "Storage quota exceeded" });
   }
-  // A non-admin may not overwrite somebody else's library file of the same name.
-  const existingOwner = db.prepare("SELECT owner_id FROM iso_files WHERE filename = ? AND type = ?").get(filename, fileType) as { owner_id: number | null } | undefined;
-  if (req.session.role !== "ADMIN" && existingOwner && existingOwner.owner_id !== req.session.userId) {
-    await data.file.resume();
-    return reply.status(409).send({ error: "A file with this name already exists in the library" });
-  }
 
   const ip = getClientIp(req);
   const task = createTask(req.session.userId!, req.session.username ?? "unknown", {
@@ -10142,25 +10303,35 @@ app.post("/api/storage/isos/upload", async (req, reply) => {
   }
   await fs.promises.mkdir(targetDir, { recursive: true });
   const destPath = path.join(targetDir, filename);
+  const actor = { userId: req.session.userId!, admin: req.session.role === "ADMIN" };
+  try {
+    await assertLibraryWritable(actor, filename, fileType, storagePool, destPath);
+  } catch (err) {
+    data.file.resume();
+    updateTask(task.id, { status: "failed", error: (err as Error).message, message: "Upload refused" });
+    throw err;
+  }
 
   return runInstantTask(task, ip, async () => {
-    // Stream directly to destination (local or NAS) — no local temp copy
-    const stream = fs.createWriteStream(destPath);
+    // Beside the destination (local or NAS), then renamed: a failed upload must
+    // not damage the file it was going to replace.
+    const tempPath = `${destPath}.part-${randomUUID()}`;
+    const stream = fs.createWriteStream(tempPath, { flags: "wx" });
     try {
       if (fileType === "floppy") {
         await pipeline(data.file, byteLimit(FLOPPY_MAX_BYTES, "Floppy image too large (maximum 2.88 MB = 2 949 120 bytes)"), stream);
-        await assertFloppyImageFile(destPath);
+        await assertFloppyImageFile(tempPath);
       } else if (Number.isFinite(remainingBytes)) {
         await pipeline(data.file, byteLimit(remainingBytes, "Storage quota exceeded"), stream);
       } else {
         await pipeline(data.file, stream);
       }
+      await publishLibraryFile(actor, tempPath, destPath, filename, fileType, storagePool);
     } catch (err) {
-      await fs.promises.unlink(destPath).catch(() => {});
+      await fs.promises.unlink(tempPath).catch(() => {});
       throw err;
     }
-    await ensureLibvirtManagedFileAccess(destPath, fileType);
-    const stat = fs.statSync(destPath);
+    const stat = await fs.promises.stat(destPath);
     db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
       filename,
       filename,
@@ -10194,7 +10365,7 @@ app.post("/api/storage/isos/from-url", async (req, reply) => {
     });
     const ip = getClientIp(req);
     const remainingBytes = storageRemainingBytes(db, req.session.userId!, req.session.role!);
-    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined, Number.isFinite(remainingBytes) ? remainingBytes : undefined)
+    void saveManagedDownloadWithProgress(task.id, url, fileType, displayName, storagePool?.trim() || undefined, Number.isFinite(remainingBytes) ? remainingBytes : undefined, { userId: req.session.userId!, admin: req.session.role === "ADMIN" })
       .then((download) => {
         db.prepare("INSERT OR REPLACE INTO iso_files (filename, display_name, type, size_bytes, owner_id, is_public, storage_pool) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
           download.filename,
@@ -10267,7 +10438,15 @@ app.delete("/api/storage/isos/:filename", async (req, reply) => {
   const permCheck = checkPermission(db, req.session.userId!, req.session.role!, "allow_iso_delete");
   if (!permCheck.ok && req.session.role !== "ADMIN") return replyQuotaError(reply, permCheck);
   const safeName = sanitizeManagedFilename(filename);
-  const fileRow = db.prepare("SELECT storage_pool FROM iso_files WHERE filename = ? AND type = ?").get(safeName, fileType) as { storage_pool: string | null } | undefined;
+  const fileRow = db.prepare("SELECT type, owner_id, is_public, storage_pool FROM iso_files WHERE filename = ? AND type = ?").get(safeName, fileType) as LibraryFileRow | undefined;
+  const violation = libraryDeleteViolation({
+    admin: req.session.role === "ADMIN",
+    storageManager: checkPermission(db, req.session.userId!, req.session.role!, "allow_storage_manage").ok,
+    userId: req.session.userId!,
+    type: fileType,
+    row: fileRow,
+  });
+  if (violation) return reply.status(403).send({ error: violation });
   let managedDir = getManagedStorageDir(fileType);
   if (fileRow?.storage_pool) {
     const pool = db.prepare("SELECT path FROM storage_pools WHERE name = ?").get(fileRow.storage_pool) as { path: string } | undefined;
@@ -10275,7 +10454,7 @@ app.delete("/api/storage/isos/:filename", async (req, reply) => {
   }
   const fullPath = path.join(managedDir, safeName);
   const realPath = await fs.promises.realpath(fullPath).catch(() => null);
-  if (!realPath || !realPath.startsWith(managedDir)) return reply.status(400).send({ error: "Invalid path" });
+  if (!realPath || !isPathInside(realPath, await fs.promises.realpath(managedDir).catch(() => managedDir))) return reply.status(400).send({ error: "Invalid path" });
   if (fileType === "vm_disk") {
     const attachedVm = await isManagedVmDiskAttached(realPath);
     if (attachedVm) {

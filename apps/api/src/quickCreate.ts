@@ -44,7 +44,7 @@ export interface QuickCreateDeps {
   runTrackedTask: (task: Task, ip: string, fn: (helpers: { update: (patch: Record<string, unknown>) => void }) => Promise<unknown>) => Promise<void>;
   publicTask: (task: Task) => unknown;
   /** Library ISOs with their absolute path and size. */
-  listLibraryIsos: () => Promise<Array<{ filename: string; path: string; sizeBytes: number }>>;
+  listLibraryIsos: (actor: ApiActor) => Promise<Array<{ filename: string; path: string; sizeBytes: number }>>;
   /** Download an ISO into the library (registered) and return its path. */
   downloadIso: (taskId: string, url: string, filename: string, displayName: string) => Promise<string>;
   /** virtio-win.iso from the library, downloaded first when missing. */
@@ -181,8 +181,8 @@ export function createQuickCreateService(deps: Omit<QuickCreateDeps, "requireAut
     return { kernelPath: out.linux, initrdPath: out["initrd.gz"] };
   }
 
-  async function windowsIso(taskId: string, update: (patch: Record<string, unknown>) => void) {
-    const local = pickLibraryWindowsIso(await deps.listLibraryIsos(), arch === "aarch64");
+  async function windowsIso(actor: ApiActor, taskId: string, update: (patch: Record<string, unknown>) => void) {
+    const local = pickLibraryWindowsIso(await deps.listLibraryIsos(actor), arch === "aarch64");
     // A released build in the library wins; an Insider one only if the depot
     // has no release either (it would stop at OOBEZDP).
     if (local && isReleaseWindowsIso(local.filename)) return local.path;
@@ -233,7 +233,7 @@ export function createQuickCreateService(deps: Omit<QuickCreateDeps, "requireAut
       if (os === "debian13") {
         media = await debianNetboot(task.id, update);
       } else {
-        const isoPath = await windowsIso(task.id, update);
+        const isoPath = await windowsIso(actor, task.id, update);
         update({ message: "Preparing the VirtIO driver disc" });
         const driverIsoPath = await deps.ensureVirtioWin(task.id);
         media = { isoPath, driverIsoPath, language: windowsLanguage(path.basename(isoPath)) };
