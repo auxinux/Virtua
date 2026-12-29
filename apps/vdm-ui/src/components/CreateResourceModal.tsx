@@ -3,6 +3,10 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/api/client";
 import type { VdmNode, VdmSharedStorage, VdmNodePool } from "@/types/vdm";
+import { Modal } from "@/components/ui/Dialogs";
+import { NumberInput } from "@/components/ui/NumberInput";
+import { SearchSelect } from "@/components/ui/SearchSelect";
+import { parsePorts } from "@/lib/ports";
 import { cpuLabel, cpuModelsForArch, isVintageCpu, nicModelsForArch } from "./vmHardwareOptions";
 
 type CreateType = "vm" | "lxc" | "docker";
@@ -58,14 +62,21 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
     if (open && !node && onlineNodes.length > 0) setNode(onlineNodes[0].name);
   }, [open, onlineNodes, node]);
 
+  // Pools, bridges, images… belong to one node: a choice made for another node was
+  // still sent although the list no longer showed it.
+  const changeNode = (next: string) => {
+    setNode(next);
+    setStoragePool(""); setBridge(""); setIsoFile(""); setFloppyFile(""); setTemplateName(""); setDockerNet("");
+  };
+
   // Per-node catalogs (only fetched for the relevant type)
-  const pools = useQuery<VdmNodePool[]>({ queryKey: ["vdm-node-pools", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/storage`), enabled: open && !!node });
+  const pools = useQuery<VdmNodePool[]>({ queryKey: ["vdm-node-pools", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/storage`), enabled: open && !!node });
   const storagesQuery = useQuery<VdmSharedStorage[]>({ queryKey: ["vdm-storage"], queryFn: () => api.get("/api/vdm/storage"), enabled: open });
-  const isos = useQuery<IsoEntry[]>({ queryKey: ["vdm-node-isos", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/isos`), enabled: open && !!node && type === "vm" });
-  const templates = useQuery<TemplateEntry[]>({ queryKey: ["vdm-node-templates", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/lxc-templates`), enabled: open && !!node && type === "lxc" });
-  const images = useQuery<ImageEntry[]>({ queryKey: ["vdm-node-images", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/docker-images`), enabled: open && !!node && type === "docker" });
-  const bridges = useQuery<BridgeEntry[]>({ queryKey: ["vdm-node-bridges", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/bridges`), enabled: open && !!node && (type === "vm" || type === "lxc") });
-  const dockerNets = useQuery<DockerNetEntry[]>({ queryKey: ["vdm-node-dnets", node], queryFn: () => api.get(`/api/vdm/nodes/${node}/docker-networks`), enabled: open && !!node && type === "docker" });
+  const isos = useQuery<IsoEntry[]>({ queryKey: ["vdm-node-isos", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/isos`), enabled: open && !!node && type === "vm" });
+  const templates = useQuery<TemplateEntry[]>({ queryKey: ["vdm-node-templates", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/lxc-templates`), enabled: open && !!node && type === "lxc" });
+  const images = useQuery<ImageEntry[]>({ queryKey: ["vdm-node-images", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/docker-images`), enabled: open && !!node && type === "docker" });
+  const bridges = useQuery<BridgeEntry[]>({ queryKey: ["vdm-node-bridges", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/bridges`), enabled: open && !!node && (type === "vm" || type === "lxc") });
+  const dockerNets = useQuery<DockerNetEntry[]>({ queryKey: ["vdm-node-dnets", node], queryFn: () => api.get(`/api/vdm/nodes/${encodeURIComponent(node)}/docker-networks`), enabled: open && !!node && type === "docker" });
 
   const create = useMutation({
     mutationFn: () => {
@@ -122,13 +133,12 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
   const label = type === "vm" ? "Virtual Machine" : type === "lxc" ? "LXC Container" : "Docker Container";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
-      <div className="vdm-card w-full max-w-lg p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+    <Modal open onClose={onClose} maxWidth="max-w-lg" closeOnBackdrop={false} className="p-4 sm:p-5 space-y-3">
         <h3 className="text-base font-semibold text-vdm-text">Create {label}</h3>
 
         <div>
           <label className="vdm-label">Target node</label>
-          <select className="vdm-input" value={node} onChange={(e) => setNode(e.target.value)}>
+          <select className="vdm-input" value={node} onChange={(e) => changeNode(e.target.value)}>
             {onlineNodes.length === 0 && <option value="">No online node</option>}
             {onlineNodes.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
           </select>
@@ -187,9 +197,9 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
               </div>
               <div>
                 <label className="vdm-label">CPU model</label>
-                <select className="vdm-input" value={cpuModel} onChange={(e) => { const c = e.target.value; setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }}>
-                  {cpuModelsForArch("x86_64").map((c) => <option key={c} value={c}>{cpuLabel(c)}</option>)}
-                </select>
+                <SearchSelect ariaLabel="CPU model" value={cpuModel}
+                  options={cpuModelsForArch("x86_64").map((c) => ({ value: c, label: cpuLabel(c) }))}
+                  onChange={(c) => { setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }} />
               </div>
               <div>
                 <label className="vdm-label">Disk bus</label>
@@ -213,17 +223,13 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
             </label>
             <div>
               <label className="vdm-label">Install ISO (optional)</label>
-              <select className="vdm-input" value={isoFile} onChange={(e) => setIsoFile(e.target.value)}>
-                <option value="">None</option>
-                {(isos.data ?? []).filter((f) => f.type === "iso").map((f) => <option key={f.filename} value={f.filename}>{f.displayName ?? f.filename}</option>)}
-              </select>
+              <SearchSelect ariaLabel="Install ISO" value={isoFile} onChange={setIsoFile} placeholder="None"
+                options={(isos.data ?? []).filter((f) => f.type === "iso").map((f) => ({ value: f.filename, label: f.displayName ?? f.filename }))} />
             </div>
             <div>
               <label className="vdm-label">Floppy A: (optional)</label>
-              <select className="vdm-input" value={floppyFile} onChange={(e) => setFloppyFile(e.target.value)}>
-                <option value="">None</option>
-                {(isos.data ?? []).filter((f) => f.type === "floppy").map((f) => <option key={f.filename} value={f.filename}>{f.displayName ?? f.filename}</option>)}
-              </select>
+              <SearchSelect ariaLabel="Floppy A:" value={floppyFile} onChange={setFloppyFile} placeholder="None"
+                options={(isos.data ?? []).filter((f) => f.type === "floppy").map((f) => ({ value: f.filename, label: f.displayName ?? f.filename }))} />
             </div>
           </>
         )}
@@ -232,16 +238,14 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
           <>
             <div>
               <label className="vdm-label">Template</label>
-              <select className="vdm-input" value={templateName} onChange={(e) => setTemplateName(e.target.value)}>
-                <option value="">Select…</option>
-                {(templates.data ?? []).slice(0, 200).map((t) => (
-                  <option key={t.name} value={t.name}>{t.dist} {t.release} ({t.arch}){t.cached ? " ✓" : ""}</option>
-                ))}
-              </select>
+              <SearchSelect ariaLabel="Template" value={templateName} onChange={setTemplateName}
+                placeholder={templates.isLoading ? "Loading…" : "Select…"}
+                options={(templates.data ?? []).map((t) => ({ value: t.name, label: `${t.dist} ${t.release} (${t.arch})${t.variant && t.variant !== "default" ? ` ${t.variant}` : ""}${t.cached ? " ✓" : ""}` }))} />
+              {templates.isError && <p className="mt-1 text-xs text-vdm-danger">{templates.error.message}</p>}
             </div>
             <div>
               <label className="vdm-label">Root password</label>
-              <input className="vdm-input font-mono" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="min 6 chars" />
+              <input className="vdm-input font-mono" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" placeholder="min 6 chars" />
             </div>
           </>
         )}
@@ -272,19 +276,19 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
         )}
 
         {/* Resources */}
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           <div>
             <label className="vdm-label">{type === "docker" ? "CPU limit" : "vCPU"}</label>
-            <input className="vdm-input" type="number" min={1} value={cpu} onChange={(e) => setCpu(parseInt(e.target.value, 10) || 1)} />
+            <NumberInput min={1} value={cpu} onChange={setCpu} />
           </div>
           <div>
             <label className="vdm-label">Memory (MB)</label>
-            <input className="vdm-input" type="number" min={64} step={64} value={memory} onChange={(e) => setMemory(parseInt(e.target.value, 10) || 512)} />
+            <NumberInput min={64} step={64} value={memory} onChange={setMemory} />
           </div>
           {type !== "docker" && (
             <div>
               <label className="vdm-label">Disk (GB)</label>
-              <input className="vdm-input" type="number" min={1} value={disk} onChange={(e) => setDisk(parseInt(e.target.value, 10) || 8)} />
+              <NumberInput min={1} value={disk} onChange={setDisk} />
             </div>
           )}
         </div>
@@ -299,7 +303,7 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
           </div>
         )}
 
-        {error && <p className="text-xs text-vdm-danger">{error}</p>}
+        {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
@@ -311,17 +315,6 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
             {create.isPending ? "Creating…" : "Create"}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
-}
-
-function parsePorts(s: string): Array<{ hostPort: number; containerPort: number; protocol: "tcp" | "udp" }> {
-  const out: Array<{ hostPort: number; containerPort: number; protocol: "tcp" | "udp" }> = [];
-  for (const part of s.split(",")) {
-    const m = /^\s*(\d{1,5})\s*:\s*(\d{1,5})\s*(?:\/\s*(tcp|udp))?\s*$/i.exec(part);
-    if (!m) continue;
-    out.push({ hostPort: parseInt(m[1], 10), containerPort: parseInt(m[2], 10), protocol: (m[3]?.toLowerCase() as "tcp" | "udp") ?? "tcp" });
-  }
-  return out;
 }

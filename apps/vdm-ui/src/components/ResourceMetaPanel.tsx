@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
@@ -32,6 +33,7 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
   className?: string;
 }) {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const { isAdmin } = useVdmAuth();
   const base = `/api/vdm/${type}/${encodeURIComponent(node)}/${encodeURIComponent(resourceKey)}`;
 
@@ -79,9 +81,10 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
 
   const rename = useMutation({
     mutationFn: (newName: string) => api.post<{ ok: boolean; key: string; name: string }>(`${base}/rename`, { newName }),
-    onSuccess: () => {
+    onSuccess: (renamed, newName) => {
       setRenaming(false);
-      // vms/lxc change their key, so drop every cached view of this machine.
+      // vms/lxc are addressed by name: the old address would now say "not found".
+      if (type !== "docker") navigate(`/inventory/${type === "vms" ? "vm" : "lxc"}/${encodeURIComponent(node)}/${encodeURIComponent(renamed?.key || newName)}`, { replace: true });
       void qc.invalidateQueries();
     },
     onError: (e: Error) => setError(e.message),

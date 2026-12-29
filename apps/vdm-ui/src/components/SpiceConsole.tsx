@@ -1,11 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { SpiceMainConn, sendCtrlAltDel } from "spice-client";
 import { api } from "@/api/client";
-
-function wsUrl(ticket: string): string {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  return `${proto}://${location.host}/api/vdm/ws/console?ticket=${encodeURIComponent(ticket)}`;
-}
+import { consoleWsUrl } from "@/components/consoles/consoleWsUrl";
 
 export function SpiceConsole({ ticketPath }: { ticketPath: string }) {
   const screenId = `vdm-spice-${useId().replace(/:/g, "")}`;
@@ -68,7 +64,7 @@ export function SpiceConsole({ ticketPath }: { ticketPath: string }) {
         const { ticket, password } = await api.post<{ ticket: string; password?: string }>(ticketPath);
         if (disposed) return;
         connRef.current = new SpiceMainConn({
-          uri: wsUrl(ticket), password: password ?? "", screen_id: screenId, scale_view: true,
+          uri: consoleWsUrl(ticket), password: password ?? "", screen_id: screenId, scale_view: true,
           onsuccess: () => { if (!disposed) { setConnected(true); setStatus("Connected"); scheduleResize(); } },
           onerror: (error: Error) => { if (!disposed) { setConnected(false); setStatus(error?.message || "SPICE connection failed"); } },
         });

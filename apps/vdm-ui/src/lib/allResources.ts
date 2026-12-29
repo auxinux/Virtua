@@ -10,11 +10,14 @@ export interface AllResourceRow {
   nodeDisplayName: string;
   detail: string;
   href: string;
+  /** Last known state of a node that does not answer. */
+  stale?: boolean;
+  staleSince?: string;
 }
 
-interface VmLike { name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; }
-interface LxcLike { name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; }
-interface DockerLike { id: string; name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; image?: string; status?: string; }
+interface VmLike { name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; stale?: boolean; staleSince?: string; }
+interface LxcLike { name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; stale?: boolean; staleSince?: string; }
+interface DockerLike { id: string; name: string; displayName?: string; state: string; nodeName: string; nodeDisplayName: string; image?: string; status?: string; stale?: boolean; staleSince?: string; }
 
 /** Keep `name` the real identifier; only the label reflects the override. */
 function labelOf(resource: { name: string; displayName?: string }): string {
@@ -30,6 +33,7 @@ export function buildAllResourceRows(vms: VmLike[], lxc: LxcLike[], docker: Dock
       label: labelOf(vm),
       id: vm.name,
       state: vm.state,
+      ...(vm.stale ? { stale: true, staleSince: vm.staleSince } : {}),
       nodeName: vm.nodeName,
       nodeDisplayName: vm.nodeDisplayName,
       detail: "Virtual machine",
@@ -42,6 +46,7 @@ export function buildAllResourceRows(vms: VmLike[], lxc: LxcLike[], docker: Dock
       label: labelOf(ct),
       id: ct.name,
       state: ct.state,
+      ...(ct.stale ? { stale: true, staleSince: ct.staleSince } : {}),
       nodeName: ct.nodeName,
       nodeDisplayName: ct.nodeDisplayName,
       detail: "Linux container",
@@ -54,6 +59,7 @@ export function buildAllResourceRows(vms: VmLike[], lxc: LxcLike[], docker: Dock
       label: labelOf(ct),
       id: ct.id,
       state: ct.state,
+      ...(ct.stale ? { stale: true, staleSince: ct.staleSince } : {}),
       nodeName: ct.nodeName,
       nodeDisplayName: ct.nodeDisplayName,
       detail: ct.image || "Docker container",
