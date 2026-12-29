@@ -3,6 +3,76 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.9.0 — 2026-12-29 — Nouvelle interface, audit complet, mises à jour qui savent revenir en arrière
+
+**Gravité : élevée. Mettre à jour tous les hôtes (et le VDM) : `apt update && apt upgrade`.**
+
+### Interface web
+- Refonte complète, pensée pour l'ordinateur, le portable, la tablette et le
+  téléphone : menu groupé, recherche globale (Ctrl+K), panneau des tâches,
+  barre d'accès rapide sur téléphone.
+- Listes déroulantes refaites : filtre, clavier, groupes, feuille plein écran
+  sur téléphone.
+- Garde-fou : supprimer une machine ou un RAID et éteindre l'hôte demandent de
+  taper le nom ; arrêt forcé, réinitialisation et fermeture de SSH demandent
+  une confirmation.
+- Console VNC : reconnexion automatique après une coupure ; bouton « Reconnecter »
+  pour SPICE. Une page en erreur ne fait plus tomber toute l'interface. Environ 900 textes traduits.
+  Polices servies par le panneau (plus d'appel à Google Fonts).
+
+### Accès distant
+- Les bannissements automatiques après des échecs de connexion étaient
+  refusés par le runner (« Unknown network action ») : ils s'appliquent.
+- Un pont créé avec ifupdown ne laisse plus la carte et le pont prendre la même
+  adresse au redémarrage ; si l'enregistrement échoue, la configuration
+  d'origine revient. Une carte avec des connexions ouvertes n'est pas prise.
+- Changement de mode SSH : refusé s'il enfermait tout le monde dehors, annulé si
+  sshd le rejette. Un compte local ne peut plus faire bannir une adresse en
+  écrivant de fausses lignes sshd dans le journal.
+- Un certificat invalide ou renouvelé n'empêche plus le panneau de démarrer.
+- Redirections de port : seul le trafic adressé à l'hôte est redirigé, plus
+  celui des invités qui le traverse.
+
+### Failles corrigées
+- Sauvegarde de VM piégée (fichiers de l'hôte), dossier de conteneur remplacé
+  par un lien, montage Docker hors des dossiers permis, sous-réseau NAT injecté
+  dans la configuration de libvirt.
+- Un utilisateur ne peut plus attacher, écraser ou supprimer le disque d'un
+  autre, monter le volume d'un autre, ni récupérer les sauvegardes d'une
+  machine supprimée du même nom ; quotas appliqués partout.
+- Consoles fermées dès que le droit est retiré ; le secret de session de l'API
+  n'est plus visible depuis la console d'un conteneur.
+- Changement de mot de passe et suspension : les appareils Virtua Desktop sont
+  aussi déconnectés. La connexion Desktop par mot de passe ne contourne plus
+  la double authentification (utiliser un code d'association).
+
+### Données protégées
+- Disque partagé entre deux VM conservé, réduction de disque refusée, espace
+  libre vérifié avant une sauvegarde, une seule opération à la fois par machine.
+- Formater, partitionner ou effacer un disque utilisé par ZFS, LVM, un RAID,
+  une VM ou fstab est refusé.
+- Les envois trop gros sont refusés au lieu d'être coupés en silence. Les
+  sauvegardes de VM en marche se restaurent à nouveau. Modifier un conteneur
+  Docker garde sa commande, ses ports, son propriétaire et ses règles.
+- VDM : une migration ne perd plus de données (cible vérifiée avant de toucher
+  à la source) ; un nœud éteint ne bloque plus le panneau. Un partage NFS ou SMB
+  dont le serveur redémarre n'est plus démonté de force sous les machines.
+
+### Installation et mises à jour
+- La nouvelle version est construite à côté de l'ancienne ; la base est copiée
+  dans `db/backups` ; si le panneau ne répond pas, l'ancienne version revient
+  toute seule. Même principe pour le VDM.
+- IPv6, DNS et ports personnalisés conservés ; `apt purge` n'efface que les
+  données du panneau.
+
+### Rapidité
+- Listes et statistiques lues avec un ou deux processus au lieu de deux ou trois
+  par machine ; réponses partagées ; interface compressée.
+
+### Ligne de commande
+- `virtua login` et `virtua admin reset` ne plantent plus et n'affichent plus le
+  mot de passe ; la remise à zéro ferme aussi les sessions ouvertes.
+
 ## 0.8.20 — 2026-12-10 — Suite de l'audit : bannissement web, Docker, VDM, installateur
 
 **Gravité : élevée. Mettre à jour tous les hôtes (et le VDM) : `apt update && apt upgrade`.**

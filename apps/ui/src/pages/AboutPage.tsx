@@ -12,6 +12,32 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.9.0",
+      items: fr
+        ? [
+            "Nouvelle interface, faite pour l'ordinateur, le portable, la tablette et le téléphone : menu groupé, recherche globale (Ctrl+K), panneau des tâches et listes déroulantes avec filtre.",
+            "Garde-fou : supprimer une machine ou un RAID et éteindre l'hôte demandent de taper le nom ; arrêt forcé, réinitialisation et fermeture de SSH demandent une confirmation.",
+            "Console VNC : reconnexion automatique après une coupure et barre de touches sur les écrans tactiles ; bouton Reconnecter pour SPICE.",
+            "Mises à jour sans risque : la nouvelle version est construite à côté, la base est copiée, et l'ancienne version revient toute seule si le panneau ne répond pas.",
+            "Accès distant : les bannissements automatiques après des échecs de connexion s'appliquent enfin ; un nouveau pont réseau ou un changement de mode SSH ne peut plus couper le serveur.",
+            "Sécurité : sauvegardes piégées, volumes Docker et disques d'autres utilisateurs, consoles restées ouvertes, double authentification contournée depuis Desktop — tous corrigés. Mettez à jour tous vos hôtes et le VDM.",
+            "Données : disques utilisés jamais formatés, disques partagés conservés, envois trop gros refusés au lieu d'être coupés, migrations VDM vérifiées avant de toucher à la source.",
+            "Plus rapide : listes et statistiques lues avec beaucoup moins de processus, interface compressée.",
+            "Virtua Desktop 0.8.0 : les serveurs sont mémorisés, passer de Local à Cloud ne redemande plus de connexion ; reconnexion automatique des consoles et démarrage plus léger.",
+          ]
+        : [
+            "New interface made for desktop, laptop, tablet and phone: grouped menu, global search (Ctrl+K), task panel and drop-down lists with a filter.",
+            "Safeguards: deleting a machine or a RAID array and shutting the host down ask you to type the name; force stop, reset and closing SSH ask for confirmation.",
+            "VNC console: automatic reconnection after a cut and a key bar on touch screens; a Reconnect button for SPICE.",
+            "Safe updates: the new version is built beside the running one, the database is copied, and the previous version comes back by itself if the panel does not answer.",
+            "Remote access: automatic bans after failed logins now really apply; a new network bridge or an SSH mode change can no longer cut the server off.",
+            "Security: crafted backups, other users' Docker volumes and disks, consoles left open, second factor skipped from Desktop — all fixed. Update every host and the VDM.",
+            "Data: disks in use are never formatted, shared disks are kept, oversized uploads are refused instead of cut, VDM migrations are verified before the source is touched.",
+            "Faster: lists and statistics read with far fewer processes, compressed interface.",
+            "Virtua Desktop 0.8.0: servers are remembered, switching between Local and Cloud no longer asks you to sign in; consoles reconnect by themselves and startup is lighter.",
+          ],
+    },
+    {
       v: "0.8.20",
       items: fr
         ? [
