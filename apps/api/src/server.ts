@@ -31,6 +31,7 @@ import {
 } from "./db.js";
 import { startCrashWatcher, markExpectedTransition } from "./crashWatcher.js";
 import { mapLimit } from "./concurrency.js";
+import { consoleStillAllowed, shellEnv } from "./consoleAccess.js";
 import { dockerVolumeViolation } from "./dockerVolumes.js";
 import { callRunner, callRunnerFresh, LONG_RUNNER_TIMEOUT_MS, type RunnerProgress } from "./runnerClient.js";
 import { firewallRuleKey, withAppliedState } from "./firewallState.js";
@@ -12938,6 +12939,8 @@ vncWss.on("connection", async (rawWs: WebSocket) => {
         `/api/internal/vms/${encodeURIComponent(ticket.target)}/vnc-ticket`,
         { method: "POST" },
       );
+      // The browser left while we were asking: "close" was already emitted.
+      if (ws.readyState !== WebSocket.OPEN) return;
       const remoteWs = new WebSocket(remoteTicket.url);
       const forward = createBackpressureForwarder(ws, remoteWs);
       remoteWs.on("message", (data) => forward(rawDataToBuffer(data)));
@@ -12962,6 +12965,7 @@ vncWss.on("connection", async (rawWs: WebSocket) => {
     const port = info.vncPort;
     const host = info.vncHost ?? "127.0.0.1";
     if (!port || port === -1) { ws.close(1011, "VNC not available"); return; }
+    if (ws.readyState !== WebSocket.OPEN) return;
 
     const net = await import("net");
     const vncSocket = net.createConnection({ host, port });
@@ -13006,6 +13010,8 @@ spiceWss.on("connection", async (rawWs: WebSocket) => {
         `/api/internal/vms/${encodeURIComponent(ticket.target)}/spice-ticket`,
         { method: "POST" },
       );
+      // The browser left while we were asking: "close" was already emitted.
+      if (ws.readyState !== WebSocket.OPEN) return;
       const remoteWs = new WebSocket(remoteTicket.url);
       const forward = createBackpressureForwarder(ws, remoteWs);
       remoteWs.on("message", (data) => forward(toBuffer(data)));
@@ -13040,6 +13046,7 @@ spiceWss.on("connection", async (rawWs: WebSocket) => {
       return;
     }
 
+    if (ws.readyState !== WebSocket.OPEN) return;
     const spiceSocket = net.createConnection({ host, port });
     spiceSocket.setNoDelay(true);
     (ws as unknown as { _socket?: { setNoDelay?: (enabled: boolean) => void } })._socket?.setNoDelay?.(true);
@@ -13065,7 +13072,7 @@ termWss.on("connection", (rawWs: WebSocket) => {
   let ptyProcess: pty.IPty | null = null;
   let remoteWs: WebSocket | null = null;
 
-  const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color" };
+  const env = shellEnv(process.env);
   if (ticket?.kind === "host") {
     ptyProcess = pty.spawn(process.env.SHELL ?? "/bin/bash", ["-l"], { name: "xterm-256color", cols: 120, rows: 32, cwd: process.env.HOME ?? "/root", env });
   } else if (ticket?.kind === "lxc-console" && ticket.target) {
@@ -13163,7 +13170,10 @@ termWss.on("connection", (rawWs: WebSocket) => {
     }, 150);
   }
 
-  ptyProcess.onData((data) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "output", data })); });
+  const sendOutput = createBackpressureForwarder(ws, ptyProcess, { binary: false });
+  ptyProcess.onData((data) => sendOutput(Buffer.from(JSON.stringify({ type: "output", data }))));
+  // "exit" in the shell, or the machine stopped: the console says it is over.
+  ptyProcess.onExit(() => ws.close(1000, "Session ended"));
   ws.on("message", (msg) => {
     try {
       const m = JSON.parse(msg.toString()) as { type: string; data?: string; cols?: number; rows?: number };
@@ -13183,19 +13193,35 @@ termWss.on("connection", (rawWs: WebSocket) => {
  * userId 0 = issued through the node token (VDM / peer node), already trusted.
  */
 function wsTicketStillAuthorized(ticket: ConsoleTicket): boolean {
-  if (ticket.userId === 0) return true;
-  const user = db.prepare("SELECT role, suspended FROM users WHERE id = ?").get(ticket.userId) as { role: string; suspended: number } | undefined;
-  if (!user || user.suspended) return false;
-  if ((ticket.kind === "host" || ticket.kind === "remote-host") && user.role !== "ADMIN") return false;
-  return true;
+  return consoleStillAllowed(ticket, {
+    user: (userId) => db.prepare("SELECT role, suspended FROM users WHERE id = ?").get(userId) as { role: string; suspended: number } | undefined,
+    hasConsole: (userId, role, type, target) => hasResourcePermission(userId, role, type, target, "console"),
+    deviceRevoked: (deviceId) => (db.prepare("SELECT revoked FROM desktop_devices WHERE id = ?").get(deviceId) as { revoked: number } | undefined)?.revoked !== 0,
+  });
 }
 
-/** A browser console socket: a malformed frame must close it, never crash the API. */
-function guardBrowserWs(ws: WebSocket) {
+/** How often an open console checks that its user still has the right to it. */
+const CONSOLE_RECHECK_MS = 30_000;
+
+/**
+ * A browser console socket: a malformed frame must close it, never crash the
+ * API. TCP keepalive drops a peer that vanished (laptop closed, NAT timeout):
+ * without it the shell or the VNC connection behind it stayed open for good.
+ */
+function guardBrowserWs(ws: WebSocket, socket: Duplex, ticket: ConsoleTicket) {
   ws.on("error", (err) => {
     app.log.debug({ err }, "browser websocket error");
     try { ws.terminate(); } catch { /* already closed */ }
   });
+  (socket as net.Socket).setKeepAlive?.(true, 60_000);
+  const recheck = setInterval(() => {
+    let allowed = true;
+    // A busy database is not a lost right.
+    try { allowed = wsTicketStillAuthorized(ticket); } catch { /* next tick */ }
+    if (!allowed) ws.close(1008, "Access revoked");
+  }, CONSOLE_RECHECK_MS);
+  recheck.unref();
+  ws.on("close", () => clearInterval(recheck));
 }
 
 function handleWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
@@ -13218,7 +13244,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
 
   if (parsed.pathname === "/api/ws/vnc" && (ticket.kind === "vm-vnc" || ticket.kind === "remote-vm-vnc")) {
     vncWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       vncWss.emit("connection", ws, req);
     });
@@ -13227,7 +13253,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
 
   if (parsed.pathname === "/api/ws/spice" && (ticket.kind === "vm-spice" || ticket.kind === "remote-vm-spice")) {
     spiceWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       spiceWss.emit("connection", ws, req);
     });
@@ -13242,7 +13268,7 @@ function routeWsUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer)
     ticket.kind !== "remote-vm-spice"
   ) {
     termWss.handleUpgrade(req, socket as net.Socket, head, (ws) => {
-      guardBrowserWs(ws);
+      guardBrowserWs(ws, socket, ticket);
       (ws as WebSocket & { auxinuxTicket?: ConsoleTicket }).auxinuxTicket = ticket;
       termWss.emit("connection", ws, req);
     });

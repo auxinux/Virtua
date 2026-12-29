@@ -16,7 +16,7 @@ export const BACKPRESSURE_HIGH_WATER = 4 * 1024 * 1024;
 export const BACKPRESSURE_LOW_WATER = 1 * 1024 * 1024;
 
 /**
- * Forward framebuffer bytes to the browser without ever queueing more than a
+ * Forward framebuffer bytes (or terminal output) to the browser without ever queueing more than a
  * few MB. Without this, a browser that draws slower than QEMU produces
  * (high resolution, slow link, busy tab) lets Node buffer frames without bound:
  * the console then shows the guest seconds in the past and every click feels
@@ -26,8 +26,7 @@ export const BACKPRESSURE_LOW_WATER = 1 * 1024 * 1024;
 export function createBackpressureForwarder(
   sink: BinarySink,
   source: Pausable,
-  high = BACKPRESSURE_HIGH_WATER,
-  low = BACKPRESSURE_LOW_WATER,
+  { high = BACKPRESSURE_HIGH_WATER, low = BACKPRESSURE_LOW_WATER, binary = true }: { high?: number; low?: number; binary?: boolean } = {},
 ) {
   let inFlight = 0;
   let paused = false;
@@ -38,7 +37,7 @@ export function createBackpressureForwarder(
       paused = true;
       source.pause();
     }
-    sink.send(data, { binary: true, compress: false }, () => {
+    sink.send(data, { binary, compress: false }, () => {
       inFlight -= data.length;
       if (paused && inFlight <= low) {
         paused = false;
