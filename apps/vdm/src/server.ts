@@ -34,6 +34,7 @@ import { selectRetainedBackups } from "./retention.js";
 import { parseLogSettings, serializeLogSettings, shouldLog, recordVdmLog, purgeOldLogs, LOG_SETTINGS_KEY, type VdmLogLevel, type VdmLogCategory, type VdmLogSettings } from "./logs.js";
 import { reconcileStorageMounts } from "./storageReconcile.js";
 import { registerVdmDesktopApi } from "./desktop.js";
+import { recoverInterruptedTransfer, transferContainer, transferGuest, transferRefusal, type GuestInfo, type GuestKind, type GuestTransferDeps, type TransferRecovery } from "./migration.js";
 import {
   PBS_REMOTE_NAME_RE,
   extractTaskNotes,
@@ -340,13 +341,18 @@ function createTask(opts: {
   targetNode?: string;
   resourceType?: string;
   resourceName?: string;
+  /** Other resources the operation needs for itself: [type, node, name]. */
+  alsoLock?: Array<[string, string, string]>;
   createdBy?: string;
 }): VdmTaskRow {
   const id = randomUUID();
   const now = new Date().toISOString();
   const nodeNames = [...new Set([opts.sourceNode, opts.targetNode].filter((value): value is string => !!value))];
   if (nodeNames.length === 0) nodeNames.push("cluster");
-  const operationKeys = opts.resourceType && opts.resourceName ? nodeNames.map((nodeName) => `${opts.resourceType}:${nodeName}:${opts.resourceName}`) : [];
+  const operationKeys = [...new Set([
+    ...(opts.resourceType && opts.resourceName ? nodeNames.map((nodeName) => `${opts.resourceType}:${nodeName}:${opts.resourceName}`) : []),
+    ...(opts.alsoLock ?? []).map((parts) => parts.join(":")),
+  ])];
   const operationKey = operationKeys[0] ?? null;
   const expiresAt = new Date(Date.now() + RESOURCE_LOCK_TTL_MS).toISOString();
   db.transaction(() => {
@@ -750,10 +756,14 @@ async function transferFileBetweenNodes(
       throw new Error(`Upload to ${targetNode.name} failed: ${err.error ?? uploadRes.statusText}`);
     }
     const uploaded = await uploadRes.json() as { filename: string; sizeBytes: number };
-    if (expectedSize > 0 && uploaded.sizeBytes !== expectedSize) {
+    if (res.headers.has("content-length") && uploaded.sizeBytes !== expectedSize) {
       throw new Error(`Transfer size mismatch: expected ${expectedSize} bytes, received ${uploaded.sizeBytes}`);
     }
     return uploaded;
+  } catch (error) {
+    // Otherwise the half-read download stays open on the source node.
+    controller.abort(new Error("Transfer failed"));
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -766,6 +776,81 @@ async function getNodePoolPath(node: VdmNodeRow, poolName: string): Promise<stri
   if (!pool) throw new Error(`Pool ${poolName} not found on ${node.name}`);
   return pool.path;
 }
+
+function getSharedStorage(name: string): VdmSharedStorageRow {
+  const storage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ?").get(name) as VdmSharedStorageRow | undefined;
+  if (!storage) throw Object.assign(new Error("Shared storage not found"), { statusCode: 404 });
+  return storage;
+}
+
+type GuestTransfer = {
+  kind: GuestKind; name: string; targetName: string; source: VdmNodeRow; target: VdmNodeRow;
+  sharedStorageName?: string; targetPool?: string; deleteSource: boolean; shutdownSource: boolean;
+};
+
+function transferDeps(taskId: string): GuestTransferDeps {
+  return {
+    call: fetchNode,
+    transferFile: transferFileBetweenNodes,
+    poolPath: getNodePoolPath,
+    mountShared: (node, storageName) => ensureStorageMountedOnNode(node, getSharedStorage(storageName)),
+    progress: (percent, message) => updateTask(taskId, "running", percent, message),
+    recovery: (data) => { db.prepare("UPDATE vdm_tasks SET recovery_data = ? WHERE id = ?").run(JSON.stringify(data), taskId); },
+    log: (level, message) => recordVdmLog(db, level, "vdm", "migration", message),
+    longTimeoutMs: LONG_OPERATION_TIMEOUT_MS,
+  };
+}
+
+/** Run a guest move/copy inside an existing task; rejects when it failed. */
+async function runGuestTransfer(taskId: string, request: GuestTransfer): Promise<void> {
+  const storage = request.sharedStorageName ? getSharedStorage(request.sharedStorageName) : undefined;
+  const deps = transferDeps(taskId);
+  // A move through a shared storage leaves its backup in the central catalogue;
+  // a clone's is temporary.
+  if (storage && request.targetName === request.name) {
+    deps.onSharedBackup = async (backup) => {
+      await recordBackupItem({
+        repository: getOrCreateBackupRepository(storage.name), taskId, resourceType: request.kind, resourceName: request.name,
+        sourceNode: request.source, filename: backup.filename, sizeBytes: backup.sizeBytes, format: "tar.gz", compression: "none",
+      });
+    };
+  }
+  const result = await transferGuest({
+    ...request,
+    shared: storage ? { name: storage.name, mountPath: storage.local_mount_path } : undefined,
+    sharedMountPaths: (db.prepare("SELECT local_mount_path AS p FROM vdm_shared_storage").all() as Array<{ p: string }>).map((row) => row.p),
+  }, deps);
+  updateTask(taskId, result.status, 100, result.message, result.warning, { targetNode: request.target.name, name: request.targetName, sourceRetained: result.sourceRetained });
+}
+
+/**
+ * A VDM restart in the middle of a move leaves the source guest shut down (the
+ * VDM did it): start it again unless its copy is already live.
+ */
+async function recoverInterruptedTransfers(): Promise<void> {
+  const rows = db.prepare("SELECT id, recovery_data FROM vdm_tasks WHERE status = 'recovery-required' AND recovery_data IS NOT NULL").all() as Array<{ id: string; recovery_data: string }>;
+  for (const row of rows) {
+    try {
+      const data = JSON.parse(row.recovery_data) as TransferRecovery;
+      if (!data.restartSource) continue;
+      const message = await recoverInterruptedTransfer(data, { source: getNode(data.sourceNode), target: getNode(data.targetNode) }, fetchNode);
+      db.prepare("UPDATE vdm_tasks SET message = ?, recovery_data = ?, updated_at = ? WHERE id = ?")
+        .run(message, JSON.stringify({ ...data, restartSource: false }), new Date().toISOString(), row.id);
+      recordVdmLog(db, "warn", data.sourceNode, "migration", message);
+    } catch (error) {
+      // Node not reachable yet: tried again at the next tick.
+      app.log.warn({ err: error, task: row.id }, "interrupted migration not recovered yet");
+    }
+  }
+}
+let transferRecoveryRunning = false;
+function tickTransferRecovery(): void {
+  if (transferRecoveryRunning || !IS_ACTIVE) return;
+  transferRecoveryRunning = true;
+  void recoverInterruptedTransfers().finally(() => { transferRecoveryRunning = false; });
+}
+setTimeout(tickTransferRecovery, 10_000).unref();
+setInterval(tickTransferRecovery, 60_000).unref();
 
 function getOrCreateBackupRepository(storageName: string): VdmBackupRepositoryRow {
   const storage = db.prepare("SELECT name, display_name FROM vdm_shared_storage WHERE name = ? AND enabled = 1").get(storageName) as { name: string; display_name: string | null } | undefined;
@@ -1525,11 +1610,12 @@ app.post("/api/vdm/isos/copy", async (req, reply) => {
         throw new Error(`Upload to ${targetNodeName} failed: ${err.error ?? uploadRes.statusText}`);
       }
       const uploaded = await uploadRes.json() as { filename: string; sizeBytes: number };
-      if (expectedSize > 0 && uploaded.sizeBytes !== expectedSize) {
+      if (res.headers.has("content-length") && uploaded.sizeBytes !== expectedSize) {
         throw new Error(`Transfer size mismatch: expected ${expectedSize} bytes, received ${uploaded.sizeBytes}`);
       }
       updateTask(task.id, "completed", 100, `ISO ${filename} copied to ${targetNodeName} (${targetPool})`, undefined, { targetNode: targetNodeName, storagePool: targetPool });
     } catch (err) {
+      controller.abort(new Error("Transfer failed")); // release the half-read download
       updateTask(task.id, "failed", 0, undefined, err instanceof Error ? err.message : "ISO copy failed");
     } finally {
       clearTimeout(timer);
@@ -1910,7 +1996,7 @@ app.post("/api/vdm/vms/:node/:name/clone", async (req, reply) => {
   const sourceNode = getEnabledNode(nodeName);
   const targetName = targetNodeName && targetNodeName !== nodeName ? targetNodeName : nodeName;
   const isCrossNode = targetName !== nodeName;
-  const task = createTask({ kind: "clone", label: `Clone VM ${name} → ${newName}${isCrossNode ? ` on ${targetName}` : ""}`, sourceNode: nodeName, targetNode: targetName, resourceType: "vm", resourceName: name, createdBy: req.session.username });
+  const task = createTask({ kind: "clone", label: `Clone VM ${name} → ${newName}${isCrossNode ? ` on ${targetName}` : ""}`, sourceNode: nodeName, targetNode: targetName, resourceType: "vm", resourceName: name, alsoLock: [["vm", targetName, newName]], createdBy: req.session.username });
 
   void (async () => {
     try {
@@ -1926,55 +2012,11 @@ app.post("/api/vdm/vms/:node/:name/clone", async (req, reply) => {
         return;
       }
 
-      // Cross-node clone. Same mechanics as migrate, but the source is kept and
-      // the copy is restored under a NEW name.
-      const targetNode = getEnabledNode(targetName);
-      const useLocalCopy = !sharedStorageName;
-      if (!useLocalCopy) {
-        const storage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ?").get(sharedStorageName) as VdmSharedStorageRow | undefined;
-        if (!storage) throw new Error("Shared storage not found");
-        updateTask(task.id, "running", 5, "Mounting shared storage on source node...");
-        const sourcePoolName = await ensureStorageMountedOnNode(sourceNode, storage);
-        updateTask(task.id, "running", 15, "Mounting shared storage on target node...");
-        const targetPoolName = await ensureStorageMountedOnNode(targetNode, storage);
-        updateTask(task.id, "running", 20, "Creating backup on source node...");
-        const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}/backup`, {
-          method: "POST", timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({ storagePool: sourcePoolName, format: "tar.gz", compress: false }),
-        });
-        updateTask(task.id, "running", 55, "Restoring clone on target node...");
-        await fetchNode(targetNode, `/api/internal/vms/${encodeURIComponent(newName)}/restore-backup`, {
-          method: "POST", timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({ sourcePath: `${storage.local_mount_path}/backups/${backupResult.filename}`, storagePool: targetPoolName, name: newName }),
-        });
-        updateTask(task.id, "running", 85, "Validating clone on target node...");
-        await validateRestoredResource(targetNode, "vm", newName);
-        updateTask(task.id, "completed", 100, `Clone complete. VM ${newName} created on ${targetName}`, undefined, { targetNode: targetName });
-        return;
-      }
-
-      // Local-copy cross-node clone: backup on source's local pool, stream to
-      // target's local pool, restore under the new name.
-      updateTask(task.id, "running", 10, "Backing up VM on source node (local pool)...");
-      const sourcePoolPath = await getNodePoolPath(sourceNode, "local");
-      const targetPoolPath = await getNodePoolPath(targetNode, targetStoragePool ?? "local");
-      const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}/backup`, {
-        method: "POST", timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({ storagePool: "local", format: "tar.gz", compress: false }),
+      // Cross-node clone: a copy that leaves the source as it is.
+      await runGuestTransfer(task.id, {
+        kind: "vm", name, targetName: newName, source: sourceNode, target: getEnabledNode(targetName),
+        sharedStorageName, targetPool: targetStoragePool, deleteSource: false, shutdownSource: false,
       });
-      updateTask(task.id, "running", 40, "Transferring backup to target node...");
-      const transferred = await transferFileBetweenNodes(
-        sourceNode, "local", `${sourcePoolPath}/backups/${backupResult.filename}`,
-        targetNode, targetStoragePool ?? "local", backupResult.filename,
-      );
-      updateTask(task.id, "running", 70, "Restoring clone on target node...");
-      await fetchNode(targetNode, `/api/internal/vms/${encodeURIComponent(newName)}/restore-backup`, {
-        method: "POST", timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({ sourcePath: `${targetPoolPath}/backups/${transferred.filename}`, storagePool: targetStoragePool ?? "local", name: newName }),
-      });
-      updateTask(task.id, "running", 85, "Validating clone on target node...");
-      await validateRestoredResource(targetNode, "vm", newName);
-      updateTask(task.id, "completed", 100, `Clone complete. VM ${newName} created on ${targetName} (local copy)`, undefined, { targetNode: targetName });
     } catch (err) {
       updateTask(task.id, "failed", 0, undefined, err instanceof Error ? err.message : "Clone failed");
     }
@@ -1983,118 +2025,34 @@ app.post("/api/vdm/vms/:node/:name/clone", async (req, reply) => {
   return reply.status(202).send(mapTaskRow(task));
 });
 
-// Migrate VM (offline, via shared storage OR direct copy to target's local storage)
-app.post("/api/vdm/vms/:node/:name/migrate", async (req, reply) => {
-  requireAdmin(req, reply);
-  const { node: sourceNodeName, name } = req.params as { node: string; name: string };
-  const { targetNode: targetNodeName, sharedStorageName, targetStoragePool, deleteSource = true } = req.body as { targetNode: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource?: boolean };
-  if (!targetNodeName) return reply.status(400).send({ error: "targetNode required" });
-  if (!sharedStorageName && !targetStoragePool) return reply.status(400).send({ error: "sharedStorageName or targetStoragePool required" });
-  if (sourceNodeName === targetNodeName) return reply.status(400).send({ error: "Source and target nodes must be different" });
+// Migrate a VM or a container (offline), via shared storage or a direct copy.
+for (const [route, kind] of [["vms", "vm"], ["lxc", "lxc"]] as const) {
+  app.post(`/api/vdm/${route}/:node/:name/migrate`, async (req, reply) => {
+    requireAdmin(req, reply);
+    const { node: sourceNodeName, name } = req.params as { node: string; name: string };
+    const { targetNode: targetNodeName, sharedStorageName, targetStoragePool, deleteSource = true, shutdownSource = false } = (req.body ?? {}) as { targetNode?: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource?: boolean; shutdownSource?: boolean };
+    if (!targetNodeName) return reply.status(400).send({ error: "targetNode required" });
+    if (!sharedStorageName && !targetStoragePool) return reply.status(400).send({ error: "sharedStorageName or targetStoragePool required" });
+    if (sourceNodeName === targetNodeName) return reply.status(400).send({ error: "Source and target nodes must be different" });
+    if (typeof deleteSource !== "boolean" || typeof shutdownSource !== "boolean") return reply.status(400).send({ error: "deleteSource and shutdownSource must be booleans" });
 
-  const sourceNode = getEnabledNode(sourceNodeName);
-  const targetNode = getEnabledNode(targetNodeName);
-  const useLocalCopy = !!targetStoragePool;
-  const task = createTask({ kind: "migrate", label: `Migrate VM ${name}: ${sourceNodeName} → ${targetNodeName}${useLocalCopy ? " (local copy)" : ""}`, sourceNode: sourceNodeName, targetNode: targetNodeName, resourceType: "vm", resourceName: name, createdBy: req.session.username });
+    const request: GuestTransfer = {
+      kind, name, targetName: name, source: getEnabledNode(sourceNodeName), target: getEnabledNode(targetNodeName),
+      sharedStorageName: targetStoragePool ? undefined : sharedStorageName, targetPool: targetStoragePool, deleteSource, shutdownSource,
+    };
+    // Answer refusals right away rather than through a failed task.
+    const shared = request.sharedStorageName ? getSharedStorage(request.sharedStorageName) : undefined;
+    const info = await fetchNode<GuestInfo>(request.source, `/api/internal/${route}/${encodeURIComponent(name)}`);
+    const refusal = transferRefusal({ ...request, shared: shared ? { name: shared.name, mountPath: shared.local_mount_path } : undefined }, info);
+    if (refusal) return reply.status(409).send({ error: refusal });
 
-  void (async () => {
-    try {
-      if (useLocalCopy) {
-        // Direct copy: backup on source's local pool, stream to target's local pool, restore.
-        updateTask(task.id, "running", 10, "Backing up VM on source node (local pool)...");
-        const sourcePoolPath = await getNodePoolPath(sourceNode, "local");
-        const targetPoolPath = await getNodePoolPath(targetNode, targetStoragePool);
-        const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}/backup`, {
-          method: "POST",
-          timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({ storagePool: "local", format: "tar.gz", compress: false }),
-        });
-
-        updateTask(task.id, "running", 40, "Transferring backup to target node...");
-        const transferred = await transferFileBetweenNodes(
-          sourceNode, "local", `${sourcePoolPath}/backups/${backupResult.filename}`,
-          targetNode, targetStoragePool, backupResult.filename,
-        );
-
-        updateTask(task.id, "running", 70, "Restoring VM on target node...");
-        await fetchNode(targetNode, `/api/internal/vms/${encodeURIComponent(name)}/restore-backup`, {
-          method: "POST",
-          timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({
-            sourcePath: `${targetPoolPath}/backups/${transferred.filename}`,
-            storagePool: targetStoragePool,
-            name,
-          }),
-        });
-
-        updateTask(task.id, "running", 85, "Validating restored VM on target node...");
-        await validateRestoredResource(targetNode, "vm", name);
-
-        if (deleteSource) {
-          updateTask(task.id, "running", 95, "Removing VM from source node...");
-          try {
-            await fetchNode(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}?deleteDisks=true`, { method: "DELETE" });
-          } catch (error) {
-            updateTask(task.id, "completed-with-warning", 100, `VM restored on ${targetNodeName}, but source cleanup failed`, error instanceof Error ? error.message : "Source cleanup failed", { targetNode: targetNodeName, sourceRetained: true });
-            return;
-          }
-        }
-
-        updateTask(task.id, "completed", 100, `Migration complete. VM ${name} is now on ${targetNodeName} (local copy)`);
-        return;
-      }
-
-      // Shared-storage migration (existing path)
-      const storage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ?").get(sharedStorageName) as VdmSharedStorageRow | undefined;
-      if (!storage) throw new Error("Shared storage not found");
-
-      updateTask(task.id, "running", 5, "Mounting shared storage on source node...");
-      const sourcePoolName = await ensureStorageMountedOnNode(sourceNode, storage);
-
-      updateTask(task.id, "running", 15, "Mounting shared storage on target node...");
-      const targetPoolName = await ensureStorageMountedOnNode(targetNode, storage);
-
-      updateTask(task.id, "running", 20, "Creating backup on source node...");
-      const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}/backup`, {
-        method: "POST",
-        timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({ storagePool: sourcePoolName, format: "tar.gz", compress: false }),
-      });
-      const repository = getOrCreateBackupRepository(sharedStorageName!);
-      await recordBackupItem({ repository, taskId: task.id, resourceType: "vm", resourceName: name, sourceNode, filename: backupResult.filename, sizeBytes: backupResult.sizeBytes, format: "tar.gz", compression: "none" });
-
-      updateTask(task.id, "running", 55, "Restoring VM on target node...");
-      await fetchNode(targetNode, `/api/internal/vms/${encodeURIComponent(name)}/restore-backup`, {
-        method: "POST",
-        timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({
-          sourcePath: `${storage.local_mount_path}/backups/${backupResult.filename}`,
-          storagePool: targetPoolName,
-          name,
-        }),
-      });
-
-      updateTask(task.id, "running", 80, "Validating restored VM on target node...");
-      await validateRestoredResource(targetNode, "vm", name);
-
-      if (deleteSource) {
-        updateTask(task.id, "running", 90, "Removing VM from source node...");
-        try {
-          await fetchNode(sourceNode, `/api/internal/vms/${encodeURIComponent(name)}?deleteDisks=true`, { method: "DELETE" });
-        } catch (error) {
-          updateTask(task.id, "completed-with-warning", 100, `VM restored on ${targetNodeName}, but source cleanup failed`, error instanceof Error ? error.message : "Source cleanup failed", { targetNode: targetNodeName, sourceRetained: true });
-          return;
-        }
-      }
-
-      updateTask(task.id, "completed", 100, `Migration complete. VM ${name} is now on ${targetNodeName}`);
-    } catch (err) {
+    const task = createTask({ kind: "migrate", label: `Migrate ${kind.toUpperCase()} ${name}: ${sourceNodeName} → ${targetNodeName}${targetStoragePool ? " (local copy)" : ""}`, sourceNode: sourceNodeName, targetNode: targetNodeName, resourceType: kind, resourceName: name, createdBy: req.session.username });
+    void runGuestTransfer(task.id, request).catch((err: unknown) => {
       updateTask(task.id, "failed", 0, undefined, err instanceof Error ? err.message : "Migration failed");
-    }
-  })();
-
-  return reply.status(202).send(mapTaskRow(task));
-});
+    });
+    return reply.status(202).send(mapTaskRow(task));
+  });
+}
 
 // Delete VM
 app.delete("/api/vdm/vms/:node/:name", async (req, reply) => {
@@ -2376,115 +2334,6 @@ app.post("/api/vdm/lxc/:node/:name/backup", async (req, reply) => {
   return reply.status(202).send(mapTaskRow(task));
 });
 
-app.post("/api/vdm/lxc/:node/:name/migrate", async (req, reply) => {
-  requireAdmin(req, reply);
-  const { node: sourceNodeName, name } = req.params as { node: string; name: string };
-  const { targetNode: targetNodeName, sharedStorageName, targetStoragePool, deleteSource = true } = req.body as { targetNode: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource?: boolean };
-  if (!targetNodeName) return reply.status(400).send({ error: "targetNode required" });
-  if (!sharedStorageName && !targetStoragePool) return reply.status(400).send({ error: "sharedStorageName or targetStoragePool required" });
-  if (sourceNodeName === targetNodeName) return reply.status(400).send({ error: "Source and target nodes must be different" });
-
-  const sourceNode = getEnabledNode(sourceNodeName);
-  const targetNode = getEnabledNode(targetNodeName);
-  const useLocalCopy = !!targetStoragePool;
-  const task = createTask({ kind: "migrate", label: `Migrate LXC ${name}: ${sourceNodeName} → ${targetNodeName}${useLocalCopy ? " (local copy)" : ""}`, sourceNode: sourceNodeName, targetNode: targetNodeName, resourceType: "lxc", resourceName: name, createdBy: req.session.username });
-
-  void (async () => {
-    try {
-      if (useLocalCopy) {
-        updateTask(task.id, "running", 10, "Backing up LXC on source node (local pool)...");
-        const sourcePoolPath = await getNodePoolPath(sourceNode, "local");
-        const targetPoolPath = await getNodePoolPath(targetNode, targetStoragePool);
-        const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/lxc/${encodeURIComponent(name)}/backup`, {
-          method: "POST",
-          timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({ storagePool: "local", compress: false }),
-        });
-
-        updateTask(task.id, "running", 40, "Transferring backup to target node...");
-        const transferred = await transferFileBetweenNodes(
-          sourceNode, "local", `${sourcePoolPath}/backups/${backupResult.filename}`,
-          targetNode, targetStoragePool, backupResult.filename,
-        );
-
-        updateTask(task.id, "running", 70, "Restoring LXC on target node...");
-        await fetchNode(targetNode, `/api/internal/lxc/${encodeURIComponent(name)}/restore-backup`, {
-          method: "POST",
-          timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-          body: JSON.stringify({
-            sourcePath: `${targetPoolPath}/backups/${transferred.filename}`,
-            storagePool: targetStoragePool,
-            name,
-          }),
-        });
-
-        updateTask(task.id, "running", 85, "Validating restored LXC on target node...");
-        await validateRestoredResource(targetNode, "lxc", name);
-
-        if (deleteSource) {
-          updateTask(task.id, "running", 95, "Removing from source...");
-          try {
-            await fetchNode(sourceNode, `/api/internal/lxc/${encodeURIComponent(name)}`, { method: "DELETE" });
-          } catch (error) {
-            updateTask(task.id, "completed-with-warning", 100, `LXC restored on ${targetNodeName}, but source cleanup failed`, error instanceof Error ? error.message : "Source cleanup failed", { targetNode: targetNodeName, sourceRetained: true });
-            return;
-          }
-        }
-
-        updateTask(task.id, "completed", 100, `LXC ${name} migrated to ${targetNodeName} (local copy)`);
-        return;
-      }
-
-      const storage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ?").get(sharedStorageName) as VdmSharedStorageRow | undefined;
-      if (!storage) throw new Error("Shared storage not found");
-
-      updateTask(task.id, "running", 5, "Mounting shared storage on source...");
-      const sourcePool = await ensureStorageMountedOnNode(sourceNode, storage);
-      updateTask(task.id, "running", 15, "Mounting shared storage on target...");
-      const targetPool = await ensureStorageMountedOnNode(targetNode, storage);
-
-      updateTask(task.id, "running", 20, "Creating backup on source...");
-      const backupResult = await fetchNode<{ filename: string; sizeBytes: number }>(sourceNode, `/api/internal/lxc/${encodeURIComponent(name)}/backup`, {
-        method: "POST",
-        timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({ storagePool: sourcePool, compress: false }),
-      });
-      const repository = getOrCreateBackupRepository(sharedStorageName!);
-      await recordBackupItem({ repository, taskId: task.id, resourceType: "lxc", resourceName: name, sourceNode, filename: backupResult.filename, sizeBytes: backupResult.sizeBytes, format: "tar.gz", compression: "none" });
-
-      updateTask(task.id, "running", 60, "Restoring on target...");
-      await fetchNode(targetNode, `/api/internal/lxc/${encodeURIComponent(name)}/restore-backup`, {
-        method: "POST",
-        timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({
-          sourcePath: `${storage.local_mount_path}/backups/${backupResult.filename}`,
-          storagePool: targetPool,
-          name,
-        }),
-      });
-
-      updateTask(task.id, "running", 80, "Validating restored LXC on target node...");
-      await validateRestoredResource(targetNode, "lxc", name);
-
-      if (deleteSource) {
-        updateTask(task.id, "running", 90, "Removing from source...");
-        try {
-          await fetchNode(sourceNode, `/api/internal/lxc/${encodeURIComponent(name)}`, { method: "DELETE" });
-        } catch (error) {
-          updateTask(task.id, "completed-with-warning", 100, `LXC restored on ${targetNodeName}, but source cleanup failed`, error instanceof Error ? error.message : "Source cleanup failed", { targetNode: targetNodeName, sourceRetained: true });
-          return;
-        }
-      }
-
-      updateTask(task.id, "completed", 100, `LXC ${name} migrated to ${targetNodeName}`);
-    } catch (err) {
-      updateTask(task.id, "failed", 0, undefined, err instanceof Error ? err.message : "Migration failed");
-    }
-  })();
-
-  return reply.status(202).send(mapTaskRow(task));
-});
-
 app.delete("/api/vdm/lxc/:node/:name", async (req, reply) => {
   requireAdmin(req, reply);
   const { node: nodeName, name } = req.params as { node: string; name: string };
@@ -2609,72 +2458,37 @@ app.post("/api/vdm/docker/:node/:id/action", async (req, reply) => {
 app.post("/api/vdm/docker/:node/:id/transfer", async (req, reply) => {
   requireAdmin(req, reply);
   const { node: sourceNodeName, id } = req.params as { node: string; id: string };
-  const { targetNode: targetNodeName, targetName, sharedStorageName, targetStoragePool, deleteSource = false } = req.body as {
-    targetNode?: string; targetName?: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource?: boolean;
+  const { targetNode: targetNodeName, targetName, sharedStorageName, targetStoragePool, deleteSource = false, shutdownSource = false } = (req.body ?? {}) as {
+    targetNode?: string; targetName?: string; sharedStorageName?: string; targetStoragePool?: string; deleteSource?: boolean; shutdownSource?: boolean;
   };
   if (!targetNodeName || !targetName) return reply.status(400).send({ error: "targetNode and targetName are required" });
   if (!sharedStorageName && !targetStoragePool) return reply.status(400).send({ error: "sharedStorageName or targetStoragePool required" });
   if (sourceNodeName === targetNodeName) return reply.status(400).send({ error: "Source and target nodes must be different" });
+  if (typeof deleteSource !== "boolean" || typeof shutdownSource !== "boolean") return reply.status(400).send({ error: "deleteSource and shutdownSource must be booleans" });
 
   const sourceNode = getEnabledNode(sourceNodeName);
   const targetNode = getEnabledNode(targetNodeName);
+  if (deleteSource && !shutdownSource) {
+    const { state } = await fetchNode<{ state?: string }>(sourceNode, `/api/internal/docker/containers/${encodeURIComponent(id)}/details`);
+    if (state === "running" || state === "paused") return reply.status(409).send({ error: `Container ${targetName} is running: what it writes during the copy would be lost with the source. Stop it first, or let the VDM do it (shutdownSource).` });
+  }
   const task = createTask({
     kind: deleteSource ? "migrate" : "clone",
-    label: `${deleteSource ? "Migrate" : "Duplicate"} Docker ${id}: ${sourceNodeName} → ${targetNodeName}`,
+    label: `${deleteSource ? "Migrate" : "Duplicate"} Docker ${targetName}: ${sourceNodeName} → ${targetNodeName}`,
     sourceNode: sourceNodeName, targetNode: targetNodeName, resourceType: "docker", resourceName: targetName,
+    // The source is known by its id everywhere else: lock that too, or it could
+    // be changed, deleted or migrated twice while it is being copied.
+    alsoLock: [["docker", sourceNodeName, id]],
     createdBy: req.session.username,
   });
 
-  void (async () => {
-    try {
-      let sourcePool: string;
-      let targetPool: string;
-      let sharedStorage: VdmSharedStorageRow | undefined;
-      if (targetStoragePool) {
-        sourcePool = "local";
-        targetPool = targetStoragePool;
-      } else {
-        sharedStorage = db.prepare("SELECT * FROM vdm_shared_storage WHERE name = ?").get(sharedStorageName) as VdmSharedStorageRow | undefined;
-        if (!sharedStorage) throw new Error("Shared storage not found");
-        updateTask(task.id, "running", 5, "Mounting shared storage on both nodes...");
-        sourcePool = await ensureStorageMountedOnNode(sourceNode, sharedStorage);
-        targetPool = await ensureStorageMountedOnNode(targetNode, sharedStorage);
-      }
-
-      updateTask(task.id, "running", 15, "Capturing Docker writable layer and configuration...");
-      const exported = await fetchNode<{ filename: string; sizeBytes: number; imageRef: string; manifest: Record<string, unknown>; archivePath: string }>(
-        sourceNode,
-        `/api/internal/docker/containers/${encodeURIComponent(id)}/migration-export`,
-        { method: "POST", timeoutMs: LONG_OPERATION_TIMEOUT_MS, body: JSON.stringify({ storagePool: sourcePool, targetName }) },
-      );
-
-      if (targetStoragePool) {
-        updateTask(task.id, "running", 45, "Streaming Docker image bundle to target node...");
-        await transferFileBetweenNodes(sourceNode, sourcePool, exported.archivePath, targetNode, targetPool, exported.filename);
-      }
-
-      updateTask(task.id, "running", 70, "Importing and recreating Docker container on target node...");
-      const imported = await fetchNode<{ id: string; name: string }>(targetNode, "/api/internal/docker/migration-import", {
-        method: "POST",
-        timeoutMs: LONG_OPERATION_TIMEOUT_MS,
-        body: JSON.stringify({ storagePool: targetPool, filename: exported.filename, imageRef: exported.imageRef, manifest: exported.manifest }),
-      });
-      await fetchNode(targetNode, `/api/internal/docker/containers/${encodeURIComponent(imported.id)}/details`);
-
-      if (deleteSource) {
-        updateTask(task.id, "running", 90, "Removing source Docker container...");
-        try {
-          await fetchNode(sourceNode, `/api/internal/docker/containers/${encodeURIComponent(id)}`, { method: "DELETE" });
-        } catch (error) {
-          updateTask(task.id, "completed-with-warning", 100, `Docker restored on ${targetNodeName}, but source cleanup failed`, error instanceof Error ? error.message : "Source cleanup failed", { targetNode: targetNodeName, sourceRetained: true, targetId: imported.id });
-          return;
-        }
-      }
-      updateTask(task.id, "completed", 100, `${deleteSource ? "Migration" : "Duplication"} complete: ${targetName} on ${targetNodeName}`, undefined, { targetId: imported.id, targetNode: targetNodeName });
-    } catch (error) {
-      updateTask(task.id, "failed", 0, undefined, error instanceof Error ? error.message : "Docker transfer failed");
-    }
-  })();
+  void transferContainer(
+    { id, targetName, source: sourceNode, target: targetNode, sharedStorageName: targetStoragePool ? undefined : sharedStorageName, targetPool: targetStoragePool, deleteSource, shutdownSource },
+    transferDeps(task.id),
+  ).then(
+    (result) => updateTask(task.id, result.status, 100, result.message, result.warning, { targetId: result.targetId, targetNode: targetNodeName, sourceRetained: result.sourceRetained }),
+    (error: unknown) => updateTask(task.id, "failed", 0, undefined, error instanceof Error ? error.message : "Docker transfer failed"),
+  );
 
   return reply.status(202).send(mapTaskRow(task));
 });
