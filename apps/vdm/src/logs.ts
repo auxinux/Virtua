@@ -66,10 +66,12 @@ export function recordVdmLog(
   category: VdmLogCategory,
   message: string,
   meta?: Record<string, unknown>,
+  /** When it happened (now by default). A polled entry must keep its own time: it is what tells a repeat from a new one. */
+  ts = new Date().toISOString(),
 ): void {
   try {
     db.prepare("INSERT OR IGNORE INTO vdm_logs (ts, level, source, category, message, meta) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(new Date().toISOString(), level, source, category, message.slice(0, 4000), meta ? JSON.stringify(meta).slice(0, 4000) : null);
+      .run(ts, level, source, category, message.slice(0, 4000), meta ? JSON.stringify(meta).slice(0, 4000) : null);
   } catch {
     // Logging must never crash an operation.
   }

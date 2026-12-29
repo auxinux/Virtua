@@ -28,6 +28,13 @@ export interface VdmNodeRow {
 }
 
 const DEFAULT_TIMEOUT_MS = Math.max(1_000, Number(process.env.AUXINUX_VDM_NODE_TIMEOUT_MS ?? 15_000));
+/**
+ * An action answers when it is done: a guest gets 30 to 60 s to shut down.
+ * With the 15 s of a read, a stop that was going well was reported as failed.
+ * A node that is down is still noticed quickly, by the connection timeout.
+ */
+const DEFAULT_ACTION_TIMEOUT_MS = Math.max(120_000, DEFAULT_TIMEOUT_MS);
+const CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_GET_RETRIES = Math.max(0, Math.min(5, Number(process.env.AUXINUX_VDM_NODE_RETRIES ?? 1)));
 
 export type NodeRequestFailure = "timeout" | "network" | "unauthorized" | "http" | "invalid-response" | "tls";
@@ -160,6 +167,9 @@ export async function connectNodeTls(node: VdmNodeRow, target: URL, signal?: Abo
       const reason: unknown = signal?.reason;
       reject(reason instanceof Error ? reason : new Error("aborted"));
     };
+    const connectTimer = setTimeout(() => socket.destroy(new Error(`No connection after ${CONNECT_TIMEOUT_MS / 1000} s`)), CONNECT_TIMEOUT_MS);
+    socket.once("secureConnect", () => clearTimeout(connectTimer));
+    socket.once("close", () => clearTimeout(connectTimer));
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener("abort", onAbort, { once: true });
     socket.once("secureConnect", () => { signal?.removeEventListener("abort", onAbort); resolve(); });
@@ -292,7 +302,14 @@ async function nodeRequest(node: VdmNodeRow, url: URL, method: string, headers: 
     // A node that loses power answers nothing, not even a reset. TCP keep-alive
     // ends the wait in about a minute; without it a backup or a transfer (and
     // the lock on its guest) stayed "running" until the 4-hour timeout.
-    req.on("socket", (s) => s.setKeepAlive(true, TCP_KEEPALIVE_DELAY_MS));
+    req.on("socket", (s) => {
+      s.setKeepAlive(true, TCP_KEEPALIVE_DELAY_MS);
+      if (!s.connecting) return;
+      const timer = setTimeout(() => req.destroy(new Error(`No connection after ${CONNECT_TIMEOUT_MS / 1000} s`)), CONNECT_TIMEOUT_MS);
+      const stop = () => clearTimeout(timer);
+      s.once("connect", stop);
+      s.once("close", stop);
+    });
     req.on("error", (error) => {
       settle();
       reject(req.reusedSocket && !signal?.aborted ? Object.assign(error, { staleConnection: true }) : error);
@@ -383,7 +400,8 @@ export function isInsecureNodeUrl(value: string): boolean {
 export async function fetchNode<T>(node: VdmNodeRow, pathname: string, init?: RequestInit & { timeoutMs?: number; retries?: number }): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const retries = init?.retries ?? (method === "GET" || method === "HEAD" ? DEFAULT_GET_RETRIES : 0);
-  const timeoutMs = init?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = init?.timeoutMs ?? (method === "GET" || method === "HEAD" ? DEFAULT_TIMEOUT_MS : DEFAULT_ACTION_TIMEOUT_MS);
+  const startedAt = Date.now();
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -413,7 +431,10 @@ export async function fetchNode<T>(node: VdmNodeRow, pathname: string, init?: Re
       if (error instanceof NodeRequestError) lastError = error;
       else if (controller.signal.aborted) lastError = new NodeRequestError(`Timeout after ${timeoutMs} ms`, node.name, "timeout");
       else lastError = new NodeRequestError(error instanceof Error ? error.message : "Network error", node.name, "network");
-      if (attempt >= retries || !retryable(method, lastError)) throw lastError;
+      // Asking again helps with a blip, not with a node that has just used up
+      // a whole timeout: that only doubled the wait on a dead node.
+      const quick = Date.now() - startedAt < 3_000 || init?.retries !== undefined;
+      if (attempt >= retries || !quick || !retryable(method, lastError)) throw lastError;
       await wait(Math.min(1_000, 150 * 2 ** attempt));
     } finally {
       clearTimeout(timeout);

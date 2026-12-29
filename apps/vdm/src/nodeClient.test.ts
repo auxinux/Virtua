@@ -122,8 +122,8 @@ describe("fetchNode", () => {
   it("bounds the wait for response headers without bounding the body", async () => {
     answer = () => { /* never answers */ };
     await expect(nodeHttp(target, "/dead", { headersTimeoutMs: 30 })).rejects.toThrow(/No answer from node-a/);
-    answer = (_req, res) => { res.writeHead(200); res.write("a"); setTimeout(() => res.end("b"), 80); };
-    const res = await nodeHttp(target, "/slow-body", { headersTimeoutMs: 40 });
+    answer = (_req, res) => { res.writeHead(200); res.write("a"); setTimeout(() => res.end("b"), 700); };
+    const res = await nodeHttp(target, "/slow-body", { headersTimeoutMs: 500 });
     await expect(res.text()).resolves.toBe("ab");
   });
 });

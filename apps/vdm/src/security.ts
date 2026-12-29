@@ -213,3 +213,34 @@ export function standbyAllowsRequest(method: string, pathname: string): boolean 
   if (["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return true;
   return pathname === "/api/vdm/auth/login" || pathname === "/api/vdm/auth/logout";
 }
+
+// ── What a read-only account may see ───────────────────────────────────────
+
+const HIDDEN = "••••••";
+
+/** Environment values of a container (database passwords, API keys): names only. */
+export function hideContainerSecrets<T>(details: T): T {
+  if (!details || typeof details !== "object") return details;
+  const env = (details as { env?: unknown }).env;
+  if (!Array.isArray(env)) return details;
+  return { ...details, env: env.map((entry) => typeof entry === "string" && entry.includes("=") ? `${entry.slice(0, entry.indexOf("="))}=${HIDDEN}` : entry) };
+}
+
+/** Quick create writes the guest's first password in the notes. */
+export function hideNotePasswords<T>(value: T): T {
+  if (typeof value === "string") {
+    return value.replace(/((?:pass(?:word|wd|phrase)?|mot de passe|mdp|secret|token)[^:=\n]{0,30}[:=]\s*)(\S+)/gi, `$1${HIDDEN}`) as T;
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, typeof entry === "string" ? hideNotePasswords(entry) : entry])) as T;
+  }
+  return value;
+}
+
+/** Fields that carry a secret in the result of a task (first password of a new guest). */
+export function hideSecretFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(hideSecretFields);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) =>
+    [key, /pass|secret|token/i.test(key) && (typeof entry === "string" || typeof entry === "number") ? HIDDEN : hideSecretFields(entry)]));
+}

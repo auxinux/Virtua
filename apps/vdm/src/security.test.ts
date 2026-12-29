@@ -12,6 +12,8 @@ import {
   parseBooleanQuery,
   parseDbTimestamp,
   removeInitialAdminPasswordFile,
+  hideContainerSecrets,
+  hideNotePasswords,
   standbyAllowsRequest,
   writeInitialAdminPasswordFile,
 } from "./security.js";
@@ -147,5 +149,17 @@ describe("initial admin password", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("what a viewer sees", () => {
+  it("hides container environment values, not their names", () => {
+    expect(hideContainerSecrets({ id: "a", env: ["DB_PASSWORD=x=y", "PATH=/bin", "FLAG"] })).toEqual({ id: "a", env: ["DB_PASSWORD=••••••", "PATH=••••••", "FLAG"] });
+    expect(hideContainerSecrets({ id: "a" })).toEqual({ id: "a" });
+  });
+
+  it("hides the passwords written in notes", () => {
+    const notes = "Créée le 1er — compte debian, mot de passe initial : aB3xY — à changer\nIP : 10.0.0.2";
+    expect(hideNotePasswords({ notes })).toEqual({ notes: "Créée le 1er — compte debian, mot de passe initial : •••••• — à changer\nIP : 10.0.0.2" });
   });
 });
