@@ -122,6 +122,10 @@ configure_mode() {
             "apps/vdm-ui/src/App.tsx"
             "INSTALL/vdm-install.sh"
             "INSTALL/vdm-ha-agent"
+            "INSTALL/install.sh"
+            "INSTALL/storage-permissions.sh"
+            "INSTALL/runtime-deploy.sh"
+            "package-lock.json"
             "lang/FR.json"
             "lang/EN.json"
         )

@@ -82,6 +82,8 @@ REQUIRED_RELEASE_FILES=(
     "INSTALL/vdm-install.sh"
     "INSTALL/vdm-ha-agent"
     "INSTALL/storage-permissions.sh"
+    "INSTALL/runtime-deploy.sh"
+    "package-lock.json"
     "lang/FR.json"
     "lang/EN.json"
 )
@@ -92,6 +94,12 @@ REQUIRED_RELEASE_FILES=(
     || error "Missing $INSTALL_DIR/INSTALL/storage-permissions.sh. Recreate the archive with INSTALL/release.sh and rerun install.sh."
 # shellcheck source=storage-permissions.sh
 source "$INSTALL_DIR/INSTALL/storage-permissions.sh"
+
+# Staged build, version switch and rollback.
+[[ -f "$INSTALL_DIR/INSTALL/runtime-deploy.sh" ]] \
+    || error "Missing $INSTALL_DIR/INSTALL/runtime-deploy.sh. Recreate the archive with INSTALL/release.sh and rerun install.sh."
+# shellcheck source=runtime-deploy.sh
+source "$INSTALL_DIR/INSTALL/runtime-deploy.sh"
 
 export DEBIAN_FRONTEND=noninteractive
 # DPkg::Lock::Timeout lets apt WAIT for the dpkg lock instead of failing — this
@@ -124,10 +132,16 @@ Usage:
 Mode behavior:
   install  Default mode. Ensures dependencies are present, rebuilds the panel, preserves data.
   update   Safe update mode for the panel, preserving data and configuration.
-  repair   Removes panel runtime artifacts (node_modules/dist/socket) before reinstalling.
+  repair   Reinstalls every panel runtime artifact (node_modules/dist) from scratch.
   reset    Removes AuxiNux portal data/config/runtime artifacts, then reinstalls the panel.
   clean    Like reset but goes further: removes node_modules, dist/, build artifacts,
            systemd units, .bak backup files, and iptables rules — then reinstalls fresh.
+
+Failed update:
+  The new version is built beside the running one, which is only stopped for
+  the switch. If the build fails nothing changes; if the new version does not
+  start, the previous one is put back (exit status 3). The database is copied
+  to /var/lib/auxinuxvirtual/db/backups before each switch.
 
 Previously aborted install:
   When systemd units are present without the completion marker, install.sh
@@ -169,6 +183,10 @@ parse_args() {
             -reset|--reset)
                 set_mode "reset"
                 ;;
+            --recover)
+                # Internal (run-setup.sh): undo an interrupted version switch.
+                set_mode "recover"
+                ;;
             -clean|--clean|-fresh|--fresh)
                 set_mode "clean"
                 ;;
@@ -200,7 +218,15 @@ APT_ERR="${INSTALL_TMP_DIR}/apt.err"
 cleanup_tmp() {
     [[ -n "${INSTALL_TMP_DIR:-}" ]] && rm -rf -- "$INSTALL_TMP_DIR" 2>/dev/null || true
 }
-trap cleanup_tmp EXIT
+on_exit() {
+    runtime_exit_guard
+    cleanup_tmp
+}
+trap on_exit EXIT
+# Without these a signal runs the EXIT trap but the script reports success.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 detect_project_version() {
     local version_file="$INSTALL_DIR/.auxinux-release-version"
@@ -425,7 +451,7 @@ arm_bridge_watchdog() {
     } > "$BRIDGE_WATCHDOG_SCRIPT"
     chmod +x "$BRIDGE_WATCHDOG_SCRIPT"
     rm -f "$BRIDGE_OK_SENTINEL"
-    setsid bash "$BRIDGE_WATCHDOG_SCRIPT" </dev/null >/dev/null 2>&1 &
+    setsid bash "$BRIDGE_WATCHDOG_SCRIPT" </dev/null >/dev/null 2>&1 9>&- &
     disown 2>/dev/null || true
     info "Anti-lockout watchdog armed (auto-restores network in 120s if not confirmed)"
 }
@@ -1146,8 +1172,9 @@ apply_mode_preflight() {
         update)
             ;;
         repair)
-            stop_auxinux_services_if_present
-            prepare_runtime_reinstall
+            # deploy_runtime rebuilds node_modules and dist from scratch and
+            # replaces them: deleting them here only meant that a repair
+            # without network finished off the panel.
             ;;
         reset)
             confirm_reset_mode
@@ -1848,22 +1875,13 @@ configure_libvirt_storage_apparmor() {
 
 install_node_modules() {
     step "Install Node.js dependencies"
-    cd "$INSTALL_DIR"
+    prepare_runtime_staging
+    cd "$RUNTIME_STAGING_DIR"
 
-    # If a node_modules tree was copied over from another machine (e.g. a
-    # developer's macOS workstation), the prebuilt native binaries inside it
-    # are Mach-O / wrong-ABI and will fail at runtime with:
-    #     "invalid ELF header"
-    # `npm install --prefer-offline` does NOT detect this — it sees the
-    # package already extracted and skips re-extraction. Wipe the native
-    # module dirs up-front so npm freshly re-extracts the right prebuilds
-    # (or falls through to the source build below).
-    info "Clearing native module trees to avoid cross-platform binaries"
-    rm -rf node_modules/argon2 node_modules/better-sqlite3 node_modules/node-pty \
-           apps/api/node_modules/argon2 apps/api/node_modules/better-sqlite3 \
-           apps/api/node_modules/node-pty 2>/dev/null || true
-
-    npm install --no-audit --prefer-offline
+    # The staging tree has no node_modules, so npm always extracts everything
+    # (a tree copied from another machine would hold wrong-platform binaries).
+    npm install --no-audit --prefer-offline \
+        || error "npm install failed (network?). The installed version was not touched and keeps running."
 
     # Re-run native lifecycle scripts after extraction. npm 12 removed the
     # legacy --build-from-source CLI config and blocks unapproved dependency
@@ -1884,15 +1902,17 @@ install_node_modules() {
 
 build_project() {
     step "Build project"
+    cd "$RUNTIME_STAGING_DIR"
+    npm run build || error "The build failed. The installed version was not touched and keeps running."
+    local artefact
+    for artefact in apps/api/dist/server.js apps/runner/dist/runner.js apps/ui/dist/index.html apps/cli/dist/cli.js; do
+        [[ -s "$artefact" ]] || error "The build did not produce ${artefact}; the installed version was not touched"
+    done
     cd "$INSTALL_DIR"
-
-    rm -rf apps/api/dist apps/runner/dist apps/ui/dist apps/cli/dist packages/shared/dist
-    npm run build
     success "Build completed"
 }
 
 install_cli_binary() {
-    step "Install CLI"
     install -d -m 0755 /usr/bin
     ln -sf "${INSTALL_DIR}/apps/cli/dist/cli.js" /usr/bin/virtua
     chmod 0755 "${INSTALL_DIR}/apps/cli/dist/cli.js" /usr/bin/virtua
@@ -2141,23 +2161,6 @@ disable_system_xrdp_once() {
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "$marker"
 }
 
-start_auxinux_services() {
-    step "Start AuxiNux services"
-    systemctl enable auxinuxvirtual-runner auxinuxvirtual-api >/dev/null 2>&1
-    systemctl restart auxinuxvirtual-runner
-
-    info "Waiting for runner socket..."
-    local i
-    for i in $(seq 1 20); do
-        [[ -S "$AUXINUX_RUNNER_SOCK" ]] && break
-        sleep 1
-    done
-
-    [[ -S "$AUXINUX_RUNNER_SOCK" ]] || warn "Runner socket not detected: $AUXINUX_RUNNER_SOCK"
-    systemctl restart auxinuxvirtual-api
-    info "Running deployed Virtua version: ${PROJECT_VERSION}"
-}
-
 final_summary() {
     step "Final verification"
     sleep 3
@@ -2206,10 +2209,32 @@ final_summary() {
     fi
 }
 
+# The web maintenance terminal runs inside auxinuxvirtual-api.service. An update
+# started there kills itself when it stops the API, with nobody left to start
+# the services again: hand it over to its own systemd unit.
+leave_api_service_cgroup() {
+    grep -q 'auxinuxvirtual-api\.service' "${PROC_SELF_CGROUP:-/proc/self/cgroup}" 2>/dev/null || return 0
+    local unit="auxinux-virtua-manual-setup" name
+    local -a env_args=()
+    for name in AUXINUX_ASSUME_YES AUXINUX_SETUP_VMBR0 AUXINUX_MIN_FREE_MB AUXINUX_HEALTH_TIMEOUT; do
+        [[ -n "${!name:-}" ]] && env_args+=("--setenv=${name}=${!name}")
+    done
+    systemd-run --quiet --collect --unit="$unit" "${env_args[@]}" \
+        /bin/bash "$INSTALL_DIR/INSTALL/install.sh" "$@" \
+        || error "This terminal belongs to the panel being updated. Run the installer over SSH instead."
+    info "This terminal belongs to the panel being updated and will close during the switch."
+    info "The installer continues in the background. Follow it with: journalctl -fu ${unit}"
+    exit 0
+}
+
 main() {
     parse_args "$@"
     detect_project_version
     require_root
+    leave_api_service_cgroup "$@"
+    acquire_install_lock
+    recover_interrupted_swap
+    [[ "$MODE" == "recover" ]] && return 0
     ensure_apt_prereqs
     validate_platform
     validate_release_sources
@@ -2233,17 +2258,13 @@ main() {
     configure_service_user
     create_data_dirs
     configure_libvirt_storage_apparmor
-    if [[ "$MODE" == "install" || "$MODE" == "update" ]]; then
-        stop_auxinux_services_if_present
-    fi
     install_node_modules
     build_project
-    install_cli_binary
     write_env_file
     write_systemd_units
     configure_firewall
     disable_system_xrdp_once
-    start_auxinux_services
+    deploy_runtime
     final_summary
     write_install_completion_marker
     PROGRESS_STEP="${PROGRESS_TOTAL}"
