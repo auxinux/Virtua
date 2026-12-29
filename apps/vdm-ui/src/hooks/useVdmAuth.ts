@@ -1,5 +1,6 @@
+import { useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { api, ApiError, SESSION_EXPIRED_EVENT } from "@/api/client";
 import type { VdmUser } from "@/types/vdm";
 
 export function useVdmAuth() {
@@ -10,8 +11,11 @@ export function useVdmAuth() {
     queryFn: async () => {
       try {
         return await api.get<VdmUser>("/api/vdm/auth/me");
-      } catch {
-        return null;
+      } catch (error) {
+        // Only a 401 means "not signed in". A VDM that restarts or a rate limit
+        // used to throw a signed-in user back to the login page.
+        if (error instanceof ApiError && error.status === 401) return null;
+        throw error;
       }
     },
     retry: false,
@@ -26,15 +30,15 @@ export function useVdmAuth() {
 
   const logoutMutation = useMutation({
     mutationFn: () => api.post("/api/vdm/auth/logout"),
-    onSuccess: () => {
-      queryClient.setQueryData(["vdm-me"], null);
-      queryClient.clear();
-    },
+    onSuccess: () => signedOut(queryClient),
   });
 
   return {
     user: meQuery.data ?? null,
     isLoading: meQuery.isLoading,
+    /** The VDM did not say who is signed in: neither the login page nor the app can be shown. */
+    unreachable: meQuery.isError && meQuery.data === undefined ? (meQuery.error as Error).message : null,
+    retry: () => { void meQuery.refetch(); },
     isAuthenticated: !!meQuery.data,
     isAdmin: meQuery.data?.role === "admin",
     login: loginMutation.mutateAsync,
@@ -42,4 +46,20 @@ export function useVdmAuth() {
     loginError: loginMutation.error?.message ?? null,
     isLoggingIn: loginMutation.isPending,
   };
+}
+
+/** Forget everything the previous account could see, then show the login page. */
+function signedOut(queryClient: ReturnType<typeof useQueryClient>) {
+  queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== "vdm-me" });
+  queryClient.setQueryData(["vdm-me"], null);
+}
+
+/** Mounted once: a session that ends while the app is open leads back to the login page. */
+export function useSessionExpiry() {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    const onExpired = () => signedOut(queryClient);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [queryClient]);
 }

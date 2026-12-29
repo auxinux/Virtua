@@ -3,12 +3,20 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
+import { ApiError } from "@/api/client";
 import { AppContextMenu } from "@/components/ui/AppContextMenu";
 import "./index.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { retry: 1, staleTime: 15_000, refetchOnWindowFocus: false },
+    queries: {
+      // A refusal (4xx) or a node that did not answer (502/504, already retried
+      // by the VDM) gives the same result a second later.
+      retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status >= 400),
+      staleTime: 15_000,
+      // Polling stops in a hidden tab, so the data is refreshed when it comes back.
+      refetchOnWindowFocus: true,
+    },
   },
 });
 
