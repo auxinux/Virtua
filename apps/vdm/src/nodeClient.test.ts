@@ -1,12 +1,13 @@
 import { execFileSync } from "child_process";
 import { X509Certificate } from "crypto";
 import * as fs from "fs";
+import * as http from "http";
 import * as https from "https";
 import type { AddressInfo } from "net";
 import * as os from "os";
 import * as path from "path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { configureNodeTls, evaluateNodeCertificate, fetchNode, nodeHttp, normalizeFingerprint, NodeRequestError, type VdmNodeRow } from "./nodeClient.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { configureNodeTls, dropNodeConnections, evaluateNodeCertificate, fetchNode, nodeHttp, normalizeFingerprint, onNodeMutation, NodeRequestError, type VdmNodeRow } from "./nodeClient.js";
 
 const node: VdmNodeRow = {
   id: 1,
@@ -22,39 +23,108 @@ const node: VdmNodeRow = {
   updated_at: "",
 };
 
-afterEach(() => vi.unstubAllGlobals());
-
 describe("fetchNode", () => {
-  it("adds the node token and decodes JSON", async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      expect(new Headers(init?.headers).get("x-auxinux-node-token")).toBe("secret-token");
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  type Seen = { method: string; url: string; headers: http.IncomingHttpHeaders; body: string; socket: unknown };
+  const seen: Seen[] = [];
+  let answer: (req: Seen, res: http.ServerResponse) => void;
+  let server: http.Server;
+  let target: VdmNodeRow;
+  const json = (res: http.ServerResponse, status: number, body: unknown) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  };
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const entry = { method: req.method ?? "", url: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks).toString(), socket: req.socket };
+        seen.push(entry);
+        answer(entry, res);
+      });
     });
-    vi.stubGlobal("fetch", fetchMock);
-    await expect(fetchNode(node, "/api/internal/node/summary", { retries: 0 })).resolves.toEqual({ ok: true });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    target = { ...node, api_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  });
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  beforeEach(() => { seen.length = 0; answer = (_req, res) => json(res, 200, { ok: true }); });
+
+  it("adds the node token and decodes JSON", async () => {
+    await expect(fetchNode(target, "/api/internal/node/summary", { retries: 0 })).resolves.toEqual({ ok: true });
+    expect(seen[0].headers["x-auxinux-node-token"]).toBe("secret-token");
   });
 
   it("retries a GET after a server error", async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "temporary" }), { status: 503 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
-    vi.stubGlobal("fetch", fetchMock);
-    await expect(fetchNode(node, "/api/internal/node/summary", { retries: 1 })).resolves.toEqual({ ok: true });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    answer = (_req, res) => (seen.length === 1 ? json(res, 503, { error: "temporary" }) : json(res, 200, { ok: true }));
+    await expect(fetchNode(target, "/api/internal/node/summary", { retries: 1 })).resolves.toEqual({ ok: true });
+    expect(seen).toHaveLength(2);
   });
 
   it("does not retry mutating requests", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "failed" }), { status: 503 }));
-    vi.stubGlobal("fetch", fetchMock);
-    await expect(fetchNode(node, "/api/internal/vms", { method: "POST", body: "{}", retries: 3 })).rejects.toBeInstanceOf(NodeRequestError);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    answer = (_req, res) => json(res, 503, { error: "failed" });
+    await expect(fetchNode(target, "/api/internal/vms", { method: "POST", body: "{}", retries: 3 })).rejects.toBeInstanceOf(NodeRequestError);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ body: "{}", headers: { "content-type": "application/json", "content-length": "2" } });
   });
 
   it("aborts requests that exceed their timeout", async () => {
-    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-    })));
-    await expect(fetchNode(node, "/slow", { timeoutMs: 10, retries: 0 })).rejects.toMatchObject({ failure: "timeout" });
+    answer = () => { /* never answers */ };
+    await expect(fetchNode(target, "/slow", { timeoutMs: 30, retries: 0 })).rejects.toMatchObject({ failure: "timeout" });
+  });
+
+  it("does not follow redirects: the token must not travel to another address", async () => {
+    let leaked = false;
+    const other = http.createServer((_req, res) => { leaked = true; json(res, 200, { secret: 1 }); });
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    try {
+      answer = (_req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${(other.address() as AddressInfo).port}/internal` }); res.end(); };
+      await expect(fetchNode(target, "/api/internal/node/summary", { retries: 0 })).rejects.toMatchObject({ failure: "http", statusCode: 302 });
+      expect(leaked).toBe(false);
+    } finally {
+      other.close();
+    }
+  });
+
+  it("reuses the connection of reads, never for a mutating request", async () => {
+    await fetchNode(target, "/a", { retries: 0 });
+    await fetchNode(target, "/b", { retries: 0 });
+    await fetchNode(target, "/c", { method: "POST", body: "{}" });
+    expect(seen[1].socket).toBe(seen[0].socket);
+    expect(seen[2].socket).not.toBe(seen[0].socket);
+  });
+
+  it("asks again when the node closed the idle connection it was about to reuse", async () => {
+    await fetchNode(target, "/a", { retries: 0 });
+    answer = (req, res) => {
+      if (req.socket === seen[0].socket) { (req.socket as import("net").Socket).destroy(); return; }
+      json(res, 200, { ok: "second" });
+    };
+    await expect(fetchNode(target, "/b", { retries: 0 })).resolves.toEqual({ ok: "second" });
+  });
+
+  it("reports changes made on a node, so cached reads can be dropped", async () => {
+    const changed: string[] = [];
+    onNodeMutation((name) => changed.push(name));
+    try {
+      await fetchNode(target, "/a", { retries: 0 });
+      expect(changed).toEqual([]);
+      await fetchNode(target, "/b", { method: "DELETE" });
+      expect(changed).toEqual(["node-a"]);
+    } finally {
+      onNodeMutation(() => {});
+    }
+  });
+
+  it("bounds the wait for response headers without bounding the body", async () => {
+    answer = () => { /* never answers */ };
+    await expect(nodeHttp(target, "/dead", { headersTimeoutMs: 30 })).rejects.toThrow(/No answer from node-a/);
+    answer = (_req, res) => { res.writeHead(200); res.write("a"); setTimeout(() => res.end("b"), 80); };
+    const res = await nodeHttp(target, "/slow-body", { headersTimeoutMs: 40 });
+    await expect(res.text()).resolves.toBe("ab");
   });
 });
 
@@ -153,6 +223,23 @@ describe.skipIf(!hasOpenssl)("https node with a pinned certificate", () => {
     await res.json();
     expect(seen[0]).toMatchObject({ url: "/upload?x=1", body: "chunk-1,chunk-2" });
     expect(pinned).toEqual([]);
+  });
+
+  it("reuses a verified connection for reads, and re-checks when the pin changes", async () => {
+    seen.length = 0;
+    let handshakes = 0;
+    const count = () => { handshakes += 1; };
+    server.on("secureConnection", count);
+    try {
+      await fetchNode(tlsNode(fingerprint), "/one", { retries: 0 });
+      await fetchNode(tlsNode(fingerprint), "/two", { retries: 0 });
+      expect(handshakes).toBe(1);
+      await expect(fetchNode(tlsNode("00:11:22:33"), "/three", { retries: 0 })).rejects.toMatchObject({ failure: "tls" });
+      expect(seen.map((s) => s.url)).toEqual(["/one", "/two"]);
+    } finally {
+      server.off("secureConnection", count);
+      dropNodeConnections(node.name);
+    }
   });
 
   it("refuses another certificate before sending anything (no token leak)", async () => {
