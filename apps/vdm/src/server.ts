@@ -38,6 +38,7 @@ import { parseLogSettings, serializeLogSettings, shouldLog, recordVdmLog, purgeO
 import { existingPoolAction, reconcileStorageMounts } from "./storageReconcile.js";
 import { registerVdmDesktopApi, revokeUserDesktopDevices } from "./desktop.js";
 import { NodeCache, isUnreachable, tagInventory } from "./nodeCache.js";
+import { buildStorageOverview, type NodePools, type PoolRow, type SharedRow } from "./storageOverview.js";
 import { LeaderLease, LEASE_TTL_MS } from "./leader.js";
 import { relayConsole } from "./consoleRelay.js";
 import { purgeHistory } from "./maintenance.js";
@@ -2896,6 +2897,22 @@ app.get("/api/vdm/storage", async (req, reply) => {
   requireAuth(req, reply);
   const rows = db.prepare("SELECT * FROM vdm_shared_storage ORDER BY name ASC").all() as VdmSharedStorageRow[];
   return rows.map(mapStorageRow);
+});
+
+// Capacity and mounts of the whole datacenter, for the dashboard and the storage page.
+app.get("/api/vdm/storage-overview", async (req, reply) => {
+  requireAuth(req, reply);
+  const shared = (db.prepare("SELECT * FROM vdm_shared_storage ORDER BY name ASC").all() as VdmSharedStorageRow[]).map(mapStorageRow);
+  const nodes = await Promise.all(enabledNodes().map(async (node): Promise<NodePools> => {
+    const base = { name: node.name, displayName: node.display_name ?? node.name, status: node.status };
+    try {
+      const read = await nodeCache.read<PoolRow[]>(node, "/api/internal/storage/pools", { ttlMs: 15_000 });
+      return { ...base, stale: read.stale, pools: Array.isArray(read.data) ? read.data : [] };
+    } catch (error) {
+      return { ...base, stale: true, pools: null, error: error instanceof Error ? error.message : undefined };
+    }
+  }));
+  return buildStorageOverview(nodes, shared as SharedRow[]);
 });
 
 const SMB_VALID_VERSIONS = new Set(["default", "1.0", "2.0", "2.1", "3", "3.0", "3.02", "3.11", "3.1.1"]);

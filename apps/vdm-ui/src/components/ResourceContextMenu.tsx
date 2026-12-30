@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tr } from "@/lib/i18n";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
@@ -136,14 +137,13 @@ export function ResourceContextMenu({ menu, onClose }: {
 
   const isRunning = r.state === "running";
   const realName = r.realName ?? r.name;
-  const where = `on node ${r.node}`;
   const href = r.kind === "docker"
     ? `/inventory/docker/${encodeURIComponent(r.node)}/${encodeURIComponent(r.name)}`
     : `/inventory/${r.kind}/${encodeURIComponent(r.node)}/${encodeURIComponent(r.name)}`;
 
   const entries: ContextMenuEntry[] = [
-    { label: "Open details", icon: ICONS.open, onClick: () => navigate(href) },
-    { label: "Console", icon: ICONS.console, disabled: !isRunning, onClick: () => navigate(`${href}/console`) },
+    { label: tr("Open details"), icon: ICONS.open, onClick: () => navigate(href) },
+    { label: tr("Console"), icon: ICONS.console, disabled: !isRunning, onClick: () => navigate(`${href}/console`) },
     { divider: true, label: "", onClick: () => {} },
   ];
 
@@ -159,26 +159,28 @@ export function ResourceContextMenu({ menu, onClose }: {
 
   if (r.kind !== "docker") {
     entries.push({ divider: true, label: "", onClick: () => {} });
-    entries.push({ label: "Snapshot", icon: ICONS.snapshot, onClick: async () => {
-      const n = await prompt({ title: "New snapshot", label: "Snapshot name", placeholder: "snapshot-name" });
+    entries.push({ label: tr("Snapshot"), icon: ICONS.snapshot, onClick: async () => {
+      const n = await prompt({ title: tr("New snapshot"), label: tr("Snapshot name"), placeholder: "snapshot-name" });
       if (n) snapshotMut.mutate(n);
     } });
     // Clone is VM-only: the VDM API exposes /vms/:node/:name/clone but has no
     // LXC equivalent, so offering it for containers opened a modal whose submit
     // could only 404.
-    if (r.kind === "vm") entries.push({ label: "Clone…", icon: ICONS.clone, onClick: () => setShowClone(true) });
-    entries.push({ label: "Migrate…", icon: ICONS.migrate, onClick: () => setShowMigrate(true) });
-    entries.push({ label: "Backup…", icon: ICONS.backup, onClick: () => setShowBackup(true) });
-    entries.push({ label: "Back up to PBS…", icon: ICONS.backup, onClick: () => setShowPbsBackup(true) });
+    if (r.kind === "vm") entries.push({ label: tr("Clone…"), icon: ICONS.clone, onClick: () => setShowClone(true) });
+    entries.push({ label: tr("Migrate…"), icon: ICONS.migrate, onClick: () => setShowMigrate(true) });
+    entries.push({ label: tr("Backup…"), icon: ICONS.backup, onClick: () => setShowBackup(true) });
+    entries.push({ label: tr("Back up to PBS…"), icon: ICONS.backup, onClick: () => setShowPbsBackup(true) });
   } else {
     entries.push({ divider: true, label: "", onClick: () => {} });
-    entries.push({ label: "Duplicate…", icon: ICONS.clone, onClick: () => setShowTransfer("duplicate") });
-    entries.push({ label: "Migrate…", icon: ICONS.migrate, onClick: () => setShowTransfer("migrate") });
+    entries.push({ label: tr("Duplicate…"), icon: ICONS.clone, onClick: () => setShowTransfer("duplicate") });
+    entries.push({ label: tr("Migrate…"), icon: ICONS.migrate, onClick: () => setShowTransfer("migrate") });
   }
 
   entries.push({ divider: true, label: "", onClick: () => {} });
-  entries.push({ label: "Delete", icon: ICONS.trash, danger: true, onClick: async () => {
-    if (await confirm({ title: `Delete ${r.displayName}?`, message: `${r.kind === "vm" ? `The VM ${realName} and its disks are` : `The container ${realName} and its data are`} permanently removed ${where}. This cannot be undone.`, confirmLabel: "Delete" })) deleteMut.mutate();
+  entries.push({ label: tr("Delete"), icon: ICONS.trash, danger: true, onClick: async () => {
+    if (await confirm({ title: tr("Delete {{displayName}}?", { displayName: r.displayName }), message: r.kind === "vm"
+      ? tr("The VM {{name}} and its disks are permanently removed from node {{node}}. This cannot be undone.", { name: realName, node: r.node })
+      : tr("The container {{name}} and its data are permanently removed from node {{node}}. This cannot be undone.", { name: realName, node: r.node }), confirmLabel: tr("Delete") })) deleteMut.mutate();
   } });
   // The rest is refused to a read-only account, and cannot reach a silent node.
   const allowed = isAdmin && !r.stale ? entries : entries.slice(0, 1);

@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { tr } from "@/lib/i18n";
+import { Select } from "@/components/ui/Select";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/api/client";
@@ -82,9 +84,9 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
     mutationFn: () => {
       let body: Record<string, unknown>;
       if (type === "vm") {
-        if (storageKind === "local" && !storagePool) throw new Error("Select a storage pool");
-        if (storageKind === "shared" && !sharedStorageName) throw new Error("Select a shared storage");
-        if (diskBus === "ide" && machine === "q35") throw new Error("The IDE disk bus needs the i440FX (pc) machine type");
+        if (storageKind === "local" && !storagePool) throw new Error(tr("Select a storage pool"));
+        if (storageKind === "shared" && !sharedStorageName) throw new Error(tr("Select a shared storage"));
+        if (diskBus === "ide" && machine === "q35") throw new Error(tr("The IDE disk bus needs the i440FX (pc) machine type"));
         body = {
           name, vcpus: cpu, memoryMb: memory, diskGb: disk,
           os: osType || "linux",
@@ -96,10 +98,10 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
         };
       } else if (type === "lxc") {
         const tpl = (templates.data ?? []).find((t) => t.name === templateName);
-        if (!tpl) throw new Error("Select a template");
-        if (password.length < 6) throw new Error("Password must be at least 6 characters");
-        if (storageKind === "local" && !storagePool) throw new Error("Select a storage pool");
-        if (storageKind === "shared" && !sharedStorageName) throw new Error("Select a shared storage");
+        if (!tpl) throw new Error(tr("Select a template"));
+        if (password.length < 6) throw new Error(tr("Password must be at least 6 characters"));
+        if (storageKind === "local" && !storagePool) throw new Error(tr("Select a storage pool"));
+        if (storageKind === "shared" && !sharedStorageName) throw new Error(tr("Select a shared storage"));
         body = {
           name, dist: tpl.dist, release: tpl.release, arch: tpl.arch, variant: tpl.variant,
           cpuCores: cpu, memoryMb: memory, diskGb: disk, password,
@@ -107,9 +109,9 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
           ...(bridge ? { bridge } : {}),
         };
       } else {
-        if (!image.trim()) throw new Error("An image is required");
-        if (storageKind === "local" && !storagePool) throw new Error("Select a storage pool");
-        if (storageKind === "shared" && !sharedStorageName) throw new Error("Select a shared storage");
+        if (!image.trim()) throw new Error(tr("An image is required"));
+        if (storageKind === "local" && !storagePool) throw new Error(tr("Select a storage pool"));
+        if (storageKind === "shared" && !sharedStorageName) throw new Error(tr("Select a shared storage"));
         body = {
           name, image: image.trim(),
           ...(storageKind === "local" ? { storagePool } : { sharedStorageName }),
@@ -130,52 +132,52 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
   });
 
   if (!open) return null;
-  const label = type === "vm" ? "Virtual Machine" : type === "lxc" ? "LXC Container" : "Docker Container";
+  const label = type === "vm" ? tr("Create a virtual machine") : type === "lxc" ? tr("Create an LXC container") : tr("Create a Docker container");
 
   return (
     <Modal open onClose={onClose} maxWidth="max-w-lg" closeOnBackdrop={false} className="p-4 sm:p-5 space-y-3">
-        <h3 className="text-base font-semibold text-vdm-text">Create {label}</h3>
+        <h3 className="text-base font-semibold text-vdm-text">{label}</h3>
 
         <div>
-          <label className="vdm-label">Target node</label>
-          <select className="vdm-input" value={node} onChange={(e) => changeNode(e.target.value)}>
-            {onlineNodes.length === 0 && <option value="">No online node</option>}
+          <label className="vdm-label">{tr("Target node")}</label>
+          <Select className="vdm-input" value={node} onChange={(e) => changeNode(e.target.value)}>
+            {onlineNodes.length === 0 && <option value="">{tr("No online node")}</option>}
             {onlineNodes.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
-          </select>
+          </Select>
         </div>
 
         <div>
-          <label className="vdm-label">Name</label>
+          <label className="vdm-label">{tr("Name")}</label>
           <input className="vdm-input font-mono" value={name} onChange={(e) => setName(e.target.value)} placeholder={type === "docker" ? "my-app" : "my-machine"} />
         </div>
 
         {/* Storage: local node pool OR shared storage */}
         <div>
-          <label className="vdm-label">Storage</label>
+          <label className="vdm-label">{tr("Storage")}</label>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => setStorageKind("local")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${storageKind === "local" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Local storage
+              {tr("Local storage")}
             </button>
             <button type="button" onClick={() => setStorageKind("shared")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${storageKind === "shared" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Shared storage
+              {tr("Shared storage")}
             </button>
           </div>
           {storageKind === "local" ? (
-            <select className="vdm-input mt-2" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
-              <option value="">Select local pool…</option>
+            <Select className="vdm-input mt-2" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
+              <option value="">{tr("Select local pool…")}</option>
               {(pools.data ?? []).filter((p) => {
                 const networkTypes = new Set(["nfs", "nfs4", "cifs", "smbfs", "glusterfs", "s3"]);
                 if (!networkTypes.has(p.type ?? "")) return true;
                 return p.mounted !== false;
               }).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-            </select>
+            </Select>
           ) : (
-            <select className="vdm-input mt-2" value={sharedStorageName} onChange={(e) => setSharedStorageName(e.target.value)}>
-              <option value="">Select shared storage…</option>
+            <Select className="vdm-input mt-2" value={sharedStorageName} onChange={(e) => setSharedStorageName(e.target.value)}>
+              <option value="">{tr("Select shared storage…")}</option>
               {(storagesQuery.data ?? []).map((s) => <option key={s.name} value={s.name}>{s.displayName} ({s.type})</option>)}
-            </select>
+            </Select>
           )}
         </div>
 
@@ -183,52 +185,52 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
           <>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="vdm-label">OS type</label>
+                <label className="vdm-label">{tr("OS type")}</label>
                 <input className="vdm-input" value={osType} onChange={(e) => setOsType(e.target.value)} placeholder="linux" />
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="vdm-label">Machine type</label>
-                <select className="vdm-input" value={machine} onChange={(e) => { const m = e.target.value; setMachine(m); if (m === "q35" && diskBus === "ide") setDiskBus("sata"); }}>
+                <label className="vdm-label">{tr("Machine type")}</label>
+                <Select className="vdm-input" value={machine} onChange={(e) => { const m = e.target.value; setMachine(m); if (m === "q35" && diskBus === "ide") setDiskBus("sata"); }}>
                   <option value="q35">q35 (PCIe)</option>
-                  <option value="pc">pc — i440FX (PCI + ISA, IDE)</option>
-                </select>
+                  <option value="pc">{tr("pc — i440FX (PCI + ISA, IDE)")}</option>
+                </Select>
               </div>
               <div>
-                <label className="vdm-label">CPU model</label>
-                <SearchSelect ariaLabel="CPU model" value={cpuModel}
+                <label className="vdm-label">{tr("CPU model")}</label>
+                <SearchSelect ariaLabel={tr("CPU model")} value={cpuModel}
                   options={cpuModelsForArch("x86_64").map((c) => ({ value: c, label: cpuLabel(c) }))}
                   onChange={(c) => { setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }} />
               </div>
               <div>
-                <label className="vdm-label">Disk bus</label>
-                <select className="vdm-input" value={diskBus} onChange={(e) => { const b = e.target.value; setDiskBus(b); if (b === "ide") setMachine("pc"); }}>
+                <label className="vdm-label">{tr("Disk bus")}</label>
+                <Select className="vdm-input" value={diskBus} onChange={(e) => { const b = e.target.value; setDiskBus(b); if (b === "ide") setMachine("pc"); }}>
                   <option value="virtio">virtio</option>
                   <option value="sata">SATA</option>
-                  <option value="ide">IDE (needs i440FX)</option>
+                  <option value="ide">{tr("IDE (needs i440FX)")}</option>
                   <option value="scsi">SCSI</option>
-                </select>
+                </Select>
               </div>
               <div>
-                <label className="vdm-label">Network card</label>
-                <select className="vdm-input" value={networkModel} onChange={(e) => setNetworkModel(e.target.value)}>
+                <label className="vdm-label">{tr("Network card")}</label>
+                <Select className="vdm-input" value={networkModel} onChange={(e) => setNetworkModel(e.target.value)}>
                   {nicModelsForArch("x86_64").map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                </select>
+                </Select>
               </div>
             </div>
             <label className={`flex items-center gap-2 text-sm text-vdm-text ${isVintageCpu(cpuModel) ? "" : "opacity-50"}`}>
               <input type="checkbox" checked={periodSpeed} disabled={!isVintageCpu(cpuModel)} onChange={(e) => setPeriodSpeed(e.target.checked)} />
-              Period speed (emulated CPU throttled to its era — DOS games)
+              {tr("Period speed (emulated CPU throttled to its era — DOS games)")}
             </label>
             <div>
-              <label className="vdm-label">Install ISO (optional)</label>
-              <SearchSelect ariaLabel="Install ISO" value={isoFile} onChange={setIsoFile} placeholder="None"
+              <label className="vdm-label">{tr("Install ISO (optional)")}</label>
+              <SearchSelect ariaLabel={tr("Install ISO")} value={isoFile} onChange={setIsoFile} placeholder={tr("None")}
                 options={(isos.data ?? []).filter((f) => f.type === "iso").map((f) => ({ value: f.filename, label: f.displayName ?? f.filename }))} />
             </div>
             <div>
-              <label className="vdm-label">Floppy A: (optional)</label>
-              <SearchSelect ariaLabel="Floppy A:" value={floppyFile} onChange={setFloppyFile} placeholder="None"
+              <label className="vdm-label">{tr("Floppy A: (optional)")}</label>
+              <SearchSelect ariaLabel={tr("Floppy A:")} value={floppyFile} onChange={setFloppyFile} placeholder={tr("None")}
                 options={(isos.data ?? []).filter((f) => f.type === "floppy").map((f) => ({ value: f.filename, label: f.displayName ?? f.filename }))} />
             </div>
           </>
@@ -237,15 +239,15 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
         {type === "lxc" && (
           <>
             <div>
-              <label className="vdm-label">Template</label>
-              <SearchSelect ariaLabel="Template" value={templateName} onChange={setTemplateName}
-                placeholder={templates.isLoading ? "Loading…" : "Select…"}
+              <label className="vdm-label">{tr("Template")}</label>
+              <SearchSelect ariaLabel={tr("Template")} value={templateName} onChange={setTemplateName}
+                placeholder={templates.isLoading ? tr("Loading…") : tr("Select…")}
                 options={(templates.data ?? []).map((t) => ({ value: t.name, label: `${t.dist} ${t.release} (${t.arch})${t.variant && t.variant !== "default" ? ` ${t.variant}` : ""}${t.cached ? " ✓" : ""}` }))} />
               {templates.isError && <p className="mt-1 text-xs text-vdm-danger">{templates.error.message}</p>}
             </div>
             <div>
-              <label className="vdm-label">Root password</label>
-              <input className="vdm-input font-mono" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" placeholder="min 6 chars" />
+              <label className="vdm-label">{tr("Root password")}</label>
+              <input className="vdm-input font-mono" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" placeholder={tr("min 6 chars")} />
             </div>
           </>
         )}
@@ -253,7 +255,7 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
         {type === "docker" && (
           <>
             <div>
-              <label className="vdm-label">Image</label>
+              <label className="vdm-label">{tr("Image")}</label>
               <input className="vdm-input font-mono" value={image} onChange={(e) => setImage(e.target.value)} placeholder="nginx:latest" list="vdm-docker-images" />
               <datalist id="vdm-docker-images">
                 {(images.data ?? []).flatMap((i) => (i.repoTags ?? []).filter((t) => t && !t.startsWith("<none>"))).map((t) => <option key={t} value={t} />)}
@@ -261,14 +263,14 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="vdm-label">Network</label>
-                <select className="vdm-input" value={dockerNet} onChange={(e) => setDockerNet(e.target.value)}>
-                  <option value="">default (bridge)</option>
+                <label className="vdm-label">{tr("Network")}</label>
+                <Select className="vdm-input" value={dockerNet} onChange={(e) => setDockerNet(e.target.value)}>
+                  <option value="">{tr("Default ({{name}})", { name: "bridge" })}</option>
                   {(dockerNets.data ?? []).filter((n) => n.name !== "host" && n.name !== "none").map((n) => <option key={n.name} value={n.name}>{n.name}</option>)}
-                </select>
+                </Select>
               </div>
               <div>
-                <label className="vdm-label">Ports (host:container)</label>
+                <label className="vdm-label">{tr("Ports (host:container)")}</label>
                 <input className="vdm-input font-mono" value={ports} onChange={(e) => setPorts(e.target.value)} placeholder="8080:80,443:443" />
               </div>
             </div>
@@ -278,16 +280,16 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
         {/* Resources */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           <div>
-            <label className="vdm-label">{type === "docker" ? "CPU limit" : "vCPU"}</label>
+            <label className="vdm-label">{type === "docker" ? tr("CPU limit") : "vCPU"}</label>
             <NumberInput min={1} value={cpu} onChange={setCpu} />
           </div>
           <div>
-            <label className="vdm-label">Memory (MB)</label>
+            <label className="vdm-label">{tr("Memory (MB)")}</label>
             <NumberInput min={64} step={64} value={memory} onChange={setMemory} />
           </div>
           {type !== "docker" && (
             <div>
-              <label className="vdm-label">Disk (GB)</label>
+              <label className="vdm-label">{tr("Disk (GB)")}</label>
               <NumberInput min={1} value={disk} onChange={setDisk} />
             </div>
           )}
@@ -295,24 +297,24 @@ export function CreateResourceModal({ open, onClose, type }: { open: boolean; on
 
         {(type === "vm" || type === "lxc") && (
           <div>
-            <label className="vdm-label">Network bridge</label>
-            <select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
-              <option value="">default ({type === "vm" ? "virbr0" : "lxcbr0"})</option>
+            <label className="vdm-label">{tr("Network bridge")}</label>
+            <Select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
+              <option value="">{tr("Default ({{name}})", { name: type === "vm" ? "virbr0" : "lxcbr0" })}</option>
               {(bridges.data ?? []).map((b) => <option key={b.name} value={b.name}>{b.name}</option>)}
-            </select>
+            </Select>
           </div>
         )}
 
         {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
           <button
             className="vdm-btn-primary"
             disabled={create.isPending || !node || !name.trim()}
             onClick={() => { setError(""); create.mutate(); }}
           >
-            {create.isPending ? "Creating…" : "Create"}
+            {create.isPending ? tr("Creating…") : tr("Create")}
           </button>
         </div>
     </Modal>

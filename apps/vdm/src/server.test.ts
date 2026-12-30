@@ -305,3 +305,17 @@ describe("operations on guests", () => {
     expect(db.prepare("SELECT * FROM vdm_resource_locks").all()).toEqual([]);
   });
 });
+
+describe("storage overview", () => {
+  it("gives a viewer the capacity and the mounts, and nothing without a session", async () => {
+    await registerNode("n1");
+    db.prepare("INSERT OR IGNORE INTO vdm_shared_storage (name, type, source, local_mount_path) VALUES ('overview-nas', 'nfs', 'nas:/x', '/mnt/nas')").run();
+    answers["GET /api/internal/storage/pools"] = [{ name: "overview-nas", type: "nfs", mounted: true, totalBytes: 1000, usedBytes: 250, freeBytes: 750 }];
+    const res = await viewer.send("GET", "/api/vdm/storage-overview");
+    expect(res.statusCode).toBe(200);
+    const share = res.json().shared.find((s: { name: string }) => s.name === "overview-nas");
+    expect(share).toMatchObject({ usage: { totalBytes: 1000, usedBytes: 250 }, mounts: [{ node: "n1", state: "mounted" }] });
+    expect((await app.inject({ method: "GET", url: "/api/vdm/storage-overview" })).statusCode).toBe(401);
+    db.prepare("DELETE FROM vdm_shared_storage WHERE name = 'overview-nas'").run();
+  });
+});

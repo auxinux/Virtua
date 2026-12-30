@@ -1,53 +1,44 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { Select } from "@/components/ui/Select";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useConfirm } from "@/hooks/useDialog";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { TaskStatusPill } from "@/components/ui/TaskStatusPill";
+import { PageHeader, Spinner } from "@/components/ui/page";
+import { tr, trn } from "@/lib/i18n";
+import { taskKindLabel, taskStatusLabel } from "@/lib/labels";
 import { Modal } from "@/components/ui/Dialogs";
 import type { VdmTask } from "@/types/vdm";
-
-function StatusBadge({ status }: { status: string }) {
-  const map: Record<string, string> = {
-    pending: "pill-gray", running: "pill-blue", completed: "pill-green",
-    failed: "pill-red", cancelled: "pill-gray", "recovery-required": "pill-yellow", "completed-with-warning": "pill-yellow",
-  };
-  return <span className={map[status] ?? "pill-gray"}>{status}</span>;
-}
-
-function ProgressBar({ value }: { value: number }) {
-  const color = value === 100 ? "bg-vdm-success" : "bg-vdm-accent";
-  return (
-    <div className="progress-bar w-24">
-      <div className={`h-full rounded-full transition-all ${color}`} style={{ width: `${Math.max(0, Math.min(100, value))}%` }} />
-    </div>
-  );
-}
+import { formatDateTime } from "@/lib/format";
+import { Bar } from "@/components/ui/Meter";
 
 // ── Task detail modal (opened on double-click) ─────────────────────────────
 function TaskDetailModal({ task, onClose }: { task: VdmTask; onClose: () => void }) {
   const fields: Array<[string, string | null]> = [
     ["ID", task.id],
-    ["Type", task.kind],
-    ["Label", task.label],
-    ["Status", task.status],
-    ["Progress", `${task.progress}%`],
-    ["Source node", task.sourceNode],
-    ["Target node", task.targetNode],
-    ["Resource type", task.resourceType],
-    ["Resource", task.resourceName],
-    ["Created by", task.createdBy],
-    ["Created", task.createdAt ? new Date(task.createdAt).toLocaleString() : null],
-    ["Updated", task.updatedAt ? new Date(task.updatedAt).toLocaleString() : null],
+    [tr("Type"), taskKindLabel(task.kind)],
+    [tr("Label"), task.label],
+    [tr("Status"), taskStatusLabel(task.status)],
+    [tr("Progress"), `${task.progress}%`],
+    [tr("Source node"), task.sourceNode],
+    [tr("Target node"), task.targetNode],
+    [tr("Resource type"), task.resourceType],
+    [tr("Resource"), task.resourceName],
+    [tr("Created by"), task.createdBy],
+    [tr("Created"), task.createdAt ? formatDateTime(task.createdAt) : null],
+    [tr("Updated"), task.updatedAt ? formatDateTime(task.updatedAt) : null],
   ];
   return (
     <Modal open onClose={onClose} maxWidth="max-w-2xl">
         <div className="flex items-center justify-between">
-          <h3 className="text-base font-semibold text-vdm-text">Task detail</h3>
-          <button className="vdm-btn-ghost" onClick={onClose}>Close</button>
+          <h3 className="text-base font-semibold text-vdm-text">{tr("Task detail")}</h3>
+          <button className="vdm-btn-ghost" onClick={onClose}>{tr("Close")}</button>
         </div>
         <div className="flex items-center gap-2">
-          <StatusBadge status={task.status} />
-          <span className="text-sm text-vdm-text capitalize">{task.kind}</span>
+          <TaskStatusPill status={task.status} />
+          <span className="text-sm text-vdm-text">{taskKindLabel(task.kind)}</span>
           <span className="text-sm text-vdm-textMuted">— {task.resourceName}</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
@@ -60,19 +51,19 @@ function TaskDetailModal({ task, onClose }: { task: VdmTask; onClose: () => void
         </div>
         {task.message && (
           <div>
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted mb-1">Message</h4>
+            <h4 className="text-xs font-semibold text-vdm-textMuted mb-1">{tr("Message")}</h4>
             <p className="text-sm text-vdm-text whitespace-pre-wrap">{task.message}</p>
           </div>
         )}
         {task.error && (
           <div>
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-vdm-danger mb-1">Error</h4>
+            <h4 className="text-xs font-semibold text-vdm-danger mb-1">{tr("Error")}</h4>
             <pre className="text-sm text-vdm-danger whitespace-pre-wrap break-all bg-vdm-bg rounded p-3 max-h-48 overflow-auto">{task.error}</pre>
           </div>
         )}
         {task.result !== undefined && task.result !== null && (
           <div>
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted mb-1">Result</h4>
+            <h4 className="text-xs font-semibold text-vdm-textMuted mb-1">{tr("Result")}</h4>
             <pre className="text-xs text-vdm-textMuted whitespace-pre-wrap break-all bg-vdm-bg rounded p-3 max-h-48 overflow-auto">{JSON.stringify(task.result, null, 2)}</pre>
           </div>
         )}
@@ -86,7 +77,9 @@ export default function TasksPage() {
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterKind, setFilterKind] = useState("all");
-  const [selectedTask, setSelectedTask] = useState<VdmTask | null>(null);
+  // In the address, so that a link (task panel, dashboard) opens one task.
+  const [params, setParams] = useSearchParams();
+  const selectedId = params.get("id");
 
   const tasksQuery = useQuery<VdmTask[]>({
     queryKey: ["vdm-tasks"],
@@ -105,79 +98,66 @@ export default function TasksPage() {
     return true;
   });
 
+  const selected = selectedId ? tasksQuery.data?.find((task) => task.id === selectedId) : undefined;
   const kinds = [...new Set((tasksQuery.data ?? []).map((t) => t.kind as string))].filter(Boolean);
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold text-vdm-text">Tasks</h1>
-          <p className="text-sm text-vdm-textMuted">{tasks.length} task{tasks.length !== 1 ? "s" : ""} · select a row for full details</p>
-        </div>
-        {tasksQuery.isFetching && (
-          <div className="w-4 h-4 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" />
-        )}
-      </div>
+      <PageHeader title={tr("Tasks")} detail={trn(tasks.length, "{{count}} task", "{{count}} tasks")} />
 
       <div className="flex gap-2 flex-wrap">
-        <select aria-label="Status" className="vdm-input w-full sm:w-40" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
-          <option value="all">All statuses</option>
-          <option value="pending">Pending</option>
-          <option value="running">Running</option>
-          <option value="completed">Completed</option>
-          <option value="completed-with-warning">Completed with warning</option>
-          <option value="failed">Failed</option>
-          <option value="recovery-required">Recovery required</option>
-        </select>
-        <select aria-label="Type" className="vdm-input w-full sm:w-44" value={filterKind} onChange={(e) => setFilterKind(e.target.value)}>
-          <option value="all">All types</option>
-          {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
-        </select>
+        <Select aria-label={tr("Status")} className="vdm-input w-full sm:w-40" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+          <option value="all">{tr("All statuses")}</option>
+          {["pending", "running", "completed", "completed-with-warning", "failed", "recovery-required"].map((s) => <option key={s} value={s}>{taskStatusLabel(s)}</option>)}
+        </Select>
+        <Select aria-label={tr("Type")} className="vdm-input w-full sm:w-44" value={filterKind} onChange={(e) => setFilterKind(e.target.value)}>
+          <option value="all">{tr("All types")}</option>
+          {kinds.map((k) => <option key={k} value={k}>{taskKindLabel(k)}</option>)}
+        </Select>
       </div>
 
       <div className="vdm-card overflow-x-auto">
         <table className="vdm-table vdm-table-stack">
           <thead>
-            <tr><th>ID</th><th>Type</th><th>Resource</th><th>Status</th><th>Progress</th><th>Started</th><th>Message</th></tr>
+            <tr><th>{tr("Type")}</th><th>{tr("Resource")}</th><th>{tr("Status")}</th><th>{tr("Progress")}</th><th>{tr("Started")}</th><th>{tr("Message")}</th></tr>
           </thead>
           <tbody>
             {tasksQuery.isLoading ? (
-              <tr><td colSpan={7} className="text-center py-8"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin mx-auto" /></td></tr>
+              <tr><td colSpan={6} className="text-center py-8"><Spinner className="mx-auto h-6 w-6" /></td></tr>
             ) : tasks.length === 0 ? (
-              <tr><td colSpan={7} className="text-center py-8 text-vdm-textMuted">{tasksQuery.isError ? <span className="text-vdm-danger">{tasksQuery.error.message}</span> : "No tasks found"}</td></tr>
+              <tr><td colSpan={6} className="text-center py-8 text-vdm-textMuted">{tasksQuery.isError ? <span className="text-vdm-danger">{tasksQuery.error.message}</span> : tr("No tasks found")}</td></tr>
             ) : tasks.map((task) => (
               <tr
                 key={task.id}
                 className="hover:bg-vdm-bg/40 transition-colors cursor-pointer"
-                onClick={() => setSelectedTask(task)}
+                onClick={() => setParams({ id: task.id })}
               >
-                <td data-label="ID" className="font-mono text-xs text-vdm-textMuted max-sm:hidden">{task.id.slice(0, 8)}…</td>
-                <td data-label="Type"><span className="pill-gray capitalize">{task.kind}</span></td>
-                <td data-label="Resource" className="text-sm">
+                <td data-label={tr("Type")}><span className="pill-gray">{taskKindLabel(task.kind)}</span></td>
+                <td data-label={tr("Resource")} className="text-sm">
                   <div className="min-w-0 break-words"><div className="font-medium text-vdm-text">{task.resourceName}</div>
                   {task.sourceNode && <div className="text-xs text-vdm-textMuted/70">{task.sourceNode}{task.targetNode ? ` → ${task.targetNode}` : ""}</div>}</div>
                 </td>
-                <td data-label="Status"><StatusBadge status={task.status} /></td>
-                <td data-label="Progress" className={task.status === "running" ? "" : "max-sm:hidden"}>
-                  {task.status === "running" || task.status === "completed" ? (
+                <td data-label={tr("Status")}><TaskStatusPill status={task.status} /></td>
+                <td data-label={tr("Progress")} className={task.status === "running" ? "" : "max-sm:!hidden"}>
+                  {task.status === "running" ? (
                     <div className="flex items-center gap-2">
-                      <ProgressBar value={task.progress ?? 0} />
-                      <span className="text-xs text-vdm-textMuted">{task.progress ?? 0}%</span>
+                      <Bar percent={task.progress ?? 0} label={tr("Progress")} className="w-24" />
+                      <span className="text-xs tabular-nums text-text-300">{task.progress ?? 0}%</span>
                     </div>
                   ) : "—"}
                 </td>
-                <td data-label="Started" className="text-xs text-vdm-textMuted whitespace-nowrap">
-                  {task.createdAt ? new Date(task.createdAt).toLocaleString() : "—"}
+                <td data-label={tr("Started")} className="text-xs text-vdm-textMuted whitespace-nowrap">
+                  {formatDateTime(task.createdAt)}
                 </td>
-                <td data-cell="title" className="text-xs sm:max-w-48">
+                <td data-cell="title" className={`text-xs sm:max-w-xs ${task.error || task.message || task.status === "recovery-required" ? "" : "max-sm:!hidden"}`}>
                   <div className="min-w-0">
                     <div className={`sm:truncate max-sm:break-words ${task.error ? "text-vdm-danger" : "text-vdm-textMuted"}`} title={task.error ?? task.message ?? undefined}>{task.error ?? task.message ?? "—"}</div>
                     {isAdmin && task.status === "recovery-required" && (
-                      <div className="mt-1 flex gap-1" onClick={(e) => e.stopPropagation()}>
+                      <div className="mt-1 flex flex-wrap gap-1" onClick={(e) => e.stopPropagation()}>
                         {(["completed", "failed"] as const).map((resolution) => (
-                          <button key={resolution} className={`${resolution === "failed" ? "vdm-btn-danger" : "vdm-btn-ghost"} text-[10px]`} disabled={resolveTask.isPending} onClick={async () => {
-                            if (await confirm({ title: `Mark this task ${resolution}?`, message: "The VDM no longer follows it. Check first, on both nodes, which copy of the guest is the good one.", confirmLabel: `Mark ${resolution}`, tone: "warning" })) resolveTask.mutate({ id: task.id, resolution });
-                          }}>Mark {resolution}</button>
+                          <button key={resolution} className={`${resolution === "failed" ? "vdm-btn-danger" : "vdm-btn-secondary"} text-xs`} disabled={resolveTask.isPending} onClick={async () => {
+                            if (await confirm({ title: resolution === "failed" ? tr("Mark this task as failed?") : tr("Mark this task as completed?"), message: tr("The VDM no longer follows it. Check first, on both nodes, which copy of the guest is the good one."), confirmLabel: resolution === "failed" ? tr("Mark as failed") : tr("Mark as completed"), tone: "warning" })) resolveTask.mutate({ id: task.id, resolution });
+                          }}>{resolution === "failed" ? tr("Mark as failed") : tr("Mark as completed")}</button>
                         ))}
                       </div>
                     )}
@@ -189,7 +169,7 @@ export default function TasksPage() {
         </table>
       </div>
 
-      {selectedTask && <TaskDetailModal task={tasksQuery.data?.find((t) => t.id === selectedTask.id) ?? selectedTask} onClose={() => setSelectedTask(null)} />}
+      {selected && <TaskDetailModal task={selected} onClose={() => setParams({}, { replace: true })} />}
       {confirmDialog}
     </div>
   );

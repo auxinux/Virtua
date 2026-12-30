@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { tr } from "@/lib/i18n";
+import { Select } from "@/components/ui/Select";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useConfirm, usePrompt } from "@/hooks/useDialog";
@@ -6,6 +8,7 @@ import { NumberInput } from "@/components/ui/NumberInput";
 import { SearchSelect } from "@/components/ui/SearchSelect";
 import type { VdmVmInfo } from "@/types/vdm";
 import { cpuLabel, cpuModelsForArch, isVintageCpu, machineChoice, nicModelsForArch } from "./vmHardwareOptions";
+import { formatDateTime } from "@/lib/format";
 
 // =============================================================================
 //  Config editors + multi-NIC managers + LXC snapshots for the VDM detail panels
@@ -14,7 +17,7 @@ import { cpuLabel, cpuModelsForArch, isVintageCpu, machineChoice, nicModelsForAr
 
 function SavedHint({ saved, error }: { saved: boolean; error?: string }) {
   if (error) return <span className="text-xs text-vdm-danger">{error}</span>;
-  if (saved) return <span className="text-xs text-vdm-success">Saved · restart to apply where needed</span>;
+  if (saved) return <span className="text-xs text-vdm-success">{tr("Saved · restart to apply where needed")}</span>;
   return null;
 }
 
@@ -49,40 +52,40 @@ export function VmConfigForm({ node, name, vm }: { node: string; name: string; v
 
   return (
     <div className="vdm-card p-4 space-y-3 max-w-md">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Configuration</h3>
+      <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Configuration")}</h3>
       <div className="grid grid-cols-2 gap-3">
         <div><label className="vdm-label">vCPUs</label><NumberInput min={1} value={vcpus} onChange={setVcpus} /></div>
-        <div><label className="vdm-label">Memory (MB)</label><NumberInput min={128} step={128} value={memoryMb} onChange={setMemoryMb} /></div>
+        <div><label className="vdm-label">{tr("Memory (MB)")}</label><NumberInput min={128} step={128} value={memoryMb} onChange={setMemoryMb} /></div>
       </div>
       <div className="grid grid-cols-2 gap-3">
         {x86 && (
-          <div><label className="vdm-label">Machine type</label>
-            <select className="vdm-input" value={machine} onChange={(e) => setMachine(e.target.value)}>
+          <div><label className="vdm-label">{tr("Machine type")}</label>
+            <Select className="vdm-input" value={machine} onChange={(e) => setMachine(e.target.value)}>
               {machine !== "q35" && machine !== "pc" && <option value={machine}>{machine || "—"}</option>}
               <option value="q35">q35 (PCIe)</option>
-              <option value="pc">pc — i440FX (IDE)</option>
-            </select>
+              <option value="pc">{tr("pc — i440FX (IDE)")}</option>
+            </Select>
           </div>
         )}
-        <div><label className="vdm-label">CPU model</label>
-          <SearchSelect ariaLabel="CPU model" value={cpuModel}
+        <div><label className="vdm-label">{tr("CPU model")}</label>
+          <SearchSelect ariaLabel={tr("CPU model")} value={cpuModel}
             options={[...(cpuModelsForArch(arch).includes(cpuModel) ? [] : [cpuModel]), ...cpuModelsForArch(arch)].map((c) => ({ value: c, label: cpuLabel(c) }))}
             onChange={(c) => { setCpuModel(c); if (!isVintageCpu(c)) setPeriodSpeed(false); }} />
         </div>
       </div>
       {x86 && (
         <label className={`flex items-center gap-2 text-sm text-vdm-text ${isVintageCpu(cpuModel) ? "" : "opacity-50"}`}>
-          <input type="checkbox" checked={periodSpeed} disabled={!isVintageCpu(cpuModel)} onChange={(e) => setPeriodSpeed(e.target.checked)} /> Period speed (emulated, throttled CPU)
+          <input type="checkbox" checked={periodSpeed} disabled={!isVintageCpu(cpuModel)} onChange={(e) => setPeriodSpeed(e.target.checked)} /> {" "}{tr("Period speed (emulated, throttled CPU)")}
         </label>
       )}
       {x86 && machine !== initialMachine && (
-        <p className="text-xs text-vdm-warning">Changing the chipset re-addresses every PCI device (applies at next start). q35 has no IDE; Secure Boot needs q35.</p>
+        <p className="text-xs text-vdm-warning">{tr("Changing the chipset re-addresses every PCI device (applies at next start). q35 has no IDE; Secure Boot needs q35.")}</p>
       )}
-      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> Autostart</label>
-      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={qemuAgent} onChange={(e) => setQemuAgent(e.target.checked)} /> QEMU Guest Agent</label>
+      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> {" "}{tr("Autostart")}</label>
+      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={qemuAgent} onChange={(e) => setQemuAgent(e.target.checked)} /> {" "}{tr("QEMU guest agent")}</label>
       <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={tpm} onChange={(e) => setTpm(e.target.checked)} /> TPM 2.0</label>
       <div className="flex items-center gap-3">
-        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => { setErr(""); save.mutate(); }}>{save.isPending ? "Saving…" : "Save"}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => { setErr(""); save.mutate(); }}>{save.isPending ? tr("Saving…") : tr("Save")}</button>
         <SavedHint saved={save.isSuccess} error={err || undefined} />
       </div>
     </div>
@@ -107,16 +110,16 @@ export function LxcConfigForm({ node, name, ct }: { node: string; name: string; 
 
   return (
     <div className="vdm-card p-4 space-y-3 max-w-md">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Configuration</h3>
+      <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Configuration")}</h3>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div><label className="vdm-label">CPUs</label><NumberInput min={1} value={cpuCores} onChange={setCpuCores} /></div>
-        <div><label className="vdm-label">Memory (MB)</label><NumberInput min={64} step={64} value={memoryMb} onChange={setMemoryMb} /></div>
-        <div><label className="vdm-label">Disk (GB)</label><NumberInput min={currentDiskGb} value={diskGb} onChange={setDiskGb} /></div>
+        <div><label className="vdm-label">{tr("Memory (MB)")}</label><NumberInput min={64} step={64} value={memoryMb} onChange={setMemoryMb} /></div>
+        <div><label className="vdm-label">{tr("Disk (GB)")}</label><NumberInput min={currentDiskGb} value={diskGb} onChange={setDiskGb} /></div>
       </div>
-      <p className="text-xs text-vdm-textMuted/70">Disk can only be expanded, not shrunk.</p>
-      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> Autostart</label>
+      <p className="text-xs text-vdm-textMuted/70">{tr("Disk can only be expanded, not shrunk.")}</p>
+      <label className="flex items-center gap-2 text-sm text-vdm-text"><input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> {" "}{tr("Autostart")}</label>
       <div className="flex items-center gap-3">
-        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => { setErr(""); save.mutate(); }}>{save.isPending ? "Saving…" : "Save"}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => { setErr(""); save.mutate(); }}>{save.isPending ? tr("Saving…") : tr("Save")}</button>
         <SavedHint saved={save.isSuccess} error={err || undefined} />
       </div>
     </div>
@@ -150,38 +153,38 @@ export function DockerConfigForm({ node, id, ct }: { node: string; id: string; c
 
   return (
     <div className="vdm-card p-4 space-y-3 max-w-md">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Edit Container (recreates)</h3>
+      <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Edit the container (recreates it)")}</h3>
       <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-        Editing recreates the container (stop + remove + recreate). Volumes are kept; files written outside a volume are lost.
+        {tr("Editing recreates the container (stop + remove + recreate). Volumes are kept; files written outside a volume are lost.")}
       </p>
       <div>
-        <label className="vdm-label">Image</label>
+        <label className="vdm-label">{tr("Image")}</label>
         <input className="vdm-input font-mono" value={image} onChange={(e) => setImage(e.target.value)} />
       </div>
       <div>
-        <label className="vdm-label">Command (optional)</label>
+        <label className="vdm-label">{tr("Command (optional)")}</label>
         <input className="vdm-input font-mono" value={command} onChange={(e) => setCommand(e.target.value)} />
       </div>
       <div>
-        <label className="vdm-label">Restart policy</label>
-        <select className="vdm-input" value={restartPolicy} onChange={(e) => setRestartPolicy(e.target.value)}>
+        <label className="vdm-label">{tr("Restart policy")}</label>
+        <Select className="vdm-input" value={restartPolicy} onChange={(e) => setRestartPolicy(e.target.value)}>
           {["no", "unless-stopped", "always", "on-failure"].map((p) => <option key={p} value={p}>{p}</option>)}
-        </select>
+        </Select>
       </div>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">CPU limit (0 = keep)</label><NumberInput min={0} value={cpuLimit} onChange={setCpuLimit} /></div>
-        <div><label className="vdm-label">Memory MB (0 = keep)</label><NumberInput min={0} value={memoryMb} onChange={setMemoryMb} /></div>
+        <div><label className="vdm-label">{tr("CPU limit (0 = keep)")}</label><NumberInput min={0} value={cpuLimit} onChange={setCpuLimit} /></div>
+        <div><label className="vdm-label">{tr("Memory MB (0 = keep)")}</label><NumberInput min={0} value={memoryMb} onChange={setMemoryMb} /></div>
       </div>
       <label className="flex items-center gap-2 cursor-pointer">
         <input type="checkbox" className="accent-vdm-accent" checked={privileged} onChange={(e) => setPrivileged(e.target.checked)} />
-        <span className="text-sm text-vdm-text">Privileged mode</span>
+        <span className="text-sm text-vdm-text">{tr("Privileged mode")}</span>
       </label>
       <div className="flex items-center gap-3">
         <button className="vdm-btn-primary" disabled={save.isPending} onClick={async () => {
-          if (!(await confirm({ title: "Recreate this container?", message: "It is stopped, removed and created again with these settings. Files it wrote outside a volume are lost.", confirmLabel: "Recreate", tone: "warning" }))) return;
+          if (!(await confirm({ title: tr("Recreate this container?"), message: tr("It is stopped, removed and created again with these settings. Files it wrote outside a volume are lost."), confirmLabel: tr("Recreate"), tone: "warning" }))) return;
           setErr("");
           save.mutate();
-        }}>{save.isPending ? "Recreating…" : "Save & Recreate"}</button>
+        }}>{save.isPending ? tr("Recreating…") : tr("Save and recreate")}</button>
         <SavedHint saved={save.isSuccess} error={err || undefined} />
       </div>
       {confirmDialog}
@@ -201,14 +204,14 @@ export function DockerExec({ node, id }: { node: string; id: string }) {
   });
   return (
     <div className="vdm-card p-4 space-y-3 max-w-2xl">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Execute</h3>
+      <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Execute")}</h3>
       <div className="flex gap-2">
-        <input className="vdm-input font-mono flex-1" placeholder="e.g. ls -la /app" value={command} onChange={(e) => setCommand(e.target.value)}
+        <input className="vdm-input font-mono flex-1" placeholder={tr("e.g. ls -la /app")} value={command} onChange={(e) => setCommand(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter" && command.trim() && !run.isPending) run.mutate(); }} />
-        <button className="vdm-btn-primary" disabled={run.isPending || !command.trim()} onClick={() => run.mutate()}>{run.isPending ? "Running…" : "Run"}</button>
+        <button className="vdm-btn-primary" disabled={run.isPending || !command.trim()} onClick={() => run.mutate()}>{run.isPending ? tr("Running…") : tr("Run")}</button>
       </div>
       {err && <p className="text-xs text-vdm-danger">{err}</p>}
-      {output && <pre className="bg-[#0d1117] rounded-lg p-3 text-xs font-mono text-vdm-textMuted overflow-auto max-h-72 whitespace-pre-wrap break-all">{output}</pre>}
+      {output && <pre className="bg-surface-950 rounded-lg p-3 text-xs font-mono text-vdm-textMuted overflow-auto max-h-72 whitespace-pre-wrap break-all">{output}</pre>}
     </div>
   );
 }
@@ -241,21 +244,21 @@ export function LxcNetworks({ node, name }: { node: string; name: string }) {
   return (
     <div className="space-y-3 max-w-2xl">
       <p className="text-xs text-vdm-textMuted bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-        Network changes take effect after the container is restarted.
+        {tr("Network changes take effect after the container is restarted.")}
       </p>
       {(nics.data ?? []).map((nic) => editIndex === nic.index ? (
         <LxcNicForm key={nic.index} base={base} bridges={bridges.data ?? []} nic={nic} onDone={() => { setEditIndex(null); refresh(); }} onCancel={() => setEditIndex(null)} />
       ) : (
         <NicCard key={nic.index} title={`eth${nic.index}`} primary={!!nic.primary || nic.index === 0}
-          rows={[["Bridge", nic.link], ["MAC", nic.hwaddr || "—"], ["IP", nic.ipv4 || "DHCP"], ...(nic.ipv4Gateway ? [["Gateway", nic.ipv4Gateway] as [string, string]] : [])]}
+          rows={[[tr("Bridge"), nic.link], ["MAC", nic.hwaddr || "—"], ["IP", nic.ipv4 || "DHCP"], ...(nic.ipv4Gateway ? [[tr("Gateway"), nic.ipv4Gateway] as [string, string]] : [])]}
           onEdit={() => setEditIndex(nic.index)} onDelete={async () => {
-            if (await confirm({ title: `Remove eth${nic.index}?`, message: `The container ${name} loses its network card on ${nic.link} at its next start.`, confirmLabel: "Remove" })) remove.mutate(nic.index);
+            if (await confirm({ title: tr("Remove eth{{index}}?", { index: nic.index }), message: tr("The container {{name}} loses its network card on {{link}} at its next start.", { name, link: nic.link }), confirmLabel: tr("Remove") })) remove.mutate(nic.index);
           }} deleting={remove.isPending} />
       ))}
       {remove.error && <p className="text-xs text-vdm-danger">{(remove.error as Error).message}</p>}
       {adding
         ? <LxcNicForm base={base} bridges={bridges.data ?? []} onDone={() => { setAdding(false); refresh(); }} onCancel={() => setAdding(false)} />
-        : <button className="vdm-btn-ghost" onClick={() => setAdding(true)}>+ Add network card</button>}
+        : <button className="vdm-btn-ghost" onClick={() => setAdding(true)}>{tr("+ Add network card")}</button>}
       {confirmDialog}
     </div>
   );
@@ -279,22 +282,22 @@ function LxcNicForm({ base, bridges, nic, onDone, onCancel }: {
   });
   return (
     <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
-      <h4 className="text-sm font-semibold text-vdm-text">{editing ? `Edit eth${nic!.index}` : "Add network card"}</h4>
+      <h4 className="text-sm font-semibold text-vdm-text">{editing ? tr("Edit eth{{index}}", { index: nic!.index }) : tr("Add network card")}</h4>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">Bridge</label>
-          <select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
+        <div><label className="vdm-label">{tr("Bridge")}</label>
+          <Select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
             {bridgeOptions.map((b) => <option key={b} value={b}>{b}</option>)}
-          </select>
+          </Select>
         </div>
         <div><label className="vdm-label">MAC</label><input className="vdm-input font-mono" value={mac} onChange={(e) => setMac(e.target.value.toLowerCase())} placeholder="auto" /></div>
-        <div><label className="vdm-label">Mode</label>
-          <select className="vdm-input" value={mode} onChange={(e) => setMode(e.target.value as "dhcp" | "static")}><option value="dhcp">DHCP</option><option value="static">Static</option></select>
+        <div><label className="vdm-label">{tr("Mode")}</label>
+          <Select className="vdm-input" value={mode} onChange={(e) => setMode(e.target.value as "dhcp" | "static")}><option value="dhcp">DHCP</option><option value="static">{tr("Static")}</option></Select>
         </div>
         <div><label className="vdm-label">IP (CIDR)</label><input className="vdm-input font-mono" value={ip} onChange={(e) => setIp(e.target.value)} placeholder="192.168.1.50/24" disabled={mode === "dhcp"} /></div>
-        <div className="col-span-2"><label className="vdm-label">Gateway</label><input className="vdm-input font-mono" value={gw} onChange={(e) => setGw(e.target.value)} placeholder="192.168.1.1" disabled={mode === "dhcp"} /></div>
+        <div className="col-span-2"><label className="vdm-label">{tr("Gateway")}</label><input className="vdm-input font-mono" value={gw} onChange={(e) => setGw(e.target.value)} placeholder="192.168.1.1" disabled={mode === "dhcp"} /></div>
       </div>
       {save.error && <p className="text-xs text-vdm-danger">{(save.error as Error).message}</p>}
-      <div className="flex gap-2"><button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{editing ? "Save" : "Add"}</button><button className="vdm-btn-ghost" onClick={onCancel}>Cancel</button></div>
+      <div className="flex gap-2"><button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{editing ? tr("Save") : tr("Add")}</button><button className="vdm-btn-ghost" onClick={onCancel}>{tr("Cancel")}</button></div>
     </div>
   );
 }
@@ -323,26 +326,26 @@ export function DockerNetworks({ node, id }: { node: string; id: string }) {
     <div className="space-y-3 max-w-2xl">
       {(nics.data ?? []).map((nic) => (
         <NicCard key={nic.network} title={nic.network} primary={nic.primary || !canDelete}
-          rows={[["IP", nic.ipAddress ? `${nic.ipAddress}${nic.ipPrefixLen ? `/${nic.ipPrefixLen}` : ""}` : "—"], ["Gateway", nic.gateway || "—"], ["MAC", nic.macAddress || "—"]]}
+          rows={[["IP", nic.ipAddress ? `${nic.ipAddress}${nic.ipPrefixLen ? `/${nic.ipPrefixLen}` : ""}` : "—"], [tr("Gateway"), nic.gateway || "—"], ["MAC", nic.macAddress || "—"]]}
           onDelete={async () => {
-            if (await confirm({ title: `Disconnect from ${nic.network}?`, message: "The container leaves this network at once; its connections through it are cut.", confirmLabel: "Disconnect" })) disconnect.mutate(nic.network);
+            if (await confirm({ title: tr("Disconnect from {{network}}?", { network: nic.network }), message: tr("The container leaves this network at once; its connections through it are cut."), confirmLabel: tr("Disconnect") })) disconnect.mutate(nic.network);
           }} deleting={disconnect.isPending} />
       ))}
       {disconnect.error && <p className="text-xs text-vdm-danger">{(disconnect.error as Error).message}</p>}
       {adding ? (
         <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
-          <h4 className="text-sm font-semibold text-vdm-text">Connect to a network</h4>
+          <h4 className="text-sm font-semibold text-vdm-text">{tr("Connect to a network")}</h4>
           <div className="grid grid-cols-2 gap-3">
-            <div><label className="vdm-label">Network</label>
-              <select className="vdm-input" value={network} onChange={(e) => setNetwork(e.target.value)}><option value="">Choose…</option>{available.map((n) => <option key={n} value={n}>{n}</option>)}</select>
+            <div><label className="vdm-label">{tr("Network")}</label>
+              <Select className="vdm-input" value={network} onChange={(e) => setNetwork(e.target.value)}><option value="">{tr("Choose…")}</option>{available.map((n) => <option key={n} value={n}>{n}</option>)}</Select>
             </div>
-            <div><label className="vdm-label">IPv4 (optional)</label><input className="vdm-input font-mono" value={ipv4} onChange={(e) => setIpv4(e.target.value)} placeholder="172.20.0.10" /></div>
+            <div><label className="vdm-label">{tr("IPv4 (optional)")}</label><input className="vdm-input font-mono" value={ipv4} onChange={(e) => setIpv4(e.target.value)} placeholder="172.20.0.10" /></div>
           </div>
           {connect.error && <p className="text-xs text-vdm-danger">{(connect.error as Error).message}</p>}
-          <div className="flex gap-2"><button className="vdm-btn-primary" disabled={connect.isPending || !network} onClick={() => connect.mutate()}>Connect</button><button className="vdm-btn-ghost" onClick={() => setAdding(false)}>Cancel</button></div>
+          <div className="flex gap-2"><button className="vdm-btn-primary" disabled={connect.isPending || !network} onClick={() => connect.mutate()}>{tr("Connect")}</button><button className="vdm-btn-ghost" onClick={() => setAdding(false)}>{tr("Cancel")}</button></div>
         </div>
       ) : (
-        <button className="vdm-btn-ghost" disabled={available.length === 0} onClick={() => setAdding(true)}>+ Connect to a network</button>
+        <button className="vdm-btn-ghost" disabled={available.length === 0} onClick={() => setAdding(true)}>{tr("+ Connect to a network")}</button>
       )}
       {confirmDialog}
     </div>
@@ -361,9 +364,9 @@ function NicCard({ title, primary, rows, onEdit, onDelete, deleting }: {
           {primary && <span className="pill-blue text-2xs">primary</span>}
         </div>
         <div className="flex items-center gap-2">
-          {onEdit && <button className="vdm-btn-ghost text-xs" onClick={onEdit}>Edit</button>}
+          {onEdit && <button className="vdm-btn-ghost text-xs" onClick={onEdit}>{tr("Edit")}</button>}
           <button className="vdm-btn-danger text-xs disabled:opacity-30 disabled:cursor-not-allowed" disabled={primary || deleting}
-            title={primary ? "The primary card cannot be removed" : undefined} onClick={onDelete}>Delete</button>
+            title={primary ? tr("The primary card cannot be removed") : undefined} onClick={onDelete}>{tr("Delete")}</button>
         </div>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
@@ -390,17 +393,17 @@ export function LxcSnapshots({ node, name }: { node: string; name: string }) {
   return (
     <div className="space-y-3">
       <div className="flex justify-end">
-        <button className="vdm-btn-primary" disabled={busy} onClick={async () => { const n = await prompt({ title: "New snapshot", label: "Snapshot name", placeholder: "snapshot-name" }); if (n) create.mutate(n); }}>{create.isPending ? "Creating…" : "+ New Snapshot"}</button>
+        <button className="vdm-btn-primary" disabled={busy} onClick={async () => { const n = await prompt({ title: tr("New snapshot"), label: tr("Snapshot name"), placeholder: "snapshot-name" }); if (n) create.mutate(n); }}>{create.isPending ? tr("Creating…") : tr("+ New snapshot")}</button>
       </div>
       <div className="vdm-card divide-y divide-vdm-border/50">
         {(snaps.data ?? []).length === 0 ? (
-          <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">{snaps.isLoading ? "Loading…" : snaps.error?.message ?? "No snapshots"}</p>
+          <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">{snaps.isLoading ? tr("Loading…") : snaps.error?.message ?? tr("No snapshots")}</p>
         ) : (snaps.data ?? []).map((s) => (
           <div key={s.name} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
             <span className="font-mono text-sm text-vdm-text flex-1 basis-full sm:basis-0 break-all">{s.name}</span>
-            <span className="text-xs text-vdm-textMuted basis-full sm:basis-auto">{s.createdAt ? new Date(s.createdAt).toLocaleString() : "—"}</span>
-            <button className="vdm-btn-warning text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Rollback to ${s.name}?`, message: "The container state will be reverted to this snapshot.", confirmLabel: "Rollback", tone: "warning" })) rollback.mutate(s.name); }}>Rollback</button>
-            <button className="vdm-btn-danger text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: `Delete snapshot ${s.name}?`, message: "This snapshot will be permanently removed.", confirmLabel: "Delete" })) del.mutate(s.name); }}>Delete</button>
+            <span className="text-xs text-vdm-textMuted basis-full sm:basis-auto">{formatDateTime(s.createdAt)}</span>
+            <button className="vdm-btn-warning text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: tr("Rollback to {{name}}?", { name: s.name }), message: tr("The container state will be reverted to this snapshot."), confirmLabel: tr("Rollback"), tone: "warning" })) rollback.mutate(s.name); }}>{tr("Rollback")}</button>
+            <button className="vdm-btn-danger text-xs" disabled={busy} onClick={async () => { if (await confirm({ title: tr("Delete snapshot {{name}}?", { name: s.name }), message: tr("This snapshot will be permanently removed."), confirmLabel: tr("Delete") })) del.mutate(s.name); }}>{tr("Delete")}</button>
           </div>
         ))}
       </div>
@@ -477,7 +480,7 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
   const [floppyNote, setFloppyNote] = useState("");
   const onFloppyDone = (res: unknown) => {
     const r = (res ?? {}) as { pendingRestart?: boolean; message?: string };
-    setFloppyNote(r.pendingRestart ? (r.message ?? "Applies after the next full stop/start.") : "");
+    setFloppyNote(r.pendingRestart ? (r.message ?? tr("Applies after the next full stop and start.")) : "");
     refresh();
   };
   const attachFloppy = useMutation({
@@ -501,24 +504,24 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
     <div className="space-y-5 max-w-3xl">
       {err && <p className="text-xs text-vdm-danger bg-vdm-danger/10 border border-vdm-danger/30 rounded px-3 py-2">{err}</p>}
       <p className="text-xs text-vdm-textMuted bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-        Hardware changes apply to the VM definition. Attach/detach on a running VM may require a restart to be visible in the guest.
+        {tr("Hardware changes apply to the VM definition. Attach/detach on a running VM may require a restart to be visible in the guest.")}
       </p>
 
       {/* ── ISO drive ── */}
       <section className="space-y-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">CD/DVD drive</h3>
+        <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("CD/DVD drive")}</h3>
         <div className="vdm-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
-            <span className="text-sm font-mono text-vdm-text truncate">{vm.mountedIso || "No disc"}</span>
+            <span className="text-sm font-mono text-vdm-text truncate">{vm.mountedIso || tr("No disc")}</span>
             {vm.mountedIso && (
               <button className="vdm-btn-danger text-xs" disabled={ejectIso.isPending} onClick={() => { setErr(""); ejectIso.mutate(); }}>
-                {ejectIso.isPending ? "Ejecting…" : "Eject"}
+                {ejectIso.isPending ? tr("Ejecting…") : tr("Eject")}
               </button>
             )}
           </div>
           <div className="flex items-center gap-2">
-            <SearchSelect ariaLabel="Insert an ISO" className="flex-1" value="" disabled={attachIso.isPending}
-              placeholder={nodeIsos.length ? "Insert an ISO…" : "No ISO available on this node"}
+            <SearchSelect ariaLabel={tr("Insert an ISO")} className="flex-1" value="" disabled={attachIso.isPending}
+              placeholder={nodeIsos.length ? tr("Insert an ISO…") : tr("No ISO available on this node")}
               options={nodeIsos.map((i) => ({ value: i.filename, label: `${i.filename} (${formatBytes(i.sizeBytes)})` }))}
               onChange={(filename) => { if (filename) { setErr(""); attachIso.mutate(filename); } }} />
           </div>
@@ -528,29 +531,29 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
       {/* ── Floppy drive A: (x86 only) ── */}
       {floppyCapable && (
         <section className="space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Floppy drive (A:)</h3>
+          <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Floppy drive (A:)")}</h3>
           <div className="vdm-card p-4 space-y-3">
             <div className="flex items-center justify-between gap-3">
               <span className="text-sm font-mono text-vdm-text truncate">
-                {vm.mountedFloppy || (vm.floppyDrive ? "Empty drive" : "No floppy drive")}
+                {vm.mountedFloppy || (vm.floppyDrive ? tr("Empty drive") : tr("No floppy drive"))}
               </span>
               <div className="flex gap-2">
                 {vm.mountedFloppy && (
                   <button className="vdm-btn-danger text-xs" disabled={ejectFloppy.isPending} onClick={() => { setErr(""); ejectFloppy.mutate(false); }}>
-                    {ejectFloppy.isPending ? "Ejecting…" : "Eject"}
+                    {ejectFloppy.isPending ? tr("Ejecting…") : tr("Eject")}
                   </button>
                 )}
                 {vm.floppyDrive && (
                   <button className="vdm-btn-ghost text-xs" disabled={ejectFloppy.isPending} onClick={async () => {
-                    if (await confirm({ title: "Remove drive A:?", message: "The floppy drive is removed from the VM definition. The image file is kept in the library.", confirmLabel: "Remove" })) {
+                    if (await confirm({ title: tr("Remove drive A:?"), message: tr("The floppy drive is removed from the VM definition. The image file is kept in the library."), confirmLabel: tr("Remove") })) {
                       setErr(""); ejectFloppy.mutate(true);
                     }
-                  }}>Remove drive</button>
+                  }}>{tr("Remove drive")}</button>
                 )}
               </div>
             </div>
-            <SearchSelect ariaLabel="Insert a floppy" value="" disabled={attachFloppy.isPending}
-              placeholder={nodeFloppies.length ? "Insert a floppy image (write-protected)…" : "No floppy image on this node"}
+            <SearchSelect ariaLabel={tr("Insert a floppy")} value="" disabled={attachFloppy.isPending}
+              placeholder={nodeFloppies.length ? tr("Insert a floppy image (write-protected)…") : tr("No floppy image on this node")}
               options={nodeFloppies.map((i) => ({ value: i.filename, label: `${i.filename} (${formatBytes(i.sizeBytes)})` }))}
               onChange={(filename) => { if (filename) { setErr(""); attachFloppy.mutate(filename); } }} />
             {floppyNote && <p className="text-xs text-vdm-warning">{floppyNote}</p>}
@@ -560,25 +563,25 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
 
       {/* ── Disks ── */}
       <section className="space-y-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Disks</h3>
-        {disks.length === 0 && <p className="text-sm text-vdm-textMuted italic">No disk attached.</p>}
+        <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Disks")}</h3>
+        {disks.length === 0 && <p className="text-sm text-vdm-textMuted italic">{tr("No disk attached.")}</p>}
         {disks.map((d) => (
           <NicCard
             key={d.device}
             title={d.device}
             primary={false}
-            rows={[["Size", formatBytes(d.sizeBytes)], ["Format", d.format || "—"], ["Bus", d.bus || "—"], ["Path", d.source || "—"], ["Mode", d.readonly ? "read-only" : "read-write"]]}
+            rows={[[tr("Size"), formatBytes(d.sizeBytes)], [tr("Format"), d.format || "—"], [tr("Bus"), d.bus || "—"], [tr("Path"), d.source || "—"], [tr("Mode"), d.readonly ? tr("Read-only") : tr("Read and write")]]}
             onEdit={async () => {
               const currentGb = Math.max(1, Math.round(d.sizeBytes / 1024 ** 3));
-              const v = await prompt({ title: `Resize ${d.device}`, label: `New size in GB (current: ${currentGb} GB — growing only)`, placeholder: String(currentGb + 10) });
+              const v = await prompt({ title: tr("Resize {{device}}", { device: d.device }), label: tr("New size in GB (current: {{currentGb}} GB — growing only)", { currentGb }), placeholder: String(currentGb + 10) });
               const sizeGb = Number(v);
               if (!v) return;
-              if (!Number.isInteger(sizeGb) || sizeGb * 1024 ** 3 <= d.sizeBytes) { setErr(`${d.device}: the new size must be a whole number of GB above ${formatBytes(d.sizeBytes)}`); return; }
+              if (!Number.isInteger(sizeGb) || sizeGb * 1024 ** 3 <= d.sizeBytes) { setErr(tr("{{device}}: the new size must be a whole number of GB above {{size}}", { device: d.device, size: formatBytes(d.sizeBytes) })); return; }
               setErr("");
               resizeDisk.mutate({ device: d.device, sizeGb });
             }}
             onDelete={async () => {
-              if (await confirm({ title: `Detach ${d.device}?`, message: "The disk is removed from the VM. Its image file is kept on the storage pool.", confirmLabel: "Detach" })) {
+              if (await confirm({ title: tr("Detach {{device}}?", { device: d.device }), message: tr("The disk is removed from the VM. Its image file is kept on the storage pool."), confirmLabel: tr("Detach") })) {
                 setErr("");
                 detachDisk.mutate(d.device);
               }
@@ -588,13 +591,13 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
         ))}
         {addDisk
           ? <AttachDiskForm base={base} pools={pools.data ?? []} onDone={() => { setAddDisk(false); refresh(); }} onCancel={() => setAddDisk(false)} />
-          : <button className="vdm-btn-ghost" onClick={() => { setErr(""); setAddDisk(true); }}>+ Add disk</button>}
+          : <button className="vdm-btn-ghost" onClick={() => { setErr(""); setAddDisk(true); }}>{tr("+ Add disk")}</button>}
       </section>
 
       {/* ── Network cards ── */}
       <section className="space-y-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Network cards</h3>
-        {nics.length === 0 && <p className="text-sm text-vdm-textMuted italic">No network card.</p>}
+        <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Network cards")}</h3>
+        {nics.length === 0 && <p className="text-sm text-vdm-textMuted italic">{tr("No network card.")}</p>}
         {nics.map((n, i) => editNic === n.mac ? (
           <VmNicForm key={n.mac} base={base} bridges={bridges.data ?? []} nic={n} arch={vm.arch} onDone={() => { setEditNic(null); refresh(); }} onCancel={() => setEditNic(null)} />
         ) : (
@@ -602,10 +605,10 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
             key={n.mac}
             title={`net${i}`}
             primary={false}
-            rows={[["Bridge", n.source || "—"], ["MAC", n.mac], ["Model", n.model || "virtio"]]}
+            rows={[[tr("Bridge"), n.source || "—"], ["MAC", n.mac], [tr("Model"), n.model || "virtio"]]}
             onEdit={() => { setErr(""); setEditNic(n.mac); }}
             onDelete={async () => {
-              if (await confirm({ title: `Detach ${n.mac}?`, message: running ? "The VM is running; the guest will lose this interface." : "This network card will be removed from the VM.", confirmLabel: "Detach" })) {
+              if (await confirm({ title: tr("Detach {{mac}}?", { mac: n.mac }), message: running ? tr("The VM is running; the guest will lose this interface.") : tr("This network card will be removed from the VM."), confirmLabel: tr("Detach") })) {
                 setErr("");
                 detachNic.mutate(n.mac);
               }
@@ -615,7 +618,7 @@ export function VmHardwarePanel({ node, name, vm }: { node: string; name: string
         ))}
         {addNic
           ? <VmNicForm base={base} bridges={bridges.data ?? []} arch={vm.arch} onDone={() => { setAddNic(false); refresh(); }} onCancel={() => setAddNic(false)} />
-          : <button className="vdm-btn-ghost" onClick={() => { setErr(""); setAddNic(true); }}>+ Add network card</button>}
+          : <button className="vdm-btn-ghost" onClick={() => { setErr(""); setAddNic(true); }}>{tr("+ Add network card")}</button>}
       </section>
 
       {confirmDialog}
@@ -639,30 +642,30 @@ function AttachDiskForm({ base, pools, onDone, onCancel }: {
   });
   return (
     <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
-      <h4 className="text-sm font-semibold text-vdm-text">Add disk</h4>
+      <h4 className="text-sm font-semibold text-vdm-text">{tr("Add disk")}</h4>
       <div className="grid grid-cols-2 gap-3">
-        <div><label className="vdm-label">Size (GB)</label><NumberInput min={1} value={sizeGb} onChange={setSizeGb} /></div>
-        <div><label className="vdm-label">Storage pool</label>
-          <select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
+        <div><label className="vdm-label">{tr("Size (GB)")}</label><NumberInput min={1} value={sizeGb} onChange={setSizeGb} /></div>
+        <div><label className="vdm-label">{tr("Storage pool")}</label>
+          <Select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
             {pools.length === 0 && <option value="">default</option>}
             {pools.map((p) => <option key={p.name} value={p.name}>{p.name}{p.type ? ` (${p.type})` : ""}</option>)}
-          </select>
+          </Select>
         </div>
-        <div><label className="vdm-label">Bus</label>
-          <select className="vdm-input" value={bus} onChange={(e) => setBus(e.target.value as typeof bus)}>
+        <div><label className="vdm-label">{tr("Bus")}</label>
+          <Select className="vdm-input" value={bus} onChange={(e) => setBus(e.target.value as typeof bus)}>
             {(["virtio", "sata", "scsi", "ide"] as const).map((b) => <option key={b} value={b}>{b}</option>)}
-          </select>
+          </Select>
         </div>
-        <div><label className="vdm-label">Format</label>
-          <select className="vdm-input" value={format} onChange={(e) => setFormat(e.target.value as typeof format)}>
+        <div><label className="vdm-label">{tr("Format")}</label>
+          <Select className="vdm-input" value={format} onChange={(e) => setFormat(e.target.value as typeof format)}>
             {(["qcow2", "raw"] as const).map((f) => <option key={f} value={f}>{f}</option>)}
-          </select>
+          </Select>
         </div>
       </div>
       {save.error && <p className="text-xs text-vdm-danger">{(save.error as Error).message}</p>}
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onCancel}>Cancel</button>
-        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Attaching…" : "Attach"}</button>
+        <button className="vdm-btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? tr("Attaching…") : tr("Attach")}</button>
       </div>
     </div>
   );
@@ -686,26 +689,26 @@ function VmNicForm({ base, bridges, nic, arch, onDone, onCancel }: {
   });
   return (
     <div className="vdm-card p-4 space-y-3 border border-vdm-accent/40">
-      <h4 className="text-sm font-semibold text-vdm-text">{editing ? `Edit ${nic!.mac}` : "Add network card"}</h4>
+      <h4 className="text-sm font-semibold text-vdm-text">{editing ? tr("Edit {{mac}}", { mac: nic!.mac }) : tr("Add network card")}</h4>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div><label className="vdm-label">Bridge</label>
-          <select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
+        <div><label className="vdm-label">{tr("Bridge")}</label>
+          <Select className="vdm-input" value={bridge} onChange={(e) => setBridge(e.target.value)}>
             {bridgeOptions.map((b) => <option key={b} value={b}>{b}</option>)}
-          </select>
+          </Select>
         </div>
-        <div><label className="vdm-label">Model</label>
-          <select className="vdm-input" value={model} onChange={(e) => setModel(e.target.value)}>
+        <div><label className="vdm-label">{tr("Model")}</label>
+          <Select className="vdm-input" value={model} onChange={(e) => setModel(e.target.value)}>
             {nicModelsForArch(arch).map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
+          </Select>
         </div>
-        <div><label className="vdm-label">MAC {editing ? "" : "(optional)"}</label>
+        <div><label className="vdm-label">MAC {editing ? "" : tr("(optional)")}</label>
           <input className="vdm-input font-mono" placeholder="aa:bb:cc:dd:ee:ff" value={mac} onChange={(e) => setMac(e.target.value)} />
         </div>
       </div>
       {save.error && <p className="text-xs text-vdm-danger">{(save.error as Error).message}</p>}
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onCancel}>Cancel</button>
-        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : editing ? "Save" : "Attach"}</button>
+        <button className="vdm-btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? tr("Saving…") : editing ? tr("Save") : tr("Attach")}</button>
       </div>
     </div>
   );

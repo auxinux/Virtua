@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { tr } from "@/lib/i18n";
 import { SpiceMainConn, sendCtrlAltDel } from "spice-client";
 import { api } from "@/api/client";
 import { consoleWsUrl } from "@/components/consoles/consoleWsUrl";
@@ -6,7 +7,7 @@ import { consoleWsUrl } from "@/components/consoles/consoleWsUrl";
 export function SpiceConsole({ ticketPath }: { ticketPath: string }) {
   const screenId = `vdm-spice-${useId().replace(/:/g, "")}`;
   const connRef = useRef<SpiceMainConn | null>(null);
-  const [status, setStatus] = useState("Connecting…");
+  const [status, setStatus] = useState(tr("Connecting…"));
   const [connected, setConnected] = useState(false);
 
   useLayoutEffect(() => {
@@ -50,13 +51,13 @@ export function SpiceConsole({ ticketPath }: { ticketPath: string }) {
         if (disposed) return;
         connRef.current = new SpiceMainConn({
           uri: consoleWsUrl(ticket), password: password ?? "", screen_id: screenId, scale_view: true,
-          onsuccess: () => { if (!disposed) { setConnected(true); setStatus("Connected"); } },
-          onerror: (error: Error) => { if (!disposed) { setConnected(false); setStatus(error?.message || "SPICE connection failed"); } },
+          onsuccess: () => { if (!disposed) { setConnected(true); setStatus(tr("Connected")); } },
+          onerror: (error: Error) => { if (!disposed) { setConnected(false); setStatus(error?.message || tr("SPICE connection failed")); } },
         });
         const screen = document.getElementById(screenId);
         if (screen) { mutations = new MutationObserver(fit); mutations.observe(screen, { childList: true }); fit(); }
       } catch (error) {
-        if (!disposed) setStatus(error instanceof Error ? error.message : "SPICE connection failed");
+        if (!disposed) setStatus(error instanceof Error ? error.message : tr("SPICE connection failed"));
       }
     })();
 
@@ -73,7 +74,7 @@ export function SpiceConsole({ ticketPath }: { ticketPath: string }) {
     <div className="relative h-full w-full overflow-hidden bg-black">
       <div id={screenId} className="h-full w-full" />
       <div className="absolute left-3 top-3 rounded bg-black/65 px-2 py-1 text-xs text-white">{status}</div>
-      {connected && <button type="button" className="absolute right-3 top-3 rounded bg-black/65 px-2 py-1 text-xs text-white hover:bg-black/80" onClick={() => connRef.current && sendCtrlAltDel(connRef.current)}>Ctrl+Alt+Del</button>}
+      {connected && <button type="button" className="absolute right-3 top-3 rounded bg-black/65 px-2 py-1 text-xs text-white hover:bg-black/80" onClick={() => connRef.current && sendCtrlAltDel(connRef.current)}>{tr("Ctrl+Alt+Del")}</button>}
     </div>
   );
 }

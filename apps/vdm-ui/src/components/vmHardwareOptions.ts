@@ -1,3 +1,5 @@
+import { tr } from "@/lib/i18n";
+
 // Mirrors packages/shared/src/schemas/hardware.ts (the node API enforces it):
 // the VDM UI bundle only imports shared types, never runtime code.
 export const X86_CPU_MODELS = [
@@ -9,11 +11,11 @@ const ARM_CPU_MODELS = ["auto", "host", "max"];
 const VINTAGE_CPUS = ["286", "386", "486", "pentium", "pentium2", "pentium3", "pentium4"];
 
 const CPU_LABELS: Record<string, string> = {
-  auto: "Auto (host CPU)",
-  host: "Host (passthrough)",
-  max: "Max (all QEMU features)",
-  "286": "Intel 286 (runs as a 486)",
-  "386": "Intel 386 (runs as a 486)",
+  auto: tr("Automatic (host CPU)"),
+  host: tr("Host (passed through)"),
+  max: tr("Max (every QEMU feature)"),
+  "286": tr("Intel 286 (runs as a 486)"),
+  "386": tr("Intel 386 (runs as a 486)"),
   "486": "Intel 486",
   pentium: "Pentium",
   pentium2: "Pentium II",

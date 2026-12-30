@@ -1,3 +1,5 @@
+import { tr } from "@/lib/i18n";
+
 let csrfToken: string | null = null;
 
 /** A node that hangs must not leave a page (and one of the browser's six connections) waiting for ever. */
@@ -47,7 +49,7 @@ function fail(method: string, path: string, status: number, body: unknown): neve
 
 function unreachable(method: string, error: unknown): never {
   const timedOut = error instanceof DOMException && error.name === "TimeoutError";
-  const message = timedOut ? "The VDM took too long to answer" : "The VDM cannot be reached (network error)";
+  const message = timedOut ? tr("The VDM took too long to answer") : tr("The VDM cannot be reached (network error)");
   reportMutationError(method, message);
   throw new ApiError(message, 0);
 }
@@ -109,13 +111,13 @@ async function upload<T>(path: string, form: FormData, options: UploadOptions = 
       try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {}; } catch { parsed = { error: xhr.statusText }; }
       resolve({ status: xhr.status, body: parsed });
     };
-    xhr.onerror = () => reject(new TypeError("Network error"));
+    xhr.onerror = () => reject(new TypeError(tr("Network error")));
     xhr.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
     if (options.signal?.aborted) { reject(new DOMException("Upload cancelled", "AbortError")); return; }
     options.signal?.addEventListener("abort", () => xhr.abort(), { once: true });
     xhr.send(form);
   }).catch((error) => {
-    if (error instanceof DOMException && error.name === "AbortError") throw new ApiError("Upload cancelled", 0);
+    if (error instanceof DOMException && error.name === "AbortError") throw new ApiError(tr("Upload cancelled"), 0);
     return unreachable("POST", error);
   });
   if (status < 200 || status >= 300) {

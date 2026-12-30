@@ -2,40 +2,26 @@ import { Suspense, lazy, useEffect, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
-import { buildAllResourceRows, type AllResourceRow } from "@/lib/allResources";
 import type { VdmVm, VdmVmInfo, VdmVmStats, VdmLxc, VdmDocker, VdmNode, VdmSharedStorage, VdmSnapshot, VdmTask } from "@/types/vdm";
 import { LogsModal } from "@/components/LogsModal";
 import type { ConsoleMode } from "@/components/ConsoleModal";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
-import { PowerButtons } from "@/components/PowerButtons";
-import { StateChip } from "@/components/ui/StateChip";
+import { GuestHeader } from "@/components/GuestHeader";
+import { TaskLine } from "@/components/Layout/TaskPanel";
+import { Empty, Loading } from "@/components/ui/page";
+import { Tabs } from "@/components/ui/Tabs";
+import { formatBytes, formatDateTime, formatMemoryMb } from "@/lib/format";
+import { tr } from "@/lib/i18n";
 import { VmConfigForm, VmHardwarePanel, LxcConfigForm, DockerConfigForm, DockerExec, LxcNetworks, DockerNetworks, LxcSnapshots } from "@/components/ResourcePanels";
 import { ResourceMetaPanel } from "@/components/ResourceMetaPanel";
 import { resourceLabel } from "@/lib/resourceLabel";
 import { MigrateModal, CloneModal, BackupModal, DockerTransferModal } from "@/components/TransferModals";
 import { PbsBackupModal } from "@/components/PbsBackupModal";
-import { ResourceContextMenu, type ResourceMenuTarget } from "@/components/ResourceContextMenu";
-import { ContextMenuState } from "@/components/ui/ContextMenu";
 import { useConfirm, usePrompt } from "@/hooks/useDialog";
 import { useVdmAuth } from "@/hooks/useVdmAuth";
 
 // Only once a console is opened, never with the inventory.
 const ConsoleModal = lazy(() => import("@/components/ConsoleModal").then((m) => ({ default: m.ConsoleModal })));
-
-function Icon({ path, className = "w-4 h-4" }: { path: string; className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5}>
-      <path strokeLinecap="round" strokeLinejoin="round" d={path} />
-    </svg>
-  );
-}
-
-function formatBytes(bytes: number) {
-  if (!bytes) return "—";
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
 
 function StatBar({ label, used, total, bytes = true }: { label: string; used: number; total: number; bytes?: boolean }) {
   const pct = total === 0 ? 0 : Math.min(100, Math.round(used / total * 100));
@@ -55,7 +41,7 @@ function StatBar({ label, used, total, bytes = true }: { label: string; used: nu
 }
 
 function AgentStatus({ label, present, connected, responding }: { label: string; present?: boolean; connected?: boolean; responding?: boolean }) {
-  const state = !present ? "Not configured" : responding === false ? "Not responding" : connected ? "Connected" : "Disconnected";
+  const state = !present ? tr("Not configured") : responding === false ? tr("Not responding") : connected ? tr("Connected") : tr("Disconnected");
   const cls = !present ? "pill-gray" : (responding === false || !connected) ? "pill-yellow" : "pill-green";
   return <div className="flex items-center justify-between rounded border border-vdm-border px-3 py-2 text-xs"><span className="text-vdm-textMuted">{label}</span><span className={cls}>{state}</span></div>;
 }
@@ -65,22 +51,9 @@ function AdminOnly({ children }: { children: React.ReactNode }) {
   const { isAdmin } = useVdmAuth();
   return (
     <fieldset disabled={!isAdmin} className="min-w-0">
-      {!isAdmin && <p className="mb-3 text-xs text-vdm-textMuted">Read-only account: these settings can only be changed by an administrator.</p>}
+      {!isAdmin && <p className="mb-3 text-xs text-vdm-textMuted">{tr("Read-only account: these settings can only be changed by an administrator.")}</p>}
       {children}
     </fieldset>
-  );
-}
-
-// ── Action Modal (power actions, migrate, clone, backup) ──────────────────
-function ActionButton({ label, icon, onClick, variant = "ghost", disabled }: { label: string; icon: string; onClick: () => void; variant?: "ghost" | "primary" | "danger" | "success" | "warning"; disabled?: boolean }) {
-  const cls = {
-    ghost: "vdm-btn-ghost", primary: "vdm-btn-primary",
-    danger: "vdm-btn-danger", success: "vdm-btn-success", warning: "vdm-btn-warning",
-  }[variant];
-  return (
-    <button className={cls} onClick={onClick} disabled={disabled}>
-      <Icon path={icon} className="w-3.5 h-3.5" />{label}
-    </button>
   );
 }
 
@@ -107,12 +80,12 @@ function useConsole(openInitially: boolean, target: { type: "vms" | "lxc" | "doc
 }
 
 /** Loading, or why the guest cannot be shown (it is not always "not found"). */
-function DetailPlaceholder({ query, what }: { query: { isLoading: boolean; error: Error | null; refetch: () => unknown }; what: string }) {
-  if (query.isLoading) return <div className="flex items-center justify-center h-40"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>;
+function DetailPlaceholder({ query }: { query: { isLoading: boolean; error: Error | null; refetch: () => unknown } }) {
+  if (query.isLoading) return <Loading />;
   return (
     <div className="p-4 sm:p-6 space-y-3">
-      <p className="text-sm text-vdm-danger break-words">{query.error?.message ?? `${what} not found`}</p>
-      <button className="vdm-btn-ghost" onClick={() => void query.refetch()}>Try again</button>
+      <p className="text-sm text-vdm-danger break-words">{query.error?.message ?? tr("This machine was not found on its node")}</p>
+      <button className="vdm-btn-ghost" onClick={() => void query.refetch()}>{tr("Try again")}</button>
     </div>
   );
 }
@@ -120,7 +93,18 @@ function DetailPlaceholder({ query, what }: { query: { isLoading: boolean; error
 /** The last refresh failed: what is shown is older than it looks. */
 function StaleNotice({ error }: { error: Error | null }) {
   if (!error) return null;
-  return <p role="status" className="rounded border border-vdm-warning/40 bg-vdm-warning/10 px-3 py-2 text-xs text-vdm-warning break-words">Not refreshed, this is the last known state: {error.message}</p>;
+  return <p role="status" className="rounded border border-vdm-warning/40 bg-vdm-warning/10 px-3 py-2 text-xs text-vdm-warning break-words">{tr("Not refreshed, this is the last known state: {{message}}", { message: error.message })}</p>;
+}
+
+/** What was done to one machine, wherever it was then: a migration is listed on both nodes. */
+function GuestTasks({ node, name }: { node: string; name: string }) {
+  const query = useQuery<VdmTask[]>({ queryKey: ["vdm-tasks"], queryFn: () => api.get("/api/vdm/tasks"), refetchInterval: 10_000 });
+  const tasks = (query.data ?? []).filter((task) => task.resourceName === name && (task.sourceNode === node || task.targetNode === node));
+  return (
+    <div className="vdm-card divide-y divide-surface-600 overflow-hidden">
+      {query.isLoading ? <Loading /> : tasks.length === 0 ? <Empty title={query.error?.message ?? tr("No recent task for this machine")} /> : tasks.map((task) => <TaskLine key={task.id} task={task} />)}
+    </div>
+  );
 }
 
 interface DetailProps { nodeName: string; name: string; openConsole: boolean; href: string }
@@ -193,77 +177,54 @@ function VmDetail({ nodeName, name: vmName, openConsole: consoleRequested, href 
   const stats = statsQuery.data;
   const isRunning = vm?.state === "running";
 
-  if (!vm) return <DetailPlaceholder query={vmQuery} what="VM" />;
+  if (!vm) return <DetailPlaceholder query={vmQuery} />;
 
   return (
     <div className="space-y-4">
-      {/* Header */}
-      <div className="flex items-start gap-3">
-        <div className="flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-lg font-semibold text-vdm-text break-all">{resourceLabel(vm)}</h2>
-            <StateChip state={vm.state} />
-          </div>
-          <p className="text-sm text-vdm-textMuted mt-0.5">{nodeName} · {vm.vcpus} vCPU · {vm.memoryMb} MB RAM</p>
-        </div>
-        {vmQuery.isFetching && <div className="w-4 h-4 border border-vdm-accent border-t-transparent rounded-full animate-spin mt-1" />}
-      </div>
-
+      <GuestHeader
+        kind="vm" node={nodeName} id={vm.name} name={vm.name} label={resourceLabel(vm)} state={vm.state} refreshing={vmQuery.isFetching}
+        detail={[vm.vcpus && `${vm.vcpus} vCPU`, vm.memoryMb && formatMemoryMb(vm.memoryMb)].filter(Boolean).join(" · ")}
+        consoles={[
+          { label: tr("Text console"), icon: "terminal", onClick: () => openConsole("term") },
+          { label: tr("Graphical console (VNC)"), icon: "screen", onClick: () => openConsole("vnc") },
+          { label: tr("Graphical console (SPICE)"), icon: "screen", onClick: () => openConsole("spice") },
+          { label: tr("Remote desktop (RDP)"), icon: "remote", onClick: () => openConsole("rdp") },
+        ]}
+        onMigrate={() => setShowMigrate(true)}
+        actions={[
+          { label: tr("Clone"), icon: "clone", onClick: () => setShowClone(true) },
+          { label: tr("Back up"), icon: "backup", onClick: () => setShowBackup(true) },
+          { label: tr("Back up to PBS"), icon: "backup", onClick: () => setShowPbsBackup(true) },
+        ]}
+        onLogs={() => setShowLogs(true)}
+      />
       <StaleNotice error={vmQuery.error} />
-
-      {/* Action toolbar */}
-      <div className="flex flex-wrap gap-2 p-3 bg-vdm-bg rounded-lg border border-vdm-border">
-        {isAdmin && <PowerButtons kind="vm" node={nodeName} id={vm.name} name={vm.name} state={vm.state} />}
-        {isAdmin && <>
-          <div className="hidden sm:block h-6 w-px bg-vdm-border self-center" />
-          <ActionButton label="Migrate" icon="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" onClick={() => setShowMigrate(true)} />
-          <ActionButton label="Clone" icon="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 0 1 1.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 0 0-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 0 1-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 0 0-3.375-3.375h-1.5a1.125 1.125 0 0 1-1.125-1.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H9.75" onClick={() => setShowClone(true)} />
-          <ActionButton label="Backup" icon="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 11.278 3.75 9m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 13.903 3.75 11.625" onClick={() => setShowBackup(true)} />
-          <ActionButton label="Back up to PBS" icon="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 11.278 3.75 9m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 13.903 3.75 11.625" onClick={() => setShowPbsBackup(true)} />
-        </>}
-        <ActionButton label="Logs" icon="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" onClick={() => setShowLogs(true)} />
-        {isAdmin && <>
-          <div className="hidden sm:block h-6 w-px bg-vdm-border self-center" />
-          <ActionButton label="Console" icon="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z" variant="primary" disabled={!isRunning} onClick={() => openConsole("term")} />
-          <ActionButton label="Graphical" icon="M2.25 12.75V12a2.25 2.25 0 0 1 2.25-2.25h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" disabled={!isRunning} onClick={() => openConsole("vnc")} />
-          <ActionButton label="SPICE" icon="M9.75 17 9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2Z" disabled={!isRunning} onClick={() => openConsole("spice")} />
-          <ActionButton label="RDP" icon="M12 16.5V21m0 0H7.5m4.5 0h4.5M3.75 4.5h16.5v12H3.75v-12Z" disabled={!isRunning} onClick={() => openConsole("rdp")} />
-        </>}
-      </div>
-
-      {/* Tabs */}
-      <div className="vdm-tabs">
-        {(["summary", "config", "hardware", "snapshots", "tasks"] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`px-3 py-2 text-sm capitalize transition-colors border-b-2 ${tab === t ? "border-vdm-accent text-vdm-accent" : "border-transparent text-vdm-textMuted hover:text-vdm-text"}`}>
-            {t}
-          </button>
-        ))}
-      </div>
+      <Tabs value={tab} onChange={setTab} tabs={[["summary", tr("Summary")], ["config", tr("Config")], ["hardware", tr("Hardware")], ["snapshots", tr("Snapshots")], ["tasks", tr("Tasks")]]} />
 
       {/* Tab: Summary */}
       {tab === "summary" && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {stats && (
             <div className="vdm-card p-4 space-y-3">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Live Stats</h3>
+              <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Live usage")}</h3>
               <StatBar label="CPU" used={stats.cpuUsagePercent} total={100} bytes={false} />
-              <StatBar label="Memory" used={stats.memoryUsedMb * 1024 * 1024} total={stats.memoryTotalMb * 1024 * 1024} />
-              <div className="grid grid-cols-2 gap-2 text-xs text-vdm-textMuted pt-1">
-                <div><span className="text-vdm-textMuted/70">Disk R</span> <span className="text-vdm-text">{formatBytes(stats.diskReadBytes)}/s</span></div>
-                <div><span className="text-vdm-textMuted/70">Disk W</span> <span className="text-vdm-text">{formatBytes(stats.diskWriteBytes)}/s</span></div>
-                <div><span className="text-vdm-textMuted/70">Net ↓</span> <span className="text-vdm-text">{formatBytes(stats.netRxBytes)}/s</span></div>
-                <div><span className="text-vdm-textMuted/70">Net ↑</span> <span className="text-vdm-text">{formatBytes(stats.netTxBytes)}/s</span></div>
+              <StatBar label={tr("Memory")} used={stats.memoryUsedMb * 1024 * 1024} total={stats.memoryTotalMb * 1024 * 1024} />
+              <div className="grid grid-cols-2 gap-2 text-xs text-vdm-textMuted pt-1" title={tr("Totals since the machine was started")}>
+                <div><span className="text-vdm-textMuted/70">{tr("Disk read")}</span> <span className="text-vdm-text">{formatBytes(stats.diskReadBytes)}</span></div>
+                <div><span className="text-vdm-textMuted/70">{tr("Disk written")}</span> <span className="text-vdm-text">{formatBytes(stats.diskWriteBytes)}</span></div>
+                <div><span className="text-vdm-textMuted/70">{tr("Received")}</span> <span className="text-vdm-text">{formatBytes(stats.netRxBytes)}</span></div>
+                <div><span className="text-vdm-textMuted/70">{tr("Sent")}</span> <span className="text-vdm-text">{formatBytes(stats.netTxBytes)}</span></div>
               </div>
             </div>
           )}
           <div className="vdm-card p-4 space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Configuration</h3>
+            <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Configuration")}</h3>
             {[
-              ["Architecture", vm.arch ?? "—"], ["Machine", vm.machine ?? "—"],
-              ["Boot", vm.bootDevice ?? "—"], ["vCPUs", vm.vcpus ?? "—"],
-              ["Memory", vm.memoryMb ? `${vm.memoryMb} MB` : "—"],
-              ["UEFI", vm.uefi ? "Yes" : "No"], ["TPM", vm.tpmEnabled ? "Yes" : "No"],
-              ["QEMU Agent", vm.qemuAgentEnabled ? "Yes" : "No"],
+              [tr("Architecture"), vm.arch ?? "—"], [tr("Machine"), vm.machine ?? "—"],
+              [tr("Boot"), vm.bootDevice ?? "—"], ["vCPUs", vm.vcpus ?? "—"],
+              [tr("Memory"), vm.memoryMb ? `${vm.memoryMb} MB` : "—"],
+              ["UEFI", vm.uefi ? tr("Yes") : tr("No")], ["TPM", vm.tpmEnabled ? tr("Yes") : tr("No")],
+              [tr("QEMU agent"), vm.qemuAgentEnabled ? tr("Yes") : tr("No")],
             ].map(([k, v]) => (
               <div key={k as string} className="flex justify-between text-xs">
                 <span className="text-vdm-textMuted">{k}</span>
@@ -272,18 +233,18 @@ function VmDetail({ nodeName, name: vmName, openConsole: consoleRequested, href 
             ))}
           </div>
           {stats && <div className="vdm-card md:col-span-2 p-4 space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Guest Agents</h3>
+            <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Guest agents")}</h3>
             <div className="grid gap-2 sm:grid-cols-2">
-              <AgentStatus label="QEMU Guest Agent" present={stats.guestAgentEnabled} connected={stats.guestAgentConnected} responding={stats.guestAgentRunning} />
-              <AgentStatus label="SPICE Agent" present={stats.spiceAgentPresent} connected={stats.spiceAgentConnected} />
+              <AgentStatus label={tr("QEMU guest agent")} present={stats.guestAgentEnabled} connected={stats.guestAgentConnected} responding={stats.guestAgentRunning} />
+              <AgentStatus label={tr("SPICE agent")} present={stats.spiceAgentPresent} connected={stats.spiceAgentConnected} />
             </div>
-            {stats.ipAddresses && stats.ipAddresses.length > 0 && <div className="flex justify-between gap-3 rounded border border-vdm-border px-3 py-2 text-xs"><span className="text-vdm-textMuted flex-shrink-0">Guest IP</span><span className="font-mono text-vdm-text text-right break-all">{stats.ipAddresses.join(", ")}</span></div>}
+            {stats.ipAddresses && stats.ipAddresses.length > 0 && <div className="flex justify-between gap-3 rounded border border-vdm-border px-3 py-2 text-xs"><span className="text-vdm-textMuted flex-shrink-0">{tr("Guest IP")}</span><span className="font-mono text-vdm-text text-right break-all">{stats.ipAddresses.join(", ")}</span></div>}
           </div>}
           <ResourceMetaPanel type="vms" node={nodeName} resourceKey={vm.name} realName={vm.name} className="md:col-span-2" />
           {vm.disks && vm.disks.length > 0 && (
             <div className="vdm-card p-4 space-y-2 md:col-span-2 min-w-0 overflow-x-auto">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Disks</h3>
-              <table className="vdm-table"><thead><tr><th>Device</th><th>Path</th><th>Size</th><th>Format</th></tr></thead>
+              <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Disks")}</h3>
+              <table className="vdm-table"><thead><tr><th>{tr("Device")}</th><th>{tr("Path")}</th><th>{tr("Size")}</th><th>{tr("Format")}</th></tr></thead>
                 <tbody>{vm.disks.map((d) => (
                   <tr key={d.device}><td className="font-mono">{d.device}</td><td className="text-vdm-textMuted text-xs truncate max-w-48">{d.source}</td><td>{formatBytes(d.sizeBytes)}</td><td>{d.format}</td></tr>
                 ))}</tbody>
@@ -302,24 +263,26 @@ function VmDetail({ nodeName, name: vmName, openConsole: consoleRequested, href 
         <AdminOnly><div className="space-y-3">
           <div className="flex justify-end">
             <button className="vdm-btn-primary" disabled={snapBusy} onClick={async () => {
-              const n = await prompt({ title: "New snapshot", label: "Snapshot name", placeholder: "snapshot-name" });
+              const n = await prompt({ title: tr("New snapshot"), label: tr("Snapshot name"), placeholder: "snapshot-name" });
               if (n) snapMut.mutate(n);
-            }}>{snapMut.isPending ? "Creating…" : "+ New Snapshot"}</button>
+            }}>{snapMut.isPending ? tr("Creating…") : tr("+ New snapshot")}</button>
           </div>
           <div className="vdm-card divide-y divide-vdm-border/50">
             {(snapsQuery.data ?? []).length === 0 ? (
-              <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">{snapsQuery.isLoading ? "Loading…" : snapsQuery.error?.message ?? "No snapshots"}</p>
+              <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">{snapsQuery.isLoading ? tr("Loading…") : snapsQuery.error?.message ?? tr("No snapshots")}</p>
             ) : (snapsQuery.data ?? []).map((snap) => (
               <div key={snap.name} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <span className="font-mono text-sm text-vdm-text flex-1 basis-full sm:basis-0 break-all">{snap.name}</span>
-                <span className="text-xs text-vdm-textMuted basis-full sm:basis-auto">{snap.createdAt ? new Date(snap.createdAt).toLocaleString() : "—"}</span>
-                <button className="vdm-btn-warning text-xs" disabled={snapBusy} onClick={async () => { if (await confirm({ title: `Rollback to ${snap.name}?`, message: `Everything ${vm.name} wrote to its disks since this snapshot is lost.`, confirmLabel: "Rollback", tone: "warning" })) rollbackMut.mutate(snap.name); }}>{rollbackMut.isPending && rollbackMut.variables === snap.name ? "Rolling back…" : "Rollback"}</button>
-                <button className="vdm-btn-danger text-xs" disabled={snapBusy} onClick={async () => { if (await confirm({ title: `Delete snapshot ${snap.name}?`, message: "This snapshot will be permanently removed.", confirmLabel: "Delete" })) delSnapMut.mutate(snap.name); }}>Delete</button>
+                <span className="text-xs text-vdm-textMuted basis-full sm:basis-auto">{formatDateTime(snap.createdAt)}</span>
+                <button className="vdm-btn-warning text-xs" disabled={snapBusy} onClick={async () => { if (await confirm({ title: tr("Rollback to {{name}}?", { name: snap.name }), message: tr("Everything {{name}} wrote to its disks since this snapshot is lost.", { name: vm.name }), confirmLabel: tr("Rollback"), tone: "warning" })) rollbackMut.mutate(snap.name); }}>{rollbackMut.isPending && rollbackMut.variables === snap.name ? tr("Rolling back…") : tr("Rollback")}</button>
+                <button className="vdm-btn-danger text-xs" disabled={snapBusy} onClick={async () => { if (await confirm({ title: tr("Delete snapshot {{name}}?", { name: snap.name }), message: tr("This snapshot will be permanently removed."), confirmLabel: tr("Delete") })) delSnapMut.mutate(snap.name); }}>{tr("Delete")}</button>
               </div>
             ))}
           </div>
         </div></AdminOnly>
       )}
+
+      {tab === "tasks" && <GuestTasks node={nodeName} name={vm.name} />}
 
       {/* Modals */}
       <MigrateModal open={showMigrate} onClose={() => setShowMigrate(false)} resourceType="VM" resourceName={vm.name} sourceNode={nodeName}
@@ -368,39 +331,27 @@ function LxcDetail({ nodeName, name: ctName, openConsole: consoleRequested, href
   });
 
   const ct = ctQuery.data;
-  if (!ct) return <DetailPlaceholder query={ctQuery} what="Container" />;
+  if (!ct) return <DetailPlaceholder query={ctQuery} />;
 
   const isRunning = ct.state === "running";
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold text-vdm-text break-all">{resourceLabel(ct)}</h2>
-        <StateChip state={ct.state} />
-        <span className="text-sm text-vdm-textMuted">{nodeName}</span>
-      </div>
+      <GuestHeader
+        kind="lxc" node={nodeName} id={ct.name} name={ct.name} label={resourceLabel(ct)} state={ct.state} refreshing={ctQuery.isFetching} detail={ct.os}
+        consoles={[{ label: tr("Console"), icon: "terminal", onClick: () => openConsole("term") }]}
+        onMigrate={() => setShowMigrate(true)}
+        actions={[
+          { label: tr("Back up"), icon: "backup", onClick: () => setShowBackup(true) },
+          { label: tr("Back up to PBS"), icon: "backup", onClick: () => setShowPbsBackup(true) },
+        ]}
+        onLogs={() => setShowLogs(true)}
+      />
       <StaleNotice error={ctQuery.error} />
-      <div className="flex flex-wrap gap-2 p-3 bg-vdm-bg rounded-lg border border-vdm-border">
-        {isAdmin && <PowerButtons kind="lxc" node={nodeName} id={ct.name} name={ct.name} state={ct.state} />}
-        {isAdmin && <>
-          <div className="hidden sm:block h-6 w-px bg-vdm-border self-center" />
-          <ActionButton label="Migrate" icon="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" onClick={() => setShowMigrate(true)} />
-          <ActionButton label="Backup" icon="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 11.278 3.75 9m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 13.903 3.75 11.625" onClick={() => setShowBackup(true)} />
-          <ActionButton label="Back up to PBS" icon="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 11.278 3.75 9m16.5 2.625c0 2.278-3.694 4.125-8.25 4.125S3.75 13.903 3.75 11.625" onClick={() => setShowPbsBackup(true)} />
-        </>}
-        <ActionButton label="Logs" icon="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" onClick={() => setShowLogs(true)} />
-        {isAdmin && <ActionButton label="Console" icon="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z" variant="primary" disabled={!isRunning} onClick={() => openConsole("term")} />}
-      </div>
-
-      {/* Tabs */}
-      <div className="vdm-tabs">
-        {(["summary", "config", "network", "snapshots"] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`px-3 py-2 text-sm capitalize transition-colors border-b-2 ${tab === t ? "border-vdm-accent text-vdm-accent" : "border-transparent text-vdm-textMuted hover:text-vdm-text"}`}>{t}</button>
-        ))}
-      </div>
+      <Tabs value={tab} onChange={setTab} tabs={[["summary", tr("Summary")], ["config", tr("Config")], ["network", tr("Network")], ["snapshots", tr("Snapshots")]]} />
 
       {tab === "summary" && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {[["OS", ct.os ?? "—"], ["Arch", ct.arch ?? "—"], ["CPUs", ct.cpus ?? "—"], ["Memory", ct.memoryMb ? `${ct.memoryMb} MB` : "—"], ["Disk", ct.rootfsSizeGb ? `${ct.rootfsSizeGb} GB` : "—"]].map(([k, v]) => (
+          {[["OS", ct.os ?? "—"], [tr("Arch"), ct.arch ?? "—"], ["CPUs", ct.cpus ?? "—"], [tr("Memory"), ct.memoryMb ? `${ct.memoryMb} MB` : "—"], [tr("Disk"), ct.rootfsSizeGb ? `${ct.rootfsSizeGb} GB` : "—"]].map(([k, v]) => (
             <div key={k as string} className="vdm-card px-3 py-2 flex justify-between text-sm">
               <span className="text-vdm-textMuted">{k}</span><span className="text-vdm-text font-mono">{v as string}</span>
             </div>
@@ -452,49 +403,37 @@ function DockerDetail({ nodeName, name: containerId, openConsole: consoleRequest
 
   const ct = ctQuery.data as Record<string, unknown> | undefined;
   const { openConsole, view: consoleView } = useConsole(consoleRequested && isAdmin, { type: "docker", node: nodeName, name: containerId, title: String(ct?.name ?? containerId), href });
-  if (!ct) return <DetailPlaceholder query={ctQuery} what="Container" />;
+  if (!ct) return <DetailPlaceholder query={ctQuery} />;
 
   const isRunning = (ct.state as string) === "running";
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold text-vdm-text break-all">{resourceLabel({ name: ct.name as string, displayName: ct.displayName as string | undefined })}</h2>
-        <StateChip state={ct.state as string ?? "unknown"} />
-        <span className="text-sm text-vdm-textMuted">{nodeName}</span>
-      </div>
+      <GuestHeader
+        kind="docker" node={nodeName} id={containerId} name={String(ct.name ?? containerId)} state={String(ct.state ?? "unknown")} refreshing={ctQuery.isFetching}
+        label={resourceLabel({ name: ct.name as string, displayName: ct.displayName as string | undefined })} detail={ct.image as string | undefined}
+        consoles={[{ label: tr("Console"), icon: "terminal", onClick: () => openConsole("term") }]}
+        onMigrate={() => setTransferMode("migrate")}
+        actions={[{ label: tr("Duplicate"), icon: "clone", onClick: () => setTransferMode("duplicate") }]}
+        onLogs={() => setShowLogs(true)}
+      />
       <StaleNotice error={ctQuery.error} />
-      <div className="flex flex-wrap gap-2 p-3 bg-vdm-bg rounded-lg border border-vdm-border">
-        {isAdmin && <PowerButtons kind="docker" node={nodeName} id={containerId} name={String(ct.name ?? containerId)} state={String(ct.state ?? "unknown")} />}
-        {isAdmin && <>
-          <div className="hidden sm:block h-6 w-px bg-vdm-border self-center" />
-          <ActionButton label="Migrate" icon="M7.5 21 3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" onClick={() => setTransferMode("migrate")} />
-          <ActionButton label="Duplicate" icon="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75m9 10.5h3.375c.621 0 1.125-.504 1.125-1.125V4.875c0-.621-.504-1.125-1.125-1.125h-9.75A1.125 1.125 0 0 0 8.25 4.875V7.5" onClick={() => setTransferMode("duplicate")} />
-        </>}
-        <ActionButton label="Logs" icon="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" onClick={() => setShowLogs(true)} />
-        {isAdmin && <ActionButton label="Console" icon="M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z" variant="primary" disabled={!isRunning} onClick={() => openConsole("term")} />}
-      </div>
       <LogsModal open={showLogs} onClose={() => setShowLogs(false)} type="docker" node={nodeName} name={containerId} title={ct.name as string} />
       {consoleView}
       {transferMode && <DockerTransferModal key={transferMode} open onClose={() => setTransferMode(null)} mode={transferMode}
         currentName={String(ct.name ?? containerId)} sourceNode={nodeName} nodes={nodesQuery.data ?? []} storages={storagesQuery.data ?? []}
         onSubmit={(payload) => transferMut.mutateAsync(payload)} />}
 
-      {/* Tabs */}
-      <div className="vdm-tabs">
-        {(["summary", "config", "network", "exec"] as const).filter((t) => t !== "exec" || isAdmin).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`px-3 py-2 text-sm capitalize transition-colors border-b-2 ${tab === t ? "border-vdm-accent text-vdm-accent" : "border-transparent text-vdm-textMuted hover:text-vdm-text"}`}>{t}</button>
-        ))}
-      </div>
+      <Tabs value={tab} onChange={setTab} tabs={[["summary", tr("Summary")], ["config", tr("Config")], ["network", tr("Network")], ...(isAdmin ? [["exec", tr("Run a command")] as ["exec", string]] : [])]} />
 
       {tab === "summary" && (
         <div className="space-y-4">
         <div className="vdm-card p-4 space-y-2">
-          <h3 className="text-xs font-semibold uppercase text-vdm-textMuted">Container Info</h3>
+          <h3 className="text-xs font-semibold uppercase text-vdm-textMuted">{tr("Container")}</h3>
           {([
-            ["Image", String(ct.image ?? "—")],
-            ["Status", String(ct.status ?? ct.state ?? "—")],
-            ["Created", String(ct.createdAt ?? ct.created ?? "—")],
-            ["Ports", formatDockerPorts(ct.ports as VdmDocker["ports"])],
+            [tr("Image"), String(ct.image ?? "—")],
+            [tr("Status"), String(ct.status ?? ct.state ?? "—")],
+            [tr("Created"), String(ct.createdAt ?? ct.created ?? "—")],
+            [tr("Ports"), formatDockerPorts(ct.ports as VdmDocker["ports"])],
           ] as [string, string][]).map(([k, v]) => (
             <div key={k} className="flex justify-between text-xs">
               <span className="text-vdm-textMuted">{k}</span>
@@ -512,95 +451,16 @@ function DockerDetail({ nodeName, name: containerId, openConsole: consoleRequest
   );
 }
 
-// ── All Resources overview ──────────────────────────────────────────────────
-function AllResourcesView() {
-  const [search, setSearch] = useState("");
-  const [ctxMenu, setCtxMenu] = useState<(ContextMenuState & { resource: ResourceMenuTarget }) | null>(null);
-  const vmQuery = useQuery<VdmVm[]>({ queryKey: ["vdm-vms-all"], queryFn: () => api.get("/api/vdm/vms"), refetchInterval: 15_000 });
-  const lxcQuery = useQuery<VdmLxc[]>({ queryKey: ["vdm-lxc-all"], queryFn: () => api.get("/api/vdm/lxc"), refetchInterval: 15_000 });
-  const dockerQuery = useQuery<VdmDocker[]>({ queryKey: ["vdm-docker-all"], queryFn: () => api.get("/api/vdm/docker"), refetchInterval: 15_000 });
-  const failed = [vmQuery, lxcQuery, dockerQuery].find((q) => q.isError && !q.data)?.error;
-  const loading = vmQuery.isLoading || lxcQuery.isLoading || dockerQuery.isLoading;
-  const rows = buildAllResourceRows(vmQuery.data ?? [], lxcQuery.data ?? [], dockerQuery.data ?? []);
-  const needle = search.trim().toLowerCase();
-  const filtered = needle
-    ? rows.filter((row) => `${row.type} ${row.name} ${row.label} ${row.nodeName} ${row.nodeDisplayName} ${row.detail}`.toLowerCase().includes(needle))
-    : rows;
-
-  const openMenu = (x: number, y: number, row: AllResourceRow) => setCtxMenu({
-    x, y, entries: [],
-    resource: {
-      kind: row.type === "VM" ? "vm" : row.type === "LXC" ? "lxc" : "docker",
-      node: row.nodeName, name: row.id, realName: row.name, displayName: row.label, state: row.state, stale: row.stale,
-    },
-  });
-  const onContextMenu = (e: React.MouseEvent, row: AllResourceRow) => {
-    e.preventDefault();
-    e.stopPropagation();
-    openMenu(e.clientX, e.clientY, row);
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <h1 className="text-lg font-semibold text-vdm-text">All Resources</h1>
-          <p className="text-sm text-vdm-textMuted">{rows.length} resources across all nodes</p>
-        </div>
-        <input className="vdm-input w-full sm:w-56" type="search" aria-label="Search resources" placeholder="Search resources…" value={search} onChange={(e) => setSearch(e.target.value)} />
-      </div>
-      <div className="grid grid-cols-3 gap-3">
-        {(["VM", "LXC", "Docker"] as const).map((type) => (
-          <div key={type} className="vdm-card px-3 sm:px-4 py-3">
-            <div className="text-xs uppercase tracking-wider text-vdm-textMuted">{type}</div>
-            <div className="text-xl font-semibold text-vdm-text mt-1">{rows.filter((row) => row.type === type).length}</div>
-          </div>
-        ))}
-      </div>
-      <div className="vdm-card overflow-x-auto">
-        {loading ? (
-          <div className="p-10 flex justify-center"><div className="w-6 h-6 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" /></div>
-        ) : filtered.length === 0 ? (
-          <div className="p-10 text-center text-sm text-vdm-textMuted">{failed ? <span className="text-vdm-danger">{failed.message}</span> : "No resources found."}</div>
-        ) : (
-          <table className="vdm-table vdm-table-stack">
-            <thead><tr><th>Name</th><th>Type</th><th>Node</th><th>State</th><th>Details</th><th className="sr-only">Menu</th></tr></thead>
-            <tbody>{filtered.map((row) => (
-              <tr key={row.key} className="hover:bg-vdm-bg/40 cursor-context-menu" onContextMenu={(e) => onContextMenu(e, row)}>
-                <td data-cell="title"><Link className="font-medium text-vdm-accent hover:underline" to={row.href}>{row.label}</Link></td>
-                <td data-label="Type"><span className="pill-gray">{row.type}</span></td>
-                <td data-label="Node" className="text-sm text-vdm-textMuted">{row.nodeDisplayName}</td>
-                <td data-label="State"><StateChip state={row.state} stale={row.stale} staleSince={row.staleSince} /></td>
-                <td data-label="Details" className="text-xs text-vdm-textMuted font-mono sm:truncate sm:max-w-64">{row.detail}</td>
-                {/* The same menu for screens without a right click. */}
-                <td data-cell="actions" className="sm:text-right">
-                  <button type="button" className="vdm-btn-ghost text-xs" aria-haspopup="menu" aria-label={`Actions for ${row.label}`}
-                    onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); openMenu(box.left, box.bottom + 4, row); }}>
-                    <Icon path="M12 6.75a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5ZM12 12.75a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5ZM12 18.75a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5Z" />
-                    <span className="sm:hidden">Actions</span>
-                  </button>
-                </td>
-              </tr>
-            ))}</tbody>
-          </table>
-        )}
-      </div>
-      <ResourceContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
-    </div>
-  );
-}
-
 // ── Main InventoryPage ─────────────────────────────────────────────────────
 const DETAILS = { vm: VmDetail, lxc: LxcDetail, docker: DockerDetail };
 
 export default function InventoryPage() {
   // Already decoded by the router: decoding twice threw on a name holding "%".
   const { type, node, name, "*": rest } = useParams();
-  if (!type || !node || !name) return <AllResourcesView />;
   const Detail = DETAILS[type as keyof typeof DETAILS];
-  if (!Detail) return <div className="p-4 text-vdm-textMuted">Unknown resource type</div>;
+  if (!Detail || !node || !name) return <Empty title={tr("Unknown kind of machine")} />;
   return (
-    <div className="vdm-card p-3 sm:p-4 min-w-0">
+    <div className="min-w-0">
       {/* Keyed: the forms of one guest kept their values for the next one chosen in
           the sidebar, and Save wrote them there. */}
       <Detail

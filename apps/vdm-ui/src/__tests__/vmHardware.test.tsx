@@ -25,6 +25,7 @@ vi.mock("@/api/client", () => ({
   },
 }));
 
+import { choose } from "./choose";
 import { VmHardwarePanel } from "@/components/ResourcePanels";
 import type { VdmVmInfo } from "@/types/vdm";
 
@@ -90,25 +91,21 @@ describe("VmHardwarePanel", () => {
 
   it("inserts an ISO through the VDM relay", async () => {
     renderPanel();
-    // The ISO list loads asynchronously; setting a value before its <option>
-    // exists silently leaves the select empty.
-    await screen.findByRole("option", { name: /debian\.iso/ });
-    fireEvent.change(screen.getByRole("combobox", { name: "Insert an ISO" }), { target: { value: "debian.iso" } });
+    await choose(/^Insert an ISO/, /debian\.iso/);
     await waitFor(() => expect(post).toHaveBeenCalled());
     expect(post.mock.calls[0][0]).toBe("/api/vdm/vms/n1/vm1/iso/attach");
   });
 
   it("keeps floppy images out of the ISO picker", async () => {
     renderPanel();
+    fireEvent.click(await screen.findByRole("combobox", { name: /^Insert an ISO/ }));
     await screen.findByRole("option", { name: /debian\.iso/ });
-    const isoSelect = screen.getByRole("combobox", { name: "Insert an ISO" });
-    expect(isoSelect.textContent).not.toContain("xp-f6.img");
+    expect(screen.queryByRole("option", { name: /xp-f6/ })).toBeNull();
   });
 
   it("inserts a floppy write-protected through the VDM relay", async () => {
     renderPanel();
-    await screen.findByRole("option", { name: /xp-f6\.img/ });
-    fireEvent.change(screen.getByRole("combobox", { name: "Insert a floppy" }), { target: { value: "xp-f6.img" } });
+    await choose(/^Insert a floppy/, /xp-f6\.img/);
     await waitFor(() => expect(post).toHaveBeenCalled());
     const [url, body] = post.mock.calls[0];
     expect(url).toBe("/api/vdm/vms/n1/vm1/floppy/attach");
@@ -124,8 +121,8 @@ describe("VmHardwarePanel", () => {
 
   it("hides the floppy drive on ARM64 VMs (no floppy controller)", async () => {
     renderPanel({ arch: "aarch64" });
-    await screen.findByRole("option", { name: /debian\.iso/ });
+    await screen.findByRole("combobox", { name: /^Insert an ISO/ });
     expect(screen.queryByText("Floppy drive (A:)")).toBeNull();
-    expect(screen.queryByRole("combobox", { name: "Insert a floppy" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: /^Insert a floppy/ })).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { tr } from "@/lib/i18n";
 import { createPortal } from "react-dom";
 import { Z_MODAL } from "@/components/ui/ContextMenu";
 
@@ -67,6 +68,7 @@ export function Modal({ open, onClose, children, maxWidth = "max-w-md", closeOnB
   // matter which clipped/stacking ancestor the trigger lived in.
   return createPortal(
     <div
+      data-backdrop
       className="fixed inset-0 flex items-center justify-center bg-black/60 p-2 sm:p-4"
       style={{ zIndex: Z_MODAL }}
       // The right-click must not reach the row this dialog was opened from (React
@@ -83,7 +85,7 @@ export function Modal({ open, onClose, children, maxWidth = "max-w-md", closeOnB
 }
 
 // ── ConfirmDialog (replaces native confirm()) ──────────────────────────────
-export function ConfirmDialog({ open, title, message, confirmLabel = "Confirm", tone = "danger", onConfirm, onClose }: {
+export function ConfirmDialog({ open, title, message, confirmLabel = tr("Confirm"), tone = "danger", onConfirm, onClose }: {
   open: boolean; title: string; message: React.ReactNode;
   confirmLabel?: string; tone?: "danger" | "primary" | "warning";
   onConfirm: () => void; onClose: () => void;
@@ -101,7 +103,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "Confirm", 
         </div>
       </div>
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
+        <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
         <button className={btnCls} onClick={onConfirm}>{confirmLabel}</button>
       </div>
     </Modal>
@@ -128,7 +130,7 @@ export function PromptDialog({ open, title, label, placeholder, confirmLabel = "
         onKeyDown={(e) => { if (e.key === "Enter" && value.trim()) onSubmit(value.trim()); }}
       />
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
+        <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
         <button className="vdm-btn-primary" disabled={!value.trim()} onClick={() => onSubmit(value.trim())}>{confirmLabel}</button>
       </div>
     </Modal>

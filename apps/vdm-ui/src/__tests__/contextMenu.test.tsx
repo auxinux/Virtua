@@ -56,7 +56,7 @@ const dialogCases: Array<[string, ResourceMenuTarget, string, RegExp]> = [
   ["LXC snapshot prompt", { kind: "lxc", node: "n1", name: "ct1", displayName: "ct1", state: "stopped" }, "Snapshot", /New snapshot/i],
   ["VM delete confirm", { kind: "vm", node: "n1", name: "vm1", displayName: "vm1", state: "stopped" }, "Delete", /permanently removed/i],
   ["Docker delete confirm", { kind: "docker", node: "n1", name: "abc", displayName: "web", state: "stopped" }, "Delete", /permanently removed/i],
-  ["VM force off confirm", { kind: "vm", node: "n1", name: "vm1", displayName: "vm1", state: "running" }, "Force Off", /immediately cuts power/i],
+  ["VM force off confirm", { kind: "vm", node: "n1", name: "vm1", displayName: "vm1", state: "running" }, "Force off", /immediately cuts power/i],
 ];
 
 describe("ResourceContextMenu entries", () => {

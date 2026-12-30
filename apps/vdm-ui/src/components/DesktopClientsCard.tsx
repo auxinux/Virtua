@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { trNodes } from "@/lib/trNodes";
+import { formatDateTime } from "@/lib/format";
+import { tr } from "@/lib/i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useConfirm } from "@/hooks/useDialog";
@@ -15,10 +18,10 @@ interface DesktopDevice {
   lastIp: string | null;
 }
 
+/** SQLite writes UTC without saying so. */
 function formatMoment(value: string | null): string {
-  if (!value) return "jamais";
-  const parsed = new Date(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
-  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
+  if (!value) return tr("never");
+  return formatDateTime(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
 }
 
 function formatCountdown(msLeft: number): string {
@@ -77,22 +80,21 @@ export function DesktopClientsCard() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-vdm-textMuted">
-        Le client Desktop se connecte à ce gestionnaire et voit toutes les machines de tous les
-        nœuds. Serveur à saisir dans le client :{" "}
-        <span className="font-mono text-vdm-text">{window.location.origin}</span>
+        {trNodes("The Desktop client connects to this manager and sees every machine of every node. Server to enter in the client: {{server}}", {
+          server: <span className="font-mono text-vdm-text">{window.location.origin}</span>,
+        })}
       </p>
 
       <div className="space-y-2">
         <button className="vdm-btn-primary" disabled={pairMut.isPending} onClick={() => pairMut.mutate()}>
-          {pairMut.isPending ? "Génération…" : "Générer un code d'appairage"}
+          {pairMut.isPending ? tr("Generating…") : tr("Create a pairing code")}
         </button>
         {pairMut.isError && <p className="text-sm text-vdm-danger">{(pairMut.error as Error).message}</p>}
         {pairing && (
           <div className="rounded-lg border border-vdm-accent/40 bg-vdm-accent/10 px-3 py-3 space-y-1">
             <p className="font-mono text-2xl tracking-[0.3em] text-vdm-text">{pairing.code}</p>
             <p className="text-xs text-vdm-textMuted">
-              Saisissez ce code dans l'onglet « Code pairing » du client Desktop. Valide encore{" "}
-              {formatCountdown(pairing.expiresAt - now)} et utilisable une seule fois.
+              {tr("Enter this code in the “Code pairing” tab of the Desktop client. It works once, and for {{time}} more.", { time: formatCountdown(pairing.expiresAt - now) })}
             </p>
           </div>
         )}
@@ -100,8 +102,8 @@ export function DesktopClientsCard() {
 
       <div>
         <div className="mb-2 flex items-center justify-between gap-2">
-          <span className="text-xs uppercase tracking-wider text-vdm-textMuted">
-            Appareils appairés ({active.length})
+          <span className="text-xs text-vdm-textMuted">
+            {tr("Paired devices ({{count}})", { count: active.length })}
           </span>
           <div className="flex gap-2">
             {active.length > 0 && (
@@ -110,18 +112,18 @@ export function DesktopClientsCard() {
                 disabled={revokeAllMut.isPending}
                 onClick={async () => {
                   if (await confirm({
-                    title: "Révoquer tous les clients Desktop ?",
-                    message: "Chaque appareil sera déconnecté immédiatement et devra être appairé de nouveau.",
-                    confirmLabel: "Tout révoquer",
+                    title: tr("Revoke every Desktop client?"),
+                    message: tr("Each device is signed out at once and has to be paired again."),
+                    confirmLabel: tr("Revoke all"),
                   })) revokeAllMut.mutate();
                 }}
               >
-                Tout révoquer
+                {tr("Revoke all")}
               </button>
             )}
             {revoked.length > 0 && (
               <button className="vdm-btn-ghost text-xs" disabled={purgeMut.isPending} onClick={() => purgeMut.mutate()}>
-                Purger les révoqués
+                {tr("Remove the revoked ones")}
               </button>
             )}
           </div>
@@ -129,35 +131,36 @@ export function DesktopClientsCard() {
 
         <div className="vdm-card divide-y divide-vdm-border/50">
           {devicesQuery.isLoading ? (
-            <p className="px-3 py-4 text-sm text-vdm-textMuted">Chargement…</p>
+            <p className="px-3 py-4 text-sm text-vdm-textMuted">{tr("Loading…")}</p>
           ) : devices.length === 0 ? (
-            <p className="px-3 py-4 text-sm text-vdm-textMuted">Aucun client Desktop appairé.</p>
+            <p className="px-3 py-4 text-sm text-vdm-textMuted">{tr("No paired Desktop client.")}</p>
           ) : devices.map((device) => (
             <div key={device.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
               <div className="min-w-0 flex-1">
                 <span className="text-sm font-medium text-vdm-text">{device.name}</span>
                 <p className="text-xs text-vdm-textMuted">
-                  Vu {formatMoment(device.lastSeenAt)}
-                  {device.lastIp ? ` depuis ${device.lastIp}` : ""}
+                  {device.lastIp
+                    ? tr("Seen {{date}} from {{ip}}", { date: formatMoment(device.lastSeenAt), ip: device.lastIp })
+                    : tr("Seen {{date}}", { date: formatMoment(device.lastSeenAt) })}
                 </p>
               </div>
               <span className={device.revoked ? "pill-gray text-xs" : "pill-green text-xs"}>
-                {device.revoked ? "révoqué" : "actif"}
+                {device.revoked ? tr("revoked") : tr("active")}
               </span>
               <button
                 className="vdm-btn-danger text-xs"
                 disabled={revokeMut.isPending}
                 onClick={async () => {
                   if (await confirm({
-                    title: device.revoked ? `Supprimer ${device.name} ?` : `Révoquer ${device.name} ?`,
+                    title: device.revoked ? tr("Delete {{name}}?", { name: device.name }) : tr("Revoke {{name}}?", { name: device.name }),
                     message: device.revoked
-                      ? "L'appareil disparaît de la liste."
-                      : "L'appareil est déconnecté immédiatement et devra être appairé de nouveau.",
-                    confirmLabel: device.revoked ? "Supprimer" : "Révoquer",
+                      ? tr("The device leaves this list.")
+                      : tr("The device is signed out at once and has to be paired again."),
+                    confirmLabel: device.revoked ? tr("Delete") : tr("Revoke"),
                   })) revokeMut.mutate(device.id);
                 }}
               >
-                {device.revoked ? "Supprimer" : "Révoquer"}
+                {device.revoked ? tr("Delete") : tr("Revoke")}
               </button>
             </div>
           ))}

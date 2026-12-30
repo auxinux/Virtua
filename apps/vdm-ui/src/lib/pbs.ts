@@ -1,18 +1,19 @@
 import type { VdmPbsJobTargets, VdmPbsSnapshot } from "@/types/vdm";
+import { tr } from "@/lib/i18n";
 
 /** JS weekday digits (0 = Sunday), shown Monday first. */
-export const PBS_DAYS: Array<[string, string]> = [["1", "Mon"], ["2", "Tue"], ["3", "Wed"], ["4", "Thu"], ["5", "Fri"], ["6", "Sat"], ["0", "Sun"]];
+export const PBS_DAYS: Array<[string, string]> = [["1", tr("Mon")], ["2", tr("Tue")], ["3", tr("Wed")], ["4", tr("Thu")], ["5", tr("Fri")], ["6", tr("Sat")], ["0", tr("Sun")]];
 
 export function describePbsDays(days: string): string {
-  if (days.length === 7) return "Every day";
-  if (days === "12345") return "Mon–Fri";
+  if (days.length === 7) return tr("Every day");
+  if (days === "12345") return tr("Mon–Fri");
   return PBS_DAYS.filter(([d]) => days.includes(d)).map(([, l]) => l).join(", ");
 }
 
 export function describePbsTargets(targets: VdmPbsJobTargets): string {
   const parts: string[] = [];
-  if (targets.all.includes("vm")) parts.push("all VMs");
-  if (targets.all.includes("lxc")) parts.push("all containers");
+  if (targets.all.includes("vm")) parts.push(tr("all VMs"));
+  if (targets.all.includes("lxc")) parts.push(tr("all containers"));
   if (targets.guests.length) {
     const shown = targets.guests.slice(0, 3).map((g) => g.split(":").filter((_, i) => i !== 1).join("/"));
     parts.push(shown.join(", ") + (targets.guests.length > 3 ? ` +${targets.guests.length - 3}` : ""));

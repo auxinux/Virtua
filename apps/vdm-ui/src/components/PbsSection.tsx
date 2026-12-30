@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { tr, trn } from "@/lib/i18n";
+import { Select } from "@/components/ui/Select";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { Modal } from "@/components/ui/Dialogs";
@@ -9,13 +11,9 @@ import { PBS_DAYS, defaultPbsBridgeMap, describePbsDays, describePbsTargets, lat
 import type {
   VdmLxc, VdmNode, VdmNodePool, VdmPbsClientStatus, VdmPbsInspect, VdmPbsJob, VdmPbsRemote, VdmPbsSnapshot, VdmVm,
 } from "@/types/vdm";
+import { formatBytes, formatDateTime, formatMemoryMb } from "@/lib/format";
 
-function bytes(value?: number) {
-  if (!value) return "—";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
-  return `${(value / 1024 ** index).toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
-}
+const JOB_STATUSES: Record<string, string> = { ok: tr("Done"), running: tr("In progress"), partial: tr("Partly done"), failed: tr("Failed") };
 
 type SnapshotList = { node: string; snapshots: VdmPbsSnapshot[] };
 
@@ -72,102 +70,101 @@ export default function PbsSection({ nodes }: { nodes: VdmNode[] }) {
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-vdm-text">Proxmox Backup Server<BetaBadge /></h2>
-          <p className="text-sm text-vdm-textMuted">Back up guests of every node to a PBS datastore and restore Virtua or Proxmox VE backups onto any node.</p>
+          <p className="text-sm text-vdm-textMuted">{tr("Back up guests of every node to a PBS datastore and restore Virtua or Proxmox VE backups onto any node.")}<BetaBadge /></p>
         </div>
-        <button className="vdm-btn-primary flex-shrink-0" onClick={() => setEditing("new")}>Add PBS</button>
+        <button className="vdm-btn-primary flex-shrink-0" onClick={() => setEditing("new")}>{tr("Add PBS")}</button>
       </div>
 
       {/* proxmox-backup-client per node */}
       <div className="vdm-card divide-y divide-vdm-border/50">
         <div className="flex items-center justify-between px-4 py-2.5">
-          <span className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">proxmox-backup-client on nodes</span>
+          <span className="text-xs font-semibold text-vdm-textMuted">{tr("proxmox-backup-client on nodes")}</span>
           <button className="vdm-btn-ghost text-xs" disabled={clients.isFetching || recheck.isPending} onClick={() => recheck.mutate()}>
-            {clients.isFetching || recheck.isPending ? "Checking…" : "Recheck"}
+            {clients.isFetching || recheck.isPending ? tr("Checking…") : tr("Recheck")}
           </button>
         </div>
         {(clients.data ?? []).map((c) => (
           <div key={c.node} className="flex items-center gap-3 px-4 py-2 text-sm">
             <span className="flex-1 text-vdm-text">{c.displayName}</span>
-            {c.installed ? <span className="pill-green">{c.version ?? "installed"}</span>
-              : !c.online ? <span className="pill-gray">offline</span>
-              : <span className="pill-yellow" title={c.error}>{c.supported ? "not installed" : "update Virtua"}</span>}
+            {c.installed ? <span className="pill-green">{c.version ?? tr("installed")}</span>
+              : !c.online ? <span className="pill-gray">{tr("Offline")}</span>
+              : <span className="pill-yellow" title={c.error}>{c.supported ? tr("not installed") : tr("update Virtua")}</span>}
             {c.online && c.supported && !c.installed && (
-              <button className="vdm-btn-ghost text-xs" disabled={install.isPending} onClick={() => install.mutate(c.node)}>Install</button>
+              <button className="vdm-btn-ghost text-xs" disabled={install.isPending} onClick={() => install.mutate(c.node)}>{tr("Install")}</button>
             )}
           </div>
         ))}
-        {clients.data && clients.data.length === 0 && <div className="px-4 py-3 text-sm text-vdm-textMuted">No enabled node.</div>}
-        {install.isSuccess && <div className="px-4 py-2 text-xs text-vdm-success">Installation started — follow it in Tasks, then Recheck.</div>}
+        {clients.data && clients.data.length === 0 && <div className="px-4 py-3 text-sm text-vdm-textMuted">{tr("No enabled node.")}</div>}
+        {install.isSuccess && <div className="px-4 py-2 text-xs text-vdm-success">{tr("Installation started — follow it in Tasks, then Recheck.")}</div>}
         {(recheck.error || clients.error) && <div className="px-4 py-2 text-xs text-vdm-danger">{(recheck.error ?? clients.error)?.message}</div>}
         {install.error && <div className="px-4 py-2 text-xs text-vdm-danger">{(install.error as Error).message}</div>}
       </div>
 
       {remoteList.length === 0 ? (
         <div className="vdm-card p-6 text-center text-sm text-vdm-textMuted">
-          {remotes.isLoading ? "Loading…" : "No PBS connected. Add one with a PBS API token: DatastoreBackup to back up, DatastoreReader to restore (DatastorePowerUser covers both)."}
+          {remotes.isLoading ? tr("Loading…") : tr("No PBS connected. Add one with a PBS API token: DatastoreBackup to back up, DatastoreReader to restore (DatastorePowerUser covers both).")}
         </div>
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <select aria-label="Proxmox Backup Server" className="vdm-input w-full sm:w-56" value={activeRemote?.id ?? ""} onChange={(e) => setRemoteId(Number(e.target.value))}>
+            <Select aria-label={tr("Proxmox Backup Server")} className="vdm-input w-full sm:w-56" value={activeRemote?.id ?? ""} onChange={(e) => setRemoteId(Number(e.target.value))}>
               {remoteList.map((r) => <option key={r.id} value={r.id}>{r.name} — {r.datastore}</option>)}
-            </select>
+            </Select>
             {activeRemote && (
               <>
-                <button className="vdm-btn-ghost text-xs" onClick={() => setEditing(activeRemote)}>Edit</button>
+                <button className="vdm-btn-ghost text-xs" onClick={() => setEditing(activeRemote)}>{tr("Edit")}</button>
                 <button className="vdm-btn-danger text-xs" onClick={async () => {
-                  if (await confirm({ title: `Remove PBS ${activeRemote.name}?`, message: "Its scheduled jobs are deleted too. Backups on the PBS are not touched.", confirmLabel: "Remove" })) deleteRemote.mutate(activeRemote.id);
-                }}>Remove</button>
-                <button className="vdm-btn-ghost text-xs" disabled={snapshots.isFetching} onClick={() => snapshots.refetch()}>{snapshots.isFetching ? "Loading…" : "Refresh"}</button>
+                  if (await confirm({ title: tr("Remove PBS {{name}}?", { name: activeRemote.name }), message: tr("Its scheduled jobs are deleted too. Backups on the PBS are not touched."), confirmLabel: tr("Remove") })) deleteRemote.mutate(activeRemote.id);
+                }}>{tr("Remove")}</button>
+                <button className="vdm-btn-ghost text-xs" disabled={snapshots.isFetching} onClick={() => snapshots.refetch()}>{snapshots.isFetching ? tr("Loading…") : tr("Refresh")}</button>
               </>
             )}
-            <select aria-label="Read via" className="vdm-input w-full sm:w-44" value={readNode} onChange={(e) => setReadNode(e.target.value)} title="Node used to read the datastore">
-              <option value="">Read via: auto</option>
-              {clientNodes.map((c) => <option key={c.node} value={c.node}>Read via {c.displayName}</option>)}
-            </select>
+            <Select aria-label={tr("Read via")} className="vdm-input w-full sm:w-44" value={readNode} onChange={(e) => setReadNode(e.target.value)} title={tr("Node used to read the datastore")}>
+              <option value="">{tr("Read via: auto")}</option>
+              {clientNodes.map((c) => <option key={c.node} value={c.node}>{tr("Read via {{displayName}}", { displayName: c.displayName })}</option>)}
+            </Select>
             <div className="hidden sm:block flex-1" />
-            <input type="search" aria-label="Search" className="vdm-input w-full sm:w-44" placeholder="Search ID / comment" value={search} onChange={(e) => setSearch(e.target.value)} />
-            <select aria-label="Type" className="vdm-input w-32" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | "vm" | "ct")}>
-              <option value="all">All types</option><option value="vm">VM only</option><option value="ct">CT only</option>
-            </select>
+            <input type="search" aria-label={tr("Search")} className="vdm-input w-full sm:w-44" placeholder={tr("Search ID / comment")} value={search} onChange={(e) => setSearch(e.target.value)} />
+            <Select aria-label={tr("Type")} className="vdm-input w-full sm:w-44" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | "vm" | "ct")}>
+              <option value="all">{tr("All types")}</option><option value="vm">{tr("VM only")}</option><option value="ct">{tr("CT only")}</option>
+            </Select>
             <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer">
-              <input type="checkbox" checked={latestOnly} onChange={(e) => setLatestOnly(e.target.checked)} /> Latest per guest
+              <input type="checkbox" checked={latestOnly} onChange={(e) => setLatestOnly(e.target.checked)} /> {" "}{tr("Latest per guest")}
             </label>
           </div>
 
           {clients.data && clientNodes.length === 0 && (
-            <p className="text-sm text-vdm-warning">No online node has proxmox-backup-client: install it on at least one node to browse this datastore.</p>
+            <p className="text-sm text-vdm-warning">{tr("No online node has proxmox-backup-client: install it on at least one node to browse this datastore.")}</p>
           )}
           {snapshots.error && <SnapshotError remote={activeRemote!} error={snapshots.error as Error} onTrusted={() => snapshots.refetch()} />}
 
           <div className="vdm-card overflow-x-auto">
             <table className="vdm-table">
-              <thead><tr><th>Type</th><th>ID</th><th>Backup time</th><th>Size</th><th>Comment</th><th>Actions</th></tr></thead>
+              <thead><tr><th>{tr("Type")}</th><th>ID</th><th>{tr("Backup time")}</th><th>{tr("Size")}</th><th>{tr("Comment")}</th><th>{tr("Actions")}</th></tr></thead>
               <tbody>
                 {visible.map((s) => (
                   <tr key={s.ref}>
                     <td><span className={s.type === "vm" ? "pill-blue" : "pill-green"}>{s.type === "vm" ? "VM" : "CT"}</span></td>
                     <td className="font-mono">{s.id}</td>
-                    <td className="text-xs whitespace-nowrap">{new Date(s.time).toLocaleString()}</td>
-                    <td>{bytes(s.sizeBytes)}</td>
+                    <td className="text-xs whitespace-nowrap">{formatDateTime(s.time)}</td>
+                    <td>{formatBytes(s.sizeBytes)}</td>
                     <td className="text-xs text-vdm-textMuted">
                       {s.comment ?? ""}
-                      {s.protected && <span className="ml-2">protected</span>}
-                      {s.encrypted && <span className="ml-2 text-vdm-warning">encrypted</span>}
+                      {s.protected && <span className="ml-2">{tr("protected")}</span>}
+                      {s.encrypted && <span className="ml-2 text-vdm-warning">{tr("encrypted")}</span>}
                     </td>
                     <td>
-                      <button className="vdm-btn-primary text-xs" disabled={s.encrypted} title={s.encrypted ? "Encrypted backups are not supported yet" : undefined} onClick={() => setRestoreTarget(s)}>Restore</button>
+                      <button className="vdm-btn-secondary text-xs" disabled={s.encrypted} title={s.encrypted ? tr("Encrypted backups are not supported yet") : undefined} onClick={() => setRestoreTarget(s)}>{tr("Restore")}</button>
                     </td>
                   </tr>
                 ))}
                 {visible.length === 0 && (
-                  <tr><td colSpan={6} className="py-8 text-center text-vdm-textMuted">{snapshots.isLoading ? "Loading snapshots…" : "No snapshots found"}</td></tr>
+                  <tr><td colSpan={6} className="py-8 text-center text-vdm-textMuted">{snapshots.isLoading ? tr("Loading snapshots…") : tr("No snapshots found")}</td></tr>
                 )}
               </tbody>
             </table>
           </div>
-          {snapshots.data && <p className="text-xs text-vdm-textMuted">Read through node {snapshots.data.node}.</p>}
+          {snapshots.data && <p className="text-xs text-vdm-textMuted">{tr("Read through node {{node}}.", { node: snapshots.data.node })}</p>}
 
           <PbsJobsPanel remotes={remoteList} nodes={nodes} />
         </>
@@ -200,8 +197,8 @@ function SnapshotError({ remote, error, onTrusted }: { remote: VdmPbsRemote; err
       <div>{error.message}</div>
       {fp && (
         <div className="text-vdm-textMuted">
-          Check that this fingerprint matches the one on your PBS dashboard, then
-          <button className="vdm-btn-ghost text-xs ml-2" disabled={trust.isPending} onClick={() => trust.mutate()}>Trust this certificate</button>
+          {tr("Check that this fingerprint matches the one on your PBS dashboard before trusting it.")}
+          <button className="vdm-btn-ghost text-xs ml-2" disabled={trust.isPending} onClick={() => trust.mutate()}>{tr("Trust this certificate")}</button>
         </div>
       )}
     </div>
@@ -239,36 +236,36 @@ function RemoteModal({ remote, onClose, onSaved }: { remote: VdmPbsRemote | "new
   const error = (testConn.error ?? save.error) as Error | null;
   return (
     <Modal open onClose={onClose} maxWidth="max-w-xl">
-      <h3 className="text-base font-semibold text-vdm-text">{isNew ? "Add Proxmox Backup Server" : `Edit ${remote.name}`}<BetaBadge /></h3>
+      <h3 className="text-base font-semibold text-vdm-text">{isNew ? tr("Add Proxmox Backup Server") : tr("Edit {{name}}", { name: remote.name })}<BetaBadge /></h3>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div><label className="vdm-label">Name in VDM</label><input className="vdm-input" value={form.name} onChange={set("name")} disabled={!isNew} placeholder="pbs-main" /></div>
-        <div><label className="vdm-label">Datastore</label><input className="vdm-input" value={form.datastore} onChange={set("datastore")} placeholder="store1" /></div>
-        <div><label className="vdm-label">Server</label><input className="vdm-input" value={form.server} onChange={set("server")} placeholder="192.168.1.20 or pbs.example.com" /></div>
-        <div><label className="vdm-label">Port</label><NumberInput aria-label="Port" min={1} max={65535} value={form.port} onChange={(port) => setForm((f) => ({ ...f, port }))} /></div>
-        <div><label className="vdm-label">User or API token ID</label><input className="vdm-input" value={form.authId} onChange={set("authId")} placeholder="root@pam!virtua" /></div>
-        <div><label className="vdm-label">{isNew ? "Password / token secret" : "Secret (blank = unchanged)"}</label><input className="vdm-input" type="password" autoComplete="new-password" value={form.secret} onChange={set("secret")} /></div>
-        <div><label className="vdm-label">Namespace (optional)</label><input className="vdm-input" value={form.namespace} onChange={set("namespace")} /></div>
-        <div><label className="vdm-label">Certificate fingerprint</label><input className="vdm-input font-mono text-xs" value={form.fingerprint} onChange={set("fingerprint")} placeholder="aa:bb:… (PBS dashboard)" /></div>
+        <div><label className="vdm-label">{tr("Name in VDM")}</label><input className="vdm-input" value={form.name} onChange={set("name")} disabled={!isNew} placeholder="pbs-main" /></div>
+        <div><label className="vdm-label">{tr("Datastore")}</label><input className="vdm-input" value={form.datastore} onChange={set("datastore")} placeholder="store1" /></div>
+        <div><label className="vdm-label">{tr("Server")}</label><input className="vdm-input" value={form.server} onChange={set("server")} placeholder={tr("192.168.1.20 or pbs.example.com")} /></div>
+        <div><label className="vdm-label">{tr("Port")}</label><NumberInput aria-label={tr("Port")} min={1} max={65535} value={form.port} onChange={(port) => setForm((f) => ({ ...f, port }))} /></div>
+        <div><label className="vdm-label">{tr("User or API token ID")}</label><input className="vdm-input" value={form.authId} onChange={set("authId")} placeholder={tr("root@pam!virtua")} /></div>
+        <div><label className="vdm-label">{isNew ? tr("Password / token secret") : tr("Secret (blank = unchanged)")}</label><input className="vdm-input" type="password" autoComplete="new-password" value={form.secret} onChange={set("secret")} /></div>
+        <div><label className="vdm-label">{tr("Namespace (optional)")}</label><input className="vdm-input" value={form.namespace} onChange={set("namespace")} /></div>
+        <div><label className="vdm-label">{tr("Certificate fingerprint")}</label><input className="vdm-input font-mono text-xs" value={form.fingerprint} onChange={set("fingerprint")} placeholder={tr("aa:bb:… (shown on the PBS dashboard)")} /></div>
       </div>
-      <p className="text-xs text-vdm-textMuted">The secret is stored encrypted in VDM and sent to a node only for the operation it runs.</p>
+      <p className="text-xs text-vdm-textMuted">{tr("The secret is stored encrypted in VDM and sent to a node only for the operation it runs.")}</p>
       {test && (test.ok ? (
-        <p className="text-sm text-vdm-success">Connected via {test.node} — {test.snapshotCount} snapshot(s) found.</p>
+        <p className="text-sm text-vdm-success">{trn(test.snapshotCount ?? 0, "Connected via {{node}} — {{count}} snapshot found.", "Connected via {{node}} — {{count}} snapshots found.", { node: test.node ?? "" })}</p>
       ) : (
         <div className="text-sm text-vdm-danger space-y-1">
           <div>{test.error}</div>
           {test.fingerprint && (
             <div className="text-vdm-textMuted">
-              Check that this fingerprint matches the one on your PBS dashboard, then
-              <button className="vdm-btn-ghost text-xs ml-2" onClick={() => { setForm((f) => ({ ...f, fingerprint: test.fingerprint! })); setTest(null); }}>Trust this certificate</button>
+              {tr("Check that this fingerprint matches the one on your PBS dashboard before trusting it.")}
+              <button className="vdm-btn-ghost text-xs ml-2" onClick={() => { setForm((f) => ({ ...f, fingerprint: test.fingerprint! })); setTest(null); }}>{tr("Trust this certificate")}</button>
             </div>
           )}
         </div>
       ))}
       {error && <p className="text-sm text-vdm-danger">{error.message}</p>}
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-        <button className="vdm-btn-ghost" disabled={testConn.isPending} onClick={() => testConn.mutate()}>{testConn.isPending ? "Testing…" : "Test connection"}</button>
-        <button className="vdm-btn-primary" disabled={save.isPending || !form.name} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</button>
+        <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
+        <button className="vdm-btn-ghost" disabled={testConn.isPending} onClick={() => testConn.mutate()}>{testConn.isPending ? tr("Testing…") : tr("Test connection")}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending || !form.name} onClick={() => save.mutate()}>{save.isPending ? tr("Saving…") : tr("Save")}</button>
       </div>
     </Modal>
   );
@@ -350,75 +347,75 @@ function RestoreModal({ remote, snapshot, nodes, readNode, onClose }: {
   const data = inspect.data;
   return (
     <Modal open onClose={onClose} maxWidth="max-w-xl">
-      <h3 className="text-base font-semibold text-vdm-text">Restore {isVm ? "VM" : "CT"} {snapshot.id} from PBS<BetaBadge /></h3>
+      <h3 className="text-base font-semibold text-vdm-text">{tr("Restore {{guest}} from PBS", { guest: `${isVm ? "VM" : "CT"} ${snapshot.id}` })}<BetaBadge /></h3>
       <p className="text-xs text-vdm-textMuted font-mono break-all">{snapshot.ref}</p>
-      {started && <p className="text-sm text-vdm-success">Restore started on {node}. Follow its progress in Tasks.</p>}
-      {inspect.isLoading && <p className="text-sm text-vdm-textMuted">Reading the Proxmox configuration…</p>}
+      {started && <p className="text-sm text-vdm-success">{tr("Restore started on {{node}}. Follow its progress in Tasks.", { node })}</p>}
+      {inspect.isLoading && <p className="text-sm text-vdm-textMuted">{tr("Reading the Proxmox configuration…")}</p>}
       {inspect.error && <p className="text-sm text-vdm-danger">{(inspect.error as Error).message}</p>}
       {data && !started && (
         <>
           <div className="rounded-md border border-vdm-border p-3 text-sm text-vdm-textMuted space-y-1">
             {data.type === "vm" ? (
               <>
-                <div>{data.spec.vcpus} vCPU · {data.spec.memoryMb} MiB · {data.spec.uefi ? `UEFI${data.spec.secureBoot ? " + Secure Boot" : ""}` : "BIOS"} · {data.spec.machine}{data.spec.tpm ? ` · TPM ${data.spec.tpm}` : ""}{data.spec.ostype ? ` · ${data.spec.ostype}` : ""}</div>
-                <div>Disks: {data.spec.disks.filter((d) => d.inBackup).map((d) => `${d.key}${d.sizeBytes ? ` (${bytes(d.sizeBytes)})` : ""}`).join(", ") || "none"}</div>
+                <div>{data.spec.vcpus} vCPU · {formatMemoryMb(data.spec.memoryMb)} · {data.spec.uefi ? `UEFI${data.spec.secureBoot ? " + Secure Boot" : ""}` : "BIOS"} · {data.spec.machine}{data.spec.tpm ? ` · TPM ${data.spec.tpm}` : ""}{data.spec.ostype ? ` · ${data.spec.ostype}` : ""}</div>
+                <div>{tr("Disks")} : {data.spec.disks.filter((d) => d.inBackup).map((d) => `${d.key}${d.sizeBytes ? ` (${formatBytes(d.sizeBytes)})` : ""}`).join(", ") || tr("None")}</div>
               </>
             ) : (
-              <div>{data.spec.cores ? `${data.spec.cores} cores` : "unlimited CPU"} · {data.spec.memoryMb} MiB{data.spec.ostype ? ` · ${data.spec.ostype}` : ""}{data.spec.rootfsSizeGb ? ` · rootfs ${data.spec.rootfsSizeGb} GB` : ""}</div>
+              <div>{data.spec.cores ? trn(data.spec.cores, "{{count}} core", "{{count}} cores") : tr("unlimited CPU")} · {formatMemoryMb(data.spec.memoryMb)}{data.spec.ostype ? ` · ${data.spec.ostype}` : ""}{data.spec.rootfsSizeGb ? ` · rootfs ${data.spec.rootfsSizeGb} GB` : ""}</div>
             )}
-            <div>Network: {data.spec.nics.map((n) => `${n.key} → ${n.bridge ?? "?"}`).join(", ") || "none"}</div>
+            <div>{tr("Network")} : {data.spec.nics.map((n) => `${n.key} → ${n.bridge ?? "?"}`).join(", ") || tr("None")}</div>
           </div>
           {data.spec.warnings.length > 0 && (
             <ul className="text-xs text-vdm-warning list-disc pl-5 space-y-1">{data.spec.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="vdm-label">Target node</label>
-              <select className="vdm-input" value={node} onChange={(e) => setTargetNode(e.target.value)}>
+              <label className="vdm-label">{tr("Target node")}</label>
+              <Select className="vdm-input" value={node} onChange={(e) => setTargetNode(e.target.value)}>
                 {onlineNodes.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
-              </select>
+              </Select>
             </div>
-            <div><label className="vdm-label">Name</label><input className="vdm-input font-mono" value={name} onChange={(e) => setName(e.target.value)} /></div>
+            <div><label className="vdm-label">{tr("Name")}</label><input className="vdm-input font-mono" value={name} onChange={(e) => setName(e.target.value)} /></div>
             <div className="sm:col-span-2">
-              <label className="vdm-label">Storage pool on {node || "node"}</label>
-              <select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
-                {isVm ? <option value="">Select pool…</option> : <option value="">Default (/var/lib/lxc)</option>}
+              <label className="vdm-label">{node ? tr("Storage pool on {{node}}", { node }) : tr("Storage pool")}</label>
+              <Select className="vdm-input" value={storagePool} onChange={(e) => setStoragePool(e.target.value)}>
+                {isVm ? <option value="">{tr("Select pool…")}</option> : <option value="">{tr("Default (/var/lib/lxc)")}</option>}
                 {(pools.data ?? []).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-              </select>
+              </Select>
             </div>
           </div>
           {sourceBridges.length > 0 && (
             <div className="space-y-2">
-              <label className="vdm-label">Network bridges (backup → {node || "node"})</label>
+              <label className="vdm-label">{node ? tr("Network bridges (backup → {{node}})", { node }) : tr("Network bridges")}</label>
               {sourceBridges.map((b) => (
                 <div key={b} className="flex items-center gap-2">
                   <span className="w-24 font-mono text-sm text-vdm-text">{b}</span>
                   <span className="text-vdm-textMuted">→</span>
-                  <select className="vdm-input flex-1" value={bridgeMap[b] ?? defaultBridge} onChange={(e) => setBridgeMap((m) => ({ ...m, [b]: e.target.value }))}>
+                  <Select className="vdm-input flex-1" value={bridgeMap[b] ?? defaultBridge} onChange={(e) => setBridgeMap((m) => ({ ...m, [b]: e.target.value }))}>
                     {bridgeOptions.map((o) => <option key={o} value={o}>{o}</option>)}
-                  </select>
+                  </Select>
                 </div>
               ))}
             </div>
           )}
           <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer">
-            <input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> Start automatically at boot
+            <input type="checkbox" checked={autostart} onChange={(e) => setAutostart(e.target.checked)} /> {" "}{tr("Start automatically at boot")}
           </label>
           {data.type === "vm" && data.spec.smbiosUuid && (
             <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer">
-              <input type="checkbox" checked={keepUuid} onChange={(e) => setKeepUuid(e.target.checked)} /> Keep the original VM UUID (Windows activation, licences)
+              <input type="checkbox" checked={keepUuid} onChange={(e) => setKeepUuid(e.target.checked)} /> {" "}{tr("Keep the original VM UUID (Windows activation, licences)")}
             </label>
           )}
-          <p className="text-xs text-vdm-textMuted">The restored guest keeps its MAC address(es): don't start it while the original still runs on the same network. The target node needs proxmox-backup-client.</p>
+          <p className="text-xs text-vdm-textMuted">{tr("The restored guest keeps its MAC address(es): don't start it while the original still runs on the same network. The target node needs proxmox-backup-client.")}</p>
         </>
       )}
       {restore.error && <p className="text-sm text-vdm-danger">{(restore.error as Error).message}</p>}
       <div className="flex gap-2 justify-end">
-        {started ? <button className="vdm-btn-primary" onClick={onClose}>Close</button> : (
+        {started ? <button className="vdm-btn-primary" onClick={onClose}>{tr("Close")}</button> : (
           <>
-            <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
+            <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
             <button className="vdm-btn-primary" disabled={restore.isPending || !data || !name || !node || (isVm && !storagePool)} onClick={() => restore.mutate()}>
-              {restore.isPending ? "Starting…" : "Restore"}
+              {restore.isPending ? tr("Starting…") : tr("Restore")}
             </button>
           </>
         )}
@@ -443,27 +440,27 @@ function PbsJobsPanel({ remotes, nodes }: { remotes: VdmPbsRemote[]; nodes: VdmN
     <div className="vdm-card divide-y divide-vdm-border/50">
       <div className="flex items-center justify-between px-4 py-2.5 gap-3">
         <div>
-          <div className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Scheduled backups to PBS ({jobs.data?.length ?? 0})</div>
-          <div className="text-xs text-vdm-textMuted">Guests are backed up one at a time across the datacenter, in Proxmox VE format. Retention is applied after each backup. Times are VDM server time.</div>
+          <div className="text-xs font-semibold text-vdm-textMuted">{tr("Scheduled backups to PBS ({{count}})", { count: jobs.data?.length ?? 0 })}</div>
+          <div className="text-xs text-vdm-textMuted">{tr("Guests are backed up one at a time across the datacenter, in Proxmox VE format. Retention is applied after each backup. Times are VDM server time.")}</div>
         </div>
-        <button className="vdm-btn-ghost text-xs shrink-0" onClick={() => setEditing("new")}>New job</button>
+        <button className="vdm-btn-ghost text-xs shrink-0" onClick={() => setEditing("new")}>{tr("New job")}</button>
       </div>
       {(jobs.data ?? []).length === 0 ? (
-        <div className="px-4 py-4 text-sm text-vdm-textMuted">No scheduled PBS backup yet.</div>
+        <div className="px-4 py-4 text-sm text-vdm-textMuted">{tr("No scheduled PBS backup yet.")}</div>
       ) : (jobs.data ?? []).map((job) => (
         <div key={job.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
           <span className="font-medium min-w-32">{job.name}{!job.enabled && <span className="ml-2 text-xs text-vdm-textMuted">disabled</span>}</span>
           <span className="text-vdm-textMuted flex-1 min-w-40">{describePbsTargets(job.targets)}</span>
-          <span className="text-xs text-vdm-textMuted">{describePbsDays(job.days)} at {job.time} → {remoteName(job.remoteId)}</span>
+          <span className="text-xs text-vdm-textMuted">{tr("{{days}} at {{time}}", { days: describePbsDays(job.days), time: job.time })} → {remoteName(job.remoteId)}</span>
           <span className="text-xs text-vdm-textMuted" title={job.lastMessage ?? undefined}>
-            {job.lastRunAt ? new Date(job.lastRunAt).toLocaleString() : "never"}
-            {job.lastStatus && <span className={`ml-2 ${job.lastStatus === "ok" ? "pill-green" : job.lastStatus === "running" ? "pill-blue" : job.lastStatus === "partial" ? "pill-yellow" : "pill-red"}`}>{job.lastStatus}</span>}
+            {job.lastRunAt ? formatDateTime(job.lastRunAt) : tr("never")}
+            {job.lastStatus && <span className={`ml-2 ${job.lastStatus === "ok" ? "pill-green" : job.lastStatus === "running" ? "pill-blue" : job.lastStatus === "partial" ? "pill-yellow" : "pill-red"}`}>{JOB_STATUSES[job.lastStatus] ?? job.lastStatus}</span>}
           </span>
-          <button className="vdm-btn-ghost text-xs" disabled={job.running || runJob.isPending} onClick={() => runJob.mutate(job.id)}>Run now</button>
-          <button className="vdm-btn-ghost text-xs" onClick={() => setEditing(job)}>Edit</button>
+          <button className="vdm-btn-ghost text-xs" disabled={job.running || runJob.isPending} onClick={() => runJob.mutate(job.id)}>{tr("Run now")}</button>
+          <button className="vdm-btn-ghost text-xs" onClick={() => setEditing(job)}>{tr("Edit")}</button>
           <button className="vdm-btn-danger text-xs" onClick={async () => {
-            if (await confirm({ title: `Delete job ${job.name}?`, message: "Backups already on the PBS are kept.", confirmLabel: "Delete" })) deleteJob.mutate(job.id);
-          }}>Delete</button>
+            if (await confirm({ title: tr("Delete job {{name}}?", { name: job.name }), message: tr("Backups already on the PBS are kept."), confirmLabel: tr("Delete") })) deleteJob.mutate(job.id);
+          }}>{tr("Delete")}</button>
         </div>
       ))}
       {runJob.error && <div className="px-4 py-2 text-xs text-vdm-danger">{(runJob.error as Error).message}</div>}
@@ -482,7 +479,7 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
   job: VdmPbsJob | "new" | null; remotes: VdmPbsRemote[]; nodes: VdmNode[]; onClose: () => void; onSaved: () => void;
 }) {
   const isNew = job === "new";
-  const empty: JobForm = { name: "Nightly PBS backup", remoteId: remotes[0]?.id ?? 0, allVms: true, allCts: true, guests: [], days: "0123456", time: "02:00", keepLast: "", keepDaily: "7", keepWeekly: "4", keepMonthly: "3", enabled: true };
+  const empty: JobForm = { name: tr("Nightly PBS backup"), remoteId: remotes[0]?.id ?? 0, allVms: true, allCts: true, guests: [], days: "0123456", time: "02:00", keepLast: "", keepDaily: "7", keepWeekly: "4", keepMonthly: "3", enabled: true };
   const [form, setForm] = useState<JobForm>(empty);
   const vms = useQuery<VdmVm[]>({ queryKey: ["vdm-vms-all"], queryFn: () => api.get("/api/vdm/vms"), enabled: !!job });
   const cts = useQuery<VdmLxc[]>({ queryKey: ["vdm-lxc-all"], queryFn: () => api.get("/api/vdm/lxc"), enabled: !!job });
@@ -528,21 +525,21 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
 
   return (
     <Modal open onClose={onClose} maxWidth="max-w-2xl">
-      <h3 className="text-base font-semibold text-vdm-text">{isNew ? "New PBS backup job" : `Edit ${job.name}`}<BetaBadge /></h3>
+      <h3 className="text-base font-semibold text-vdm-text">{isNew ? tr("New PBS backup job") : tr("Edit {{name}}", { name: job.name })}<BetaBadge /></h3>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div><label className="vdm-label">Job name</label><input className="vdm-input" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} /></div>
+        <div><label className="vdm-label">{tr("Job name")}</label><input className="vdm-input" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} /></div>
         <div>
           <label className="vdm-label">PBS</label>
-          <select className="vdm-input" value={form.remoteId} onChange={(e) => setForm((f) => ({ ...f, remoteId: Number(e.target.value) }))}>
+          <Select className="vdm-input" value={form.remoteId} onChange={(e) => setForm((f) => ({ ...f, remoteId: Number(e.target.value) }))}>
             {remotes.map((r) => <option key={r.id} value={r.id}>{r.name} — {r.datastore}</option>)}
-          </select>
+          </Select>
         </div>
       </div>
       <div className="space-y-2">
-        <label className="vdm-label">Guests</label>
+        <label className="vdm-label">{tr("Guests")}</label>
         <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm text-vdm-textMuted">
-          <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allVms} onChange={(e) => setForm((f) => ({ ...f, allVms: e.target.checked }))} /> All VMs on all nodes (incl. future ones)</label>
-          <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allCts} onChange={(e) => setForm((f) => ({ ...f, allCts: e.target.checked }))} /> All containers on all nodes</label>
+          <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allVms} onChange={(e) => setForm((f) => ({ ...f, allVms: e.target.checked }))} /> {" "}{tr("All VMs on all nodes (incl. future ones)")}</label>
+          <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={form.allCts} onChange={(e) => setForm((f) => ({ ...f, allCts: e.target.checked }))} /> {" "}{tr("All containers on all nodes")}</label>
         </div>
         {pickable.length > 0 && (
           <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-md border border-vdm-border p-2 max-h-40 overflow-y-auto">
@@ -557,27 +554,27 @@ function JobModal({ job, remotes, nodes, onClose, onSaved }: {
       </div>
       <div className="flex flex-wrap items-end gap-3">
         <div>
-          <label className="vdm-label">Days</label>
+          <label className="vdm-label">{tr("Days")}</label>
           <div className="flex flex-wrap gap-1">
             {PBS_DAYS.map(([d, l]) => (
               <button key={d} type="button" onClick={() => toggleDay(d)} className={`vdm-day px-2 py-1 rounded text-xs border ${form.days.includes(d) ? "border-vdm-accent text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>{l}</button>
             ))}
           </div>
         </div>
-        <div><label className="vdm-label">Time</label><input className="vdm-input w-28" type="time" value={form.time} onChange={(e) => setForm((f) => ({ ...f, time: e.target.value }))} /></div>
-        <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer pb-2"><input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} /> Enabled</label>
+        <div><label className="vdm-label">{tr("Time")}</label><input className="vdm-input w-28" type="time" value={form.time} onChange={(e) => setForm((f) => ({ ...f, time: e.target.value }))} /></div>
+        <label className="flex items-center gap-2 text-sm text-vdm-textMuted cursor-pointer pb-2"><input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} /> {" "}{tr("Enabled")}</label>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        {keepField("keepLast", "Keep last")}
-        {keepField("keepDaily", "Keep daily")}
-        {keepField("keepWeekly", "Keep weekly")}
-        {keepField("keepMonthly", "Keep monthly")}
+        {keepField("keepLast", tr("Keep last"))}
+        {keepField("keepDaily", tr("Keep daily"))}
+        {keepField("keepWeekly", tr("Keep weekly"))}
+        {keepField("keepMonthly", tr("Keep monthly"))}
       </div>
-      <p className="text-xs text-vdm-textMuted">Retention is applied per guest on the PBS after each backup (blank = not used). A slot missed while VDM was down runs once when it is back the same day; guests on offline nodes are skipped and reported.</p>
+      <p className="text-xs text-vdm-textMuted">{tr("Retention is applied per guest on the PBS after each backup (blank = not used). A slot missed while VDM was down runs once when it is back the same day; guests on offline nodes are skipped and reported.")}</p>
       {save.error && <p className="text-sm text-vdm-danger">{(save.error as Error).message}</p>}
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onClose}>Cancel</button>
-        <button className="vdm-btn-primary" disabled={save.isPending || !form.name || !form.remoteId} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save"}</button>
+        <button className="vdm-btn-ghost" onClick={onClose}>{tr("Cancel")}</button>
+        <button className="vdm-btn-primary" disabled={save.isPending || !form.name || !form.remoteId} onClick={() => save.mutate()}>{save.isPending ? tr("Saving…") : tr("Save")}</button>
       </div>
     </Modal>
   );

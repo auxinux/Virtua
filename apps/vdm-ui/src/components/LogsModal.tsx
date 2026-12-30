@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { tr } from "@/lib/i18n";
+import { Select } from "@/components/ui/Select";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { Modal } from "@/components/ui/Dialogs";
@@ -31,21 +33,21 @@ export function LogsModal({ open, onClose, type, node, name, title }: {
   return (
     <Modal open onClose={onClose} maxWidth="max-w-3xl" className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="min-w-0 break-all text-base font-semibold text-vdm-text">Logs · {title}</h3>
+          <h3 className="min-w-0 break-all text-base font-semibold text-vdm-text">{tr("Logs · {{title}}", { title })}</h3>
           <div className="flex items-center gap-2">
-            <select aria-label="Number of lines" className="vdm-input w-36 text-xs" value={tail} onChange={(e) => setTail(parseInt(e.target.value, 10))}>
-              <option value={50}>50 lines</option>
-              <option value={200}>200 lines</option>
-              <option value={500}>500 lines</option>
-              <option value={1000}>1000 lines</option>
-            </select>
-            <button className="vdm-btn-ghost text-xs" onClick={onClose}>Close</button>
+            <Select aria-label={tr("Number of lines")} className="vdm-input w-36 text-xs" value={tail} onChange={(e) => setTail(parseInt(e.target.value, 10))}>
+              <option value={50}>{tr("{{count}} lines", { count: 50 })}</option>
+              <option value={200}>{tr("{{count}} lines", { count: 200 })}</option>
+              <option value={500}>{tr("{{count}} lines", { count: 500 })}</option>
+              <option value={1000}>{tr("{{count}} lines", { count: 1000 })}</option>
+            </Select>
+            <button className="vdm-btn-ghost text-xs" onClick={onClose}>{tr("Close")}</button>
           </div>
         </div>
         <pre className="bg-black/50 border border-vdm-border rounded-lg p-3 text-xs font-mono text-vdm-textMuted overflow-auto max-h-[60vh] whitespace-pre-wrap break-all">
-          {logsQuery.isLoading ? "Loading…" : logsQuery.isError && !text ? logsQuery.error.message : (text.trim() ? text : "No logs yet.")}
+          {logsQuery.isLoading ? tr("Loading…") : logsQuery.isError && !text ? logsQuery.error.message : (text.trim() ? text : tr("No logs yet."))}
         </pre>
-        <p className="text-xs text-vdm-textMuted/60">Auto-refresh every 4 s · {node}</p>
+        <p className="text-xs text-vdm-textMuted/60">{tr("Auto-refresh every 4 s · {{node}}", { node })}</p>
     </Modal>
   );
 }

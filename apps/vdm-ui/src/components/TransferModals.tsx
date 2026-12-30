@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { tr } from "@/lib/i18n";
+import { Select } from "@/components/ui/Select";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { Modal } from "@/components/ui/Dialogs";
@@ -49,15 +51,15 @@ function PoolSelect({ node, value, onChange }: { node: string; value: string; on
 
   return (
     <div>
-      <label className="vdm-label">Destination storage pool</label>
-      <select className="vdm-input" value={value} onChange={(e) => onChange(e.target.value)}>
+      <label className="vdm-label">{tr("Destination storage pool")}</label>
+      <Select className="vdm-input" value={value} onChange={(e) => onChange(e.target.value)}>
         {options.map((p) => (
           <option key={p.name} value={p.name}>
             {p.name}{p.type ? ` (${p.type})` : ""}
           </option>
         ))}
-      </select>
-      {poolsQuery.isLoading && <p className="text-xs text-vdm-textMuted mt-1">Loading pools…</p>}
+      </Select>
+      {poolsQuery.isLoading && <p className="text-xs text-vdm-textMuted mt-1">{tr("Loading pools…")}</p>}
       {poolsQuery.isError && <p className="text-xs text-vdm-danger mt-1">{(poolsQuery.error as Error).message}</p>}
     </div>
   );
@@ -71,19 +73,18 @@ function SubmitRow({ label, pending, error, disabled, onCancel, onSubmit }: {
     <>
       {error && <p role="alert" className="text-sm text-vdm-danger break-words">{error}</p>}
       <div className="flex gap-2 justify-end">
-        <button className="vdm-btn-ghost" onClick={onCancel}>Cancel</button>
-        <button className="vdm-btn-primary" onClick={onSubmit} disabled={disabled || pending}>{pending ? "Starting…" : label}</button>
+        <button className="vdm-btn-ghost" onClick={onCancel}>{tr("Cancel")}</button>
+        <button className="vdm-btn-primary" onClick={onSubmit} disabled={disabled || pending}>{pending ? tr("Starting…") : label}</button>
       </div>
     </>
   );
 }
 
 /** What moving a running guest means: its last writes must be in the copy. */
-function ShutdownNotice({ what }: { what: string }) {
+function ShutdownNotice() {
   return (
     <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-      If the {what} is running, it is shut down for the move (forced off if it does not react within 30 s) and started again on the target.
-      The source is deleted only once the copy on the target was checked.
+      {tr("If the machine is running, it is shut down for the move (forced off if it does not react within 30 s) and started again on the target. The source is deleted only once the copy on the target was checked.")}
     </p>
   );
 }
@@ -107,57 +108,57 @@ export function MigrateModal({ open, onClose, resourceType, resourceName, source
   const canSubmit = targetNode && (mode === "local" ? !!poolName : !!storName);
   return (
     <Modal open onClose={onClose} maxWidth="max-w-md">
-        <h3 className="text-base font-semibold text-vdm-text">Migrate {resourceType}: {resourceName}</h3>
+        <h3 className="text-base font-semibold text-vdm-text">{tr("Migrate {{resourceType}}: {{resourceName}}", { resourceType, resourceName })}</h3>
         <div>
-          <label className="vdm-label">Target Node</label>
-          <select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
-            <option value="">Select node...</option>
+          <label className="vdm-label">{tr("Target node")}</label>
+          <Select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
+            <option value="">{tr("Select node…")}</option>
             {nodes.filter((n) => n.name !== sourceNode && n.status === "online").map((n) => (
               <option key={n.name} value={n.name}>{n.displayName}</option>
             ))}
-          </select>
+          </Select>
         </div>
 
         <div>
-          <label className="vdm-label">Transfer method</label>
+          <label className="vdm-label">{tr("Transfer method")}</label>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => setMode("shared")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${mode === "shared" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Shared storage
+              {tr("Shared storage")}
             </button>
             <button type="button" onClick={() => setMode("local")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${mode === "local" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Local copy (direct)
+              {tr("Local copy (direct)")}
             </button>
           </div>
         </div>
 
         {mode === "shared" ? (
           <div>
-            <label className="vdm-label">Shared Storage (for migration data)</label>
-            <select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
-              <option value="">Select shared storage...</option>
+            <label className="vdm-label">{tr("Shared storage (for migration data)")}</label>
+            <Select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
+              <option value="">{tr("Select shared storage…")}</option>
               {storages.map((s) => <option key={s.name} value={s.name}>{s.displayName} ({s.type}: {s.source})</option>)}
-            </select>
-            {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">⚠ No shared storage configured. Use "Local copy" instead.</p>}
+            </Select>
+            {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">{tr("⚠ No shared storage configured. Use \"Local copy\" instead.")}</p>}
           </div>
         ) : (
           <div className="space-y-3">
             {targetNode && <PoolSelect node={targetNode} value={poolName} onChange={setPoolName} />}
             <p className="text-xs text-vdm-textMuted bg-vdm-accent/8 border border-vdm-accent/25 rounded px-3 py-2">
-              Copies the {resourceType} data directly to the target node's selected storage pool (streamed node-to-node, no shared storage required).
+              {tr("Copies the {{resourceType}} data directly to the target node's selected storage pool (streamed node-to-node, no shared storage required).", { resourceType })}
             </p>
           </div>
         )}
 
         <label className="flex items-center gap-2 text-sm text-vdm-text cursor-pointer">
           <input type="checkbox" checked={deleteSource} onChange={(e) => setDeleteSource(e.target.checked)} className="rounded" />
-          Delete from source after migration
+          {tr("Delete from source after migration")}
         </label>
         {deleteSource
-          ? <ShutdownNotice what={resourceType === "VM" ? "VM" : "container"} />
-          : <p className="text-xs text-vdm-textMuted">Both copies are kept, with the same name and MAC address: do not run them at the same time on one network.</p>}
-        <SubmitRow label="Start Migration" pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
+          ? <ShutdownNotice />
+          : <p className="text-xs text-vdm-textMuted">{tr("Both copies are kept, with the same name and MAC address: do not run them at the same time on one network.")}</p>}
+        <SubmitRow label={tr("Start the migration")} pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
           onSubmit={() => void submit(() => onSubmit(targetNode, mode === "shared" ? storName : undefined, mode === "local" ? poolName : undefined, deleteSource))} />
     </Modal>
   );
@@ -183,38 +184,38 @@ export function CloneModal({ open, onClose, resourceType, resourceName, sourceNo
   const canSubmit = newName.trim() && targetNode && (mode === "local" ? !!poolName : !!storName);
   return (
     <Modal open onClose={onClose} maxWidth="max-w-md">
-        <h3 className="text-base font-semibold text-vdm-text">Clone {resourceType}: {resourceName}</h3>
+        <h3 className="text-base font-semibold text-vdm-text">{tr("Clone {{resourceType}}: {{resourceName}}", { resourceType, resourceName })}</h3>
         <div>
-          <label className="vdm-label">New Name</label>
+          <label className="vdm-label">{tr("New name")}</label>
           <input className="vdm-input" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="clone-name" />
         </div>
         <div>
-          <label className="vdm-label">Target Node</label>
-          <select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
+          <label className="vdm-label">{tr("Target node")}</label>
+          <Select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
             {onlineNodes.map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
-          </select>
+          </Select>
         </div>
         <div>
-          <label className="vdm-label">Storage</label>
+          <label className="vdm-label">{tr("Storage")}</label>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => setMode("local")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${mode === "local" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Local storage
+              {tr("Local storage")}
             </button>
             <button type="button" onClick={() => setMode("shared")}
               className={`rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${mode === "shared" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted hover:border-vdm-accent/50"}`}>
-              Shared storage
+              {tr("Shared storage")}
             </button>
           </div>
         </div>
         {mode === "shared" ? (
           <div>
-            <label className="vdm-label">Shared Storage</label>
-            <select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
-              <option value="">Select shared storage...</option>
+            <label className="vdm-label">{tr("Shared storage")}</label>
+            <Select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
+              <option value="">{tr("Select shared storage…")}</option>
               {storages.map((s) => <option key={s.name} value={s.name}>{s.displayName} ({s.type})</option>)}
-            </select>
-            {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">⚠ No shared storage configured.</p>}
+            </Select>
+            {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">{tr("⚠ No shared storage configured.")}</p>}
           </div>
         ) : (
           <PoolSelect node={targetNode} value={poolName} onChange={setPoolName} />
@@ -222,10 +223,10 @@ export function CloneModal({ open, onClose, resourceType, resourceName, sourceNo
         {mode === "local" && targetNode !== sourceNode && (
           <p className="text-xs text-vdm-textMuted bg-vdm-accent/8 border border-vdm-accent/25 rounded px-3 py-2 flex gap-2 items-start">
             <Icon path={ICONS.info} className="w-3.5 h-3.5 flex-shrink-0 mt-0.5 text-vdm-accent" />
-            Cross-node clone via local storage streams the disk node-to-node; a shared storage is only needed if you prefer that path.
+            {tr("Cross-node clone via local storage streams the disk node-to-node; a shared storage is only needed if you prefer that path.")}
           </p>
         )}
-        <SubmitRow label="Clone" pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
+        <SubmitRow label={tr("Clone")} pending={pending} error={error} disabled={!canSubmit} onCancel={onClose}
           onSubmit={() => void submit(() => onSubmit(newName.trim(), targetNode, mode === "local" ? poolName : undefined, mode === "shared" ? storName : undefined))} />
     </Modal>
   );
@@ -242,16 +243,16 @@ export function BackupModal({ open, onClose, resourceName, storages, onSubmit }:
   if (!open) return null;
   return (
     <Modal open onClose={onClose} maxWidth="max-w-sm">
-        <h3 className="text-base font-semibold text-vdm-text">Backup: {resourceName}</h3>
+        <h3 className="text-base font-semibold text-vdm-text">{tr("Backup: {{resourceName}}", { resourceName })}</h3>
         <div>
-          <label className="vdm-label">Destination (Shared Storage)</label>
-          <select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
-            <option value="">Select shared storage...</option>
+          <label className="vdm-label">{tr("Destination (shared storage)")}</label>
+          <Select className="vdm-input" value={storName} onChange={(e) => setStorName(e.target.value)}>
+            <option value="">{tr("Select shared storage…")}</option>
             {storages.map((s) => <option key={s.name} value={s.name}>{s.displayName} ({s.source})</option>)}
-          </select>
-          {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">⚠ No shared storage configured.</p>}
+          </Select>
+          {storages.length === 0 && <p className="text-xs text-vdm-danger mt-1">{tr("⚠ No shared storage configured.")}</p>}
         </div>
-        <SubmitRow label="Start Backup" pending={pending} error={error} disabled={!storName} onCancel={onClose}
+        <SubmitRow label={tr("Start the backup")} pending={pending} error={error} disabled={!storName} onCancel={onClose}
           onSubmit={() => void submit(() => onSubmit(storName))} />
     </Modal>
   );
@@ -276,26 +277,26 @@ export function DockerTransferModal({ open, onClose, mode, currentName, sourceNo
   const ready = !!targetNode && !!targetName && (transferMode === "local" ? !!poolName : !!storageName);
   return (
     <Modal open onClose={onClose} maxWidth="max-w-md">
-        <h3 className="text-base font-semibold text-vdm-text">{mode === "migrate" ? "Migrate" : "Duplicate"} Docker: {currentName}</h3>
-        <div><label className="vdm-label">Target Node</label><select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
-          <option value="">Select node...</option>
+        <h3 className="text-base font-semibold text-vdm-text">{mode === "migrate" ? tr("Migrate") : tr("Duplicate")} {" "}{tr("Docker:")}{" "} {currentName}</h3>
+        <div><label className="vdm-label">{tr("Target node")}</label><Select className="vdm-input" value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
+          <option value="">{tr("Select node…")}</option>
           {nodes.filter((n) => n.name !== sourceNode && n.status === "online").map((n) => <option key={n.name} value={n.name}>{n.displayName}</option>)}
-        </select></div>
-        <div><label className="vdm-label">Target container name</label><input className="vdm-input font-mono" value={targetName} disabled={mode === "migrate"} onChange={(e) => setTargetName(e.target.value)} /></div>
-        <div><label className="vdm-label">Transfer method</label><div className="grid grid-cols-2 gap-2">
-          <button type="button" onClick={() => setTransferMode("local")} className={`rounded-lg border px-3 py-2 text-sm ${transferMode === "local" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>Local copy</button>
-          <button type="button" onClick={() => setTransferMode("shared")} className={`rounded-lg border px-3 py-2 text-sm ${transferMode === "shared" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>Shared storage</button>
+        </Select></div>
+        <div><label className="vdm-label">{tr("Target container name")}</label><input className="vdm-input font-mono" value={targetName} disabled={mode === "migrate"} onChange={(e) => setTargetName(e.target.value)} /></div>
+        <div><label className="vdm-label">{tr("Transfer method")}</label><div className="grid grid-cols-2 gap-2">
+          <button type="button" onClick={() => setTransferMode("local")} className={`rounded-lg border px-3 py-2 text-sm ${transferMode === "local" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>{tr("Local copy")}</button>
+          <button type="button" onClick={() => setTransferMode("shared")} className={`rounded-lg border px-3 py-2 text-sm ${transferMode === "shared" ? "border-vdm-accent bg-vdm-accent/10 text-vdm-accent" : "border-vdm-border text-vdm-textMuted"}`}>{tr("Shared storage")}</button>
         </div></div>
-        {transferMode === "shared" ? <div><label className="vdm-label">Shared storage</label><select className="vdm-input" value={storageName} onChange={(e) => setStorageName(e.target.value)}>
-          <option value="">Select storage...</option>{storages.map((s) => <option key={s.name} value={s.name}>{s.displayName}</option>)}
-        </select></div> : (
+        {transferMode === "shared" ? <div><label className="vdm-label">{tr("Shared storage")}</label><Select className="vdm-input" value={storageName} onChange={(e) => setStorageName(e.target.value)}>
+          <option value="">{tr("Select storage…")}</option>{storages.map((s) => <option key={s.name} value={s.name}>{s.displayName}</option>)}
+        </Select></div> : (
           targetNode && <PoolSelect node={targetNode} value={poolName} onChange={setPoolName} />
         )}
         <p className="text-xs text-vdm-warning bg-vdm-warning/10 border border-vdm-warning/30 rounded px-3 py-2">
-          The writable container layer and configuration are preserved. Containers with volumes or bind mounts are refused to prevent silent data loss.
+          {tr("The writable container layer and configuration are preserved. Containers with volumes or bind mounts are refused to prevent silent data loss.")}
         </p>
-        {mode === "migrate" && <ShutdownNotice what="container" />}
-        <SubmitRow label={mode === "migrate" ? "Start Migration" : "Start Duplication"} pending={pending} error={error} disabled={!ready} onCancel={onClose}
+        {mode === "migrate" && <ShutdownNotice />}
+        <SubmitRow label={mode === "migrate" ? tr("Start the migration") : tr("Start the copy")} pending={pending} error={error} disabled={!ready} onCancel={onClose}
           onSubmit={() => void submit(() => onSubmit({
             targetNode, targetName,
             sharedStorageName: transferMode === "shared" ? storageName : undefined,

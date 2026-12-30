@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "@/api/client";
 import { consoleWsUrl } from "./consoleWsUrl";
+import { tr } from "@/lib/i18n";
 
 /** Text terminal of a guest, relayed by the VDM. */
 export default function TextConsole({ ticketPath, onError }: { ticketPath: string; onError: (message: string | null) => void }) {
@@ -47,14 +48,14 @@ export default function TextConsole({ ticketPath, onError }: { ticketPath: strin
           // what makes the output look interleaved and unreadable.
           safeFit();
           sendResize();
-          term?.write("\x1b[32mConnected\x1b[0m\r\n");
+          term?.write(`\x1b[32m${tr("Connected")}\x1b[0m\r\n`);
         };
         ws.onmessage = (ev) => {
           const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
           try { const msg = JSON.parse(raw) as { type: string; data: string }; if (msg.type === "output") term?.write(msg.data); } catch { term?.write(raw); }
         };
-        ws.onclose = (ev) => term?.write(`\r\n\x1b[31mDisconnected${ev.reason ? ": " + ev.reason : ""}\x1b[0m\r\n`);
-        ws.onerror = () => term?.write("\r\n\x1b[31mConnection error\x1b[0m\r\n");
+        ws.onclose = (ev) => term?.write(`\r\n\x1b[31m${tr("Disconnected")}${ev.reason ? ": " + ev.reason : ""}\x1b[0m\r\n`);
+        ws.onerror = () => term?.write(`\r\n\x1b[31m${tr("Connection error")}\x1b[0m\r\n`);
         term.onData((data) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input", data })); });
         term.onResize(() => sendResize());
         // Debounced: fullscreen toggles and window drags fire this in bursts and
@@ -64,7 +65,7 @@ export default function TextConsole({ ticketPath, onError }: { ticketPath: strin
           resizeTimer = setTimeout(safeFit, 80);
         });
         ro.observe(termHost);
-      } catch (e) { if (!disposed) onErrorRef.current(e instanceof Error ? e.message : "Failed to open console"); }
+      } catch (e) { if (!disposed) onErrorRef.current(e instanceof Error ? e.message : tr("The console could not be opened")); }
     })();
     return () => {
       disposed = true;

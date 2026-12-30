@@ -231,13 +231,6 @@ export interface VdmSharedStorage {
   updatedAt: string;
 }
 
-export interface VdmStorageNodeStatus {
-  node: string;
-  nodeDisplayName: string;
-  mounted: boolean;
-  error: string | null;
-}
-
 export interface VdmStorageContentItem {
   name: string;
   type: string;
@@ -252,15 +245,52 @@ export interface VdmStorageContentItem {
   deletable?: boolean;
 }
 
+export interface VdmUsage { totalBytes: number; usedBytes: number; freeBytes: number }
+
 export interface VdmNodePool {
   name: string;
-  path?: string;
-  type?: string;
-  mountSource?: string;
+  type: string;
+  path: string;
+  /** Absent when an older node does not say. */
   mounted?: boolean;
-  capacity?: number;
-  allocation?: number;
-  available?: number;
+  /** One of the datacenter's shared storages. */
+  shared: boolean;
+  /** Null when unknown, or for an object store. */
+  usage: VdmUsage | null;
+}
+
+export interface VdmNodeStorage {
+  name: string;
+  displayName: string;
+  status: NodeStatus;
+  stale: boolean;
+  error?: string;
+  /** Space of the node's own disks, each counted once. */
+  local: VdmUsage;
+  pools: VdmNodePool[];
+}
+
+export interface VdmStorageMount {
+  node: string;
+  nodeDisplayName: string;
+  mounted: boolean;
+  state: "mounted" | "down" | "absent" | "unknown";
+  error: string | null;
+}
+
+export interface VdmSharedOverview {
+  name: string;
+  displayName: string;
+  type: StorageType;
+  source: string;
+  enabled: boolean;
+  usage: VdmUsage | null;
+  mounts: VdmStorageMount[];
+}
+
+export interface VdmStorageOverview {
+  nodes: VdmNodeStorage[];
+  shared: VdmSharedOverview[];
 }
 
 export interface VdmTask {

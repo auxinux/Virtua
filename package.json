@@ -27,6 +27,8 @@
     "test:vdm": "npm test --workspace=apps/vdm",
     "check": "npm run build && npm test",
     "test:vdm-ui": "npm test --workspace=apps/vdm-ui",
+    "build:vdm-ui": "npm run build --workspace=apps/vdm-ui",
+    "test:vdm-ui:browser": "node apps/vdm-ui/e2e/check.mjs",
     "test:api": "npm test --workspace=apps/api",
     "test:cli": "npm test --workspace=apps/cli",
     "test:ui": "npm run test:browser --workspace=apps/ui --"

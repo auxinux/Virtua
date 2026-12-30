@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { tr } from "@/lib/i18n";
 
 /**
  * Submit of a dialog: it stays open until the server accepted the request, so a
@@ -21,7 +22,7 @@ export function useSubmit(onDone: () => void) {
       await action();
       if (mounted.current) onDone();
     } catch (e) {
-      if (mounted.current) setError(e instanceof Error ? e.message : "The operation failed");
+      if (mounted.current) setError(e instanceof Error ? e.message : tr("The operation failed"));
     } finally {
       running.current = false;
       if (mounted.current) setPending(false);

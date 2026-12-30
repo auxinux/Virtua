@@ -5,7 +5,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
 import { ApiError } from "@/api/client";
 import { AppContextMenu } from "@/components/ui/AppContextMenu";
+import { lang } from "@/lib/i18n";
+import { applyTheme, getStoredTheme } from "@/lib/theme";
 import "./index.css";
+
+applyTheme(getStoredTheme());
+document.documentElement.lang = lang;
 
 const queryClient = new QueryClient({
   defaultOptions: {

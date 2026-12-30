@@ -10,8 +10,8 @@ vi.mock("@/api/client", async (original) => ({
   api: {
     get: vi.fn(async (path: string) => {
       if (path === "/api/vdm/auth/me") return { id: 1, username: "someone", role: session.role };
-      if (path.startsWith("/api/vdm/vms")) return [{ name: "vm1", node: "n1", nodeDisplayName: "Node 1", state: "stopped", vcpus: 2, memoryMb: 2048 }];
-      if (path.startsWith("/api/vdm/lxc")) return [{ name: "ct1", node: "n1", nodeDisplayName: "Node 1", state: "stopped" }];
+      if (path.startsWith("/api/vdm/vms")) return [{ name: "vm1", nodeName: "n1", nodeDisplayName: "Node 1", state: "stopped", vcpus: 2, memoryMb: 2048 }];
+      if (path.startsWith("/api/vdm/lxc")) return [{ name: "ct1", nodeName: "n1", nodeDisplayName: "Node 1", state: "stopped" }];
       if (path.startsWith("/api/vdm/docker")) return [];
       return [];
     }),
@@ -21,7 +21,7 @@ vi.mock("@/api/client", async (original) => ({
 
 vi.mock("@/components/ConsoleModal", () => ({ ConsoleModal: () => null }));
 
-import InventoryPage from "@/pages/InventoryPage";
+import MachinesPage from "@/pages/MachinesPage";
 
 function renderPage() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -29,7 +29,7 @@ function renderPage() {
     <React.StrictMode>
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/inventory"]}>
-          <InventoryPage />
+          <MachinesPage />
         </MemoryRouter>
       </QueryClientProvider>
     </React.StrictMode>,

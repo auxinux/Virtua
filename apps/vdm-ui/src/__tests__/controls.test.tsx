@@ -2,7 +2,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NumberInput } from "@/components/ui/NumberInput";
-import { NATIVE_SELECT_MAX, SearchSelect, filterOptions } from "@/components/ui/SearchSelect";
+import { SearchSelect } from "@/components/ui/SearchSelect";
 import { Modal } from "@/components/ui/Dialogs";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { useSubmit } from "@/hooks/useSubmit";
@@ -33,32 +33,34 @@ describe("NumberInput", () => {
 });
 
 describe("SearchSelect", () => {
-  const many = Array.from({ length: NATIVE_SELECT_MAX + 10 }, (_, i) => ({ value: `v${i}`, label: `distro ${i} ${i % 2 ? "arm64" : "amd64"}` }));
+  const many = Array.from({ length: 40 }, (_, i) => ({ value: `v${i}`, label: `distro ${i} ${i % 2 ? "arm64" : "amd64"}` }));
   function Field({ options }: { options: typeof many }) {
     const [value, setValue] = useState("");
     return <><SearchSelect ariaLabel="Template" options={options} value={value} onChange={setValue} placeholder="Choose…" /><output>{value}</output></>;
   }
-  it("stays a native select for a short list", () => {
+  it("has no filter field for a short list, where typing a letter goes to the entry", async () => {
     render(<Field options={many.slice(0, 5)} />);
-    expect(screen.getByLabelText("Template").tagName).toBe("SELECT");
+    fireEvent.click(screen.getByRole("combobox", { name: /Template/ }));
+    await screen.findByRole("listbox");
+    expect(screen.queryByLabelText("Filter…")).toBeNull();
+    fireEvent.keyDown(window, { key: "d" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(screen.getByText("v0", { selector: "output" })).toBeTruthy();
   });
   it("searches a long list with the keyboard, and Escape closes the list but not the dialog around it", async () => {
     const onClose = vi.fn();
     render(<Modal open onClose={onClose}><Field options={many} /></Modal>);
-    fireEvent.click(screen.getByRole("button", { name: "Template" }));
-    fireEvent.keyDown(await screen.findByRole("combobox"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("combobox", { name: /Template/ }));
+    fireEvent.keyDown(await screen.findByLabelText("Filter…"), { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Template" }));
-    const search = await screen.findByRole("combobox");
-    fireEvent.change(search, { target: { value: "arm 21" } });
+    fireEvent.click(screen.getByRole("combobox", { name: /Template/ }));
+    const search = await screen.findByLabelText("Filter…");
+    fireEvent.change(search, { target: { value: "arm64 distro 21" } });
     expect(screen.getAllByRole("option")).toHaveLength(1);
     fireEvent.keyDown(search, { key: "Enter" });
-    expect(screen.getByText("v21")).toBeTruthy();
-  });
-  it("matches the words in any order", () => {
-    expect(filterOptions(many, "arm64 distro 3").map((o) => o.value)).toEqual(["v3", "v13", "v23"]);
+    expect(screen.getByText("v21", { selector: "output" })).toBeTruthy();
   });
 });
 

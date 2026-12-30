@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import RFB from "@novnc/novnc/lib/rfb";
 import { api } from "@/api/client";
 import { consoleWsUrl } from "./consoleWsUrl";
+import { tr } from "@/lib/i18n";
 
 /** Graphical console of a VM (VNC), relayed by the VDM. */
 export default function VncConsole({ ticketPath, onError }: { ticketPath: string; onError: (message: string | null) => void }) {
@@ -20,9 +21,9 @@ export default function VncConsole({ ticketPath, onError }: { ticketPath: string
         rfb = new RFB(hostRef.current, consoleWsUrl(ticket), password ? { credentials: { password } } : {});
         // Scaled only: changing the VM's resolution cuts the last lines of a text console.
         rfb.scaleViewport = true; rfb.resizeSession = false; rfb.background = "#000";
-        rfb.addEventListener("securityfailure", (event) => { if (!disposed) onErrorRef.current(`VNC security error: ${(event as CustomEvent<{ reason?: string }>).detail?.reason ?? "authentication failed"}`); });
-        rfb.addEventListener("disconnect", (event) => { if (!disposed && !(event as CustomEvent<{ clean?: boolean }>).detail?.clean) onErrorRef.current("The graphical console connection was interrupted"); });
-      } catch (e) { if (!disposed) onErrorRef.current(e instanceof Error ? e.message : "Failed to open console"); }
+        rfb.addEventListener("securityfailure", (event) => { if (!disposed) onErrorRef.current(tr("VNC security error: {{reason}}", { reason: (event as CustomEvent<{ reason?: string }>).detail?.reason ?? tr("authentication refused") })); });
+        rfb.addEventListener("disconnect", (event) => { if (!disposed && !(event as CustomEvent<{ clean?: boolean }>).detail?.clean) onErrorRef.current(tr("The graphical console connection was interrupted")); });
+      } catch (e) { if (!disposed) onErrorRef.current(e instanceof Error ? e.message : tr("The console could not be opened")); }
     })();
     return () => { disposed = true; try { rfb?.disconnect(); } catch { /* noop */ } };
   }, [ticketPath]);

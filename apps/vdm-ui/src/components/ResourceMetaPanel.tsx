@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { tr } from "@/lib/i18n";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
@@ -14,9 +15,9 @@ const NAME_PATTERN: Record<MetaType, RegExp> = {
 };
 
 const RENAME_HINT: Record<MetaType, string> = {
-  vms: "The VM must be stopped. Snapshots, backups, ACLs and firewall rules follow the new name.",
-  lxc: "The container must be stopped. Its internal hostname is synchronized with the new name.",
-  docker: "Works even while running. The container id is unchanged, so notes and permissions are kept.",
+  vms: tr("The VM must be stopped. Snapshots, backups, ACLs and firewall rules follow the new name."),
+  lxc: tr("The container must be stopped. Its internal hostname is synchronized with the new name."),
+  docker: tr("Works even while running. The container id is unchanged, so notes and permissions are kept."),
 };
 
 /**
@@ -96,9 +97,9 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
   return (
     <div className={`vdm-card p-4 space-y-4 ${className}`}>
       <div className="flex items-center justify-between">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-vdm-textMuted">Identity &amp; Notes</h3>
+        <h3 className="text-xs font-semibold text-vdm-textMuted">{tr("Identity and notes")}</h3>
         {isAdmin && !renaming && (
-          <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setRenameDraft(realName); setRenaming(true); }}>Rename</button>
+          <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setRenameDraft(realName); setRenaming(true); }}>{tr("Rename")}</button>
         )}
       </div>
 
@@ -108,9 +109,9 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
           <input className="vdm-input" value={renameDraft} onChange={(e) => setRenameDraft(e.target.value)} placeholder={realName} autoFocus />
           <div className="flex gap-2">
             <button className="vdm-btn-primary text-xs" disabled={!renameValid || rename.isPending} onClick={() => { setError(""); rename.mutate(trimmedRename); }}>
-              {rename.isPending ? "Renaming…" : "Rename"}
+              {rename.isPending ? tr("Renaming…") : tr("Rename")}
             </button>
-            <button className="vdm-btn-ghost text-xs" onClick={() => { setRenaming(false); setError(""); }}>Cancel</button>
+            <button className="vdm-btn-ghost text-xs" onClick={() => { setRenaming(false); setError(""); }}>{tr("Cancel")}</button>
           </div>
         </div>
       )}
@@ -118,22 +119,22 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
       {/* Display name */}
       <div className="space-y-1">
         <div className="flex items-center justify-between">
-          <span className="vdm-label">Display name</span>
+          <span className="vdm-label">{tr("Display name")}</span>
           {isAdmin && !editingDisplay && (
-            <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setEditingDisplay(true); }}>Edit</button>
+            <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setEditingDisplay(true); }}>{tr("Edit")}</button>
           )}
         </div>
         {editingDisplay ? (
           <>
             <input className="vdm-input" value={displayDraft} onChange={(e) => setDisplayDraft(e.target.value)} placeholder={realName} maxLength={120} />
-            <p className="text-xs text-vdm-textMuted/70">Label shown in Virtua only — the real name stays <span className="font-mono">{realName}</span>.</p>
+            <p className="text-xs text-vdm-textMuted/70">{tr("Label shown in Virtua only — the real name stays")}{" "} <span className="font-mono">{realName}</span>.</p>
             <div className="flex gap-2 pt-1">
               <button className="vdm-btn-primary text-xs" disabled={saveDisplay.isPending} onClick={() => { setError(""); saveDisplay.mutate(displayDraft.trim()); }}>
-                {saveDisplay.isPending ? "Saving…" : "Save"}
+                {saveDisplay.isPending ? tr("Saving…") : tr("Save")}
               </button>
-              <button className="vdm-btn-ghost text-xs" onClick={() => { setEditingDisplay(false); setDisplayDraft(currentDisplay); }}>Cancel</button>
+              <button className="vdm-btn-ghost text-xs" onClick={() => { setEditingDisplay(false); setDisplayDraft(currentDisplay); }}>{tr("Cancel")}</button>
               {currentDisplay && (
-                <button className="vdm-btn-ghost text-xs" disabled={saveDisplay.isPending} onClick={() => { setDisplayDraft(""); saveDisplay.mutate(""); }}>Reset</button>
+                <button className="vdm-btn-ghost text-xs" disabled={saveDisplay.isPending} onClick={() => { setDisplayDraft(""); saveDisplay.mutate(""); }}>{tr("Reset")}</button>
               )}
             </div>
           </>
@@ -141,7 +142,7 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
           <p className="text-sm text-vdm-text">
             {currentDisplay
               ? <>{currentDisplay} <span className="font-mono text-xs text-vdm-textMuted">({realName})</span></>
-              : <span className="text-vdm-textMuted italic">None — the real name is used</span>}
+              : <span className="text-vdm-textMuted italic">{tr("None — the real name is used")}</span>}
           </p>
         )}
       </div>
@@ -149,24 +150,24 @@ export function ResourceMetaPanel({ type, node, resourceKey, realName, className
       {/* Notes */}
       <div className="space-y-1">
         <div className="flex items-center justify-between">
-          <span className="vdm-label">Notes</span>
+          <span className="vdm-label">{tr("Notes")}</span>
           {isAdmin && !editingNotes && (
-            <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setEditingNotes(true); }}>Edit</button>
+            <button className="vdm-btn-ghost text-xs" onClick={() => { setError(""); setEditingNotes(true); }}>{tr("Edit")}</button>
           )}
         </div>
         {editingNotes ? (
           <>
-            <textarea className="vdm-input min-h-[120px] resize-y" value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)} maxLength={4000} placeholder="Add notes for this machine…" />
+            <textarea className="vdm-input min-h-[120px] resize-y" value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)} maxLength={4000} placeholder={tr("Add notes for this machine…")} />
             <div className="flex gap-2 pt-1">
               <button className="vdm-btn-primary text-xs" disabled={saveNotes.isPending} onClick={() => { setError(""); saveNotes.mutate(); }}>
-                {saveNotes.isPending ? "Saving…" : "Save"}
+                {saveNotes.isPending ? tr("Saving…") : tr("Save")}
               </button>
-              <button className="vdm-btn-ghost text-xs" onClick={() => { setEditingNotes(false); setNotesDraft(notesQuery.data?.notes ?? ""); }}>Cancel</button>
+              <button className="vdm-btn-ghost text-xs" onClick={() => { setEditingNotes(false); setNotesDraft(notesQuery.data?.notes ?? ""); }}>{tr("Cancel")}</button>
             </div>
           </>
         ) : (
           <p className="whitespace-pre-wrap text-sm text-vdm-text min-h-[1.5rem]">
-            {notesQuery.data?.notes?.trim() ? notesQuery.data.notes : <span className="text-vdm-textMuted italic">No notes</span>}
+            {notesQuery.data?.notes?.trim() ? notesQuery.data.notes : <span className="text-vdm-textMuted italic">{tr("No notes")}</span>}
           </p>
         )}
       </div>

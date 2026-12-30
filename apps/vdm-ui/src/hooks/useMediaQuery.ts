@@ -14,3 +14,6 @@ export function useMediaQuery(query: string): boolean {
 
 /** Below 1024px the sidebar is a drawer. */
 export const NARROW_LAYOUT = "(max-width: 1023.98px)";
+
+/** Phone layout: below Tailwind's `sm`. */
+export const usePhone = () => useMediaQuery("(max-width: 639px)");

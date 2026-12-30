@@ -1,96 +1,154 @@
+@import "./fonts/fonts.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
-  * { box-sizing: border-box; }
-
-  body {
-    background-color: #0d1117;
-    color: #e6edf3;
-    font-family: "Inter", system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
+  /* The palette of the Virtua panel (apps/ui), in its two themes. */
+  :root {
+    color-scheme: dark;
+    --surface-950: 11 15 20;
+    --surface-900: 16 21 28;
+    --surface-800: 18 23 30;
+    --surface-700: 20 26 34;
+    --surface-600: 27 35 46;
+    --surface-500: 45 55 68;
+    --surface-400: 60 72 88;
+    --text-100: 237 242 247;
+    --text-200: 220 228 237;
+    --text-300: 180 192 205;
+    --text-400: 150 163 179;
+    --text-500: 122 136 153;
+    --accent-light: 77 163 242;
+    --success: 74 200 98;
+    --warning: 235 178 44;
+    --danger: 250 105 105;
   }
 
-  ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-track { background: #0d1117; }
-  ::-webkit-scrollbar-thumb { background: #30363d; border-radius: 3px; }
-  ::-webkit-scrollbar-thumb:hover { background: #484f58; }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --surface-950: 225 231 239;
+    --surface-900: 236 240 246;
+    --surface-800: 244 247 251;
+    --surface-700: 255 255 255;
+    --surface-600: 233 238 245;
+    --surface-500: 190 201 216;
+    --surface-400: 138 154 173;
+    --text-100: 15 23 34;
+    --text-200: 27 39 55;
+    --text-300: 50 65 85;
+    --text-400: 85 102 125;
+    --text-500: 98 114 136;
+    --accent-light: 23 98 178;
+    --success: 22 110 50;
+    --warning: 140 78 8;
+    --danger: 180 35 24;
+  }
+
+  html, body {
+    @apply h-full overflow-hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body { @apply bg-surface-800 font-sans text-text-300 antialiased; }
+
+  /* dvh: the address bar of a phone browser must not hide the bottom bar. */
+  #root { height: 100%; height: 100dvh; }
+
+  * { scrollbar-width: thin; scrollbar-color: rgb(var(--surface-500)) transparent; }
+  :root[data-theme="light"] * { scrollbar-color: rgb(var(--surface-400)) transparent; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
 }
 
 @layer components {
-  .vdm-card {
-    @apply bg-vdm-surface border border-vdm-border rounded-lg;
-  }
+  .vdm-card { @apply rounded-lg border border-surface-500 bg-surface-700; }
 
   .vdm-btn {
-    @apply inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex items-center gap-1.5 rounded border border-transparent px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-blue disabled:cursor-not-allowed disabled:opacity-50;
   }
+  .vdm-btn-primary { @apply vdm-btn border-accent-blue bg-accent-blue text-white hover:bg-accent-blue-hover; }
+  .vdm-btn-secondary { @apply vdm-btn border-surface-500 bg-surface-600 text-text-200 hover:bg-surface-500; }
+  .vdm-btn-ghost { @apply vdm-btn text-text-400 hover:bg-surface-600 hover:text-text-100; }
+  .vdm-btn-danger { @apply vdm-btn border-vdm-danger/30 text-vdm-danger hover:bg-vdm-danger/10; }
+  .vdm-btn-success { @apply vdm-btn border-vdm-success/30 text-vdm-success hover:bg-vdm-success/10; }
+  .vdm-btn-warning { @apply vdm-btn border-vdm-warning/30 text-vdm-warning hover:bg-vdm-warning/10; }
 
-  .vdm-btn-primary {
-    @apply vdm-btn bg-vdm-accent hover:bg-vdm-accentHover text-white;
-  }
-
-  .vdm-btn-ghost {
-    @apply vdm-btn text-vdm-textMuted hover:text-vdm-text hover:bg-vdm-surfaceHover;
-  }
-
-  .vdm-btn-danger {
-    @apply vdm-btn bg-vdm-danger/10 text-vdm-danger hover:bg-vdm-danger/20 border border-vdm-danger/30;
-  }
-
-  .vdm-btn-success {
-    @apply vdm-btn bg-vdm-success/10 text-vdm-success hover:bg-vdm-success/20 border border-vdm-success/30;
-  }
-
-  .vdm-btn-warning {
-    @apply vdm-btn bg-vdm-warning/10 text-vdm-warning hover:bg-vdm-warning/20 border border-vdm-warning/30;
+  .icon-btn {
+    @apply inline-flex h-10 w-10 shrink-0 items-center justify-center rounded text-text-400 transition-colors hover:bg-surface-600 hover:text-text-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-accent-blue sm:h-9 sm:w-9;
   }
 
   .vdm-input {
-    @apply w-full bg-vdm-bg border border-vdm-border rounded px-3 py-2 text-sm text-vdm-text placeholder-vdm-textMuted focus:outline-none focus:border-vdm-accent transition-colors;
+    @apply w-full rounded border border-surface-500 bg-black/20 px-3 py-2 text-sm text-text-200 placeholder-text-500 transition-colors focus:border-accent-blue focus:outline-none disabled:cursor-not-allowed disabled:opacity-60;
   }
+  :root[data-theme="light"] .vdm-input { @apply bg-surface-700; }
+  .vdm-label { @apply mb-1 block text-xs font-medium text-text-400; }
 
-  /* Dropdowns: one look everywhere, the platform's own list behind it. */
-  select.vdm-input, .vdm-select-trigger {
-    @apply appearance-none pr-9 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 hover:border-vdm-borderHover;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 0.6rem center;
-    background-size: 1.1rem;
-    text-overflow: ellipsis;
+  /* Two or three exclusive choices, side by side. */
+  .segmented { @apply flex gap-1 rounded-md bg-surface-950/60 p-1; }
+  .segmented > * {
+    @apply flex min-h-[2.25rem] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-text-400 transition-colors hover:text-text-100 sm:min-h-[1.75rem];
   }
-  select.vdm-input:focus, .vdm-select-trigger:focus, .vdm-select-trigger[aria-expanded="true"] {
-    @apply border-vdm-accent ring-2 ring-vdm-accent/30;
-  }
-  /* The open list is drawn by the browser: without colours it is white on Windows. */
-  select.vdm-input option { @apply bg-vdm-surface text-vdm-text; }
+  .segmented > .segmented-on { @apply bg-surface-600 text-text-100 shadow-sm; }
+  :root[data-theme="light"] .segmented > .segmented-on { @apply bg-surface-700; }
 
-  .vdm-option { @apply px-3 py-2 text-sm cursor-pointer break-words; }
-
-  .vdm-label {
-    @apply block text-xs font-medium text-vdm-textMuted mb-1;
+  .nav-row {
+    @apply flex min-h-[2.5rem] w-full items-center gap-2.5 rounded px-2 text-left text-sm text-text-300 transition-colors hover:bg-surface-600/70 hover:text-text-100 lg:min-h-[2rem];
   }
+  .nav-row-sub { @apply text-xs text-text-400 lg:min-h-[1.75rem]; }
+  .nav-row-active, .nav-row-active:hover { @apply bg-accent-blue/20 font-medium text-accent-blue-light; }
+
+  /* ── Drop-down lists and floating panels ── */
+  .select-trigger {
+    @apply inline-flex min-h-[2.75rem] items-center gap-2 text-left hover:border-surface-400 focus-visible:border-accent-blue focus-visible:ring-1 focus-visible:ring-accent-blue disabled:hover:border-surface-500 sm:min-h-0;
+  }
+  /* Kept for the value, the form and validation; never seen nor clicked. */
+  .native-select {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    overflow: hidden;
+    clip-path: inset(50%);
+    pointer-events: none;
+  }
+  .floating-panel { @apply rounded-lg border border-surface-500 bg-surface-700 shadow-[0_16px_40px_rgba(0,0,0,0.45)] outline-none; }
+  :root[data-theme="light"] .floating-panel { @apply shadow-[0_12px_32px_rgba(30,45,70,0.2)]; }
+  /* Above the dialogs: a list opened from one of their fields. */
+  .sheet-backdrop { @apply fixed inset-0 flex items-end bg-black/60; z-index: 1250; }
+  .sheet-panel {
+    @apply flex max-h-[80dvh] w-full flex-col rounded-t-2xl border-t border-surface-500 bg-surface-700 outline-none;
+    padding-bottom: env(safe-area-inset-bottom);
+    animation: sheet-in 0.18s ease-out;
+  }
+  .drawer-panel { animation: drawer-in 0.18s ease-out; }
+  .drawer-panel-right { animation-name: drawer-in-right; }
 
   .vdm-table {
     @apply w-full text-sm;
   }
 
   .vdm-table th {
-    @apply text-left text-xs font-semibold text-vdm-textMuted uppercase tracking-wider px-4 py-2 border-b border-vdm-border bg-vdm-bg/50;
+    @apply whitespace-nowrap border-b border-surface-500 px-4 py-2 text-left text-xs font-medium text-text-500;
   }
 
   .vdm-table td {
-    @apply px-4 py-2.5 border-b border-vdm-border/50;
+    @apply px-4 py-2.5 border-b border-surface-600;
   }
 
   .vdm-table tr:hover td {
-    @apply bg-vdm-surfaceHover;
+    @apply bg-surface-600/40;
   }
 
   .vdm-table tr:last-child td {
     @apply border-b-0;
   }
+
+  .vdm-table td[data-cell="group"] { @apply bg-surface-800/60 py-2.5 text-xs; }
+  .vdm-table tr:hover td[data-cell="group"] { @apply bg-surface-800/60; }
 
   .vdm-table button { @apply whitespace-nowrap; }
   :where(button) > svg { flex-shrink: 0; }
@@ -98,8 +156,8 @@
   /* A table wider than the screen scrolls under its buttons: they stay in reach. */
   @media (min-width: 640px) {
     .vdm-table-stack td[data-cell="actions"] { @apply sticky right-0 bg-vdm-surface; }
-    .vdm-table-stack:has(td[data-cell="actions"]) th:last-child { @apply sticky right-0 bg-vdm-bg; }
-    .vdm-table-stack tr:hover td[data-cell="actions"] { @apply bg-vdm-surfaceHover; }
+    .vdm-table-stack:has(td[data-cell="actions"]) th:last-child { @apply sticky right-0 bg-surface-700; }
+    .vdm-table-stack tr:hover td[data-cell="actions"] { background: color-mix(in srgb, rgb(var(--surface-600)) 40%, rgb(var(--surface-700))); }
   }
 
   /* Tables whose cells carry data-label become one card per row on a phone. */
@@ -114,7 +172,13 @@
     .vdm-table-stack td[data-cell="title"] { @apply justify-start text-left text-sm; }
     .vdm-table-stack td[data-cell="actions"] { @apply justify-start pt-2; }
     .vdm-table-stack td[data-cell="actions"] > div { @apply flex-wrap; }
-    .vdm-table-stack td[colspan] { @apply justify-center text-center py-6; }
+    .vdm-table-stack tr:has(> td[data-cell="group"]) { @apply border-b-0 pb-0 pt-4; }
+    .vdm-table-stack td[data-cell="group"][colspan] { @apply justify-start py-0 text-left; }
+    /* Rows with little to say: on one line, name first. */
+    .vdm-table-short tr:not(:has(> td[colspan])) { @apply flex items-center gap-2 py-2 pr-2; }
+    .vdm-table-short td[data-cell="title"] { flex: 1 1 0; }
+    .vdm-table-short td[data-cell="actions"] { @apply pt-1; }
+    .vdm-table-stack td[colspan]:not([data-cell="group"]) { @apply justify-center text-center py-6; }
   }
 
   /* The dialog scrolls inside the screen instead of overflowing it. */
@@ -153,32 +217,21 @@
   .pill-gray { @apply pill bg-vdm-textMuted/15 text-vdm-textMuted; }
   .pill-blue { @apply pill bg-vdm-accent/15 text-vdm-accentHover; }
 
-  /* Progress bar */
-  .progress-bar { @apply w-full bg-vdm-border rounded-full overflow-hidden h-1.5; }
-  .progress-fill { @apply h-full bg-vdm-accent rounded-full transition-all; }
-  .progress-fill-green { @apply h-full bg-vdm-success rounded-full transition-all; }
-  .progress-fill-warning { @apply h-full bg-vdm-warning rounded-full transition-all; }
-  .progress-fill-danger { @apply h-full bg-vdm-danger rounded-full transition-all; }
 }
 
 /* Fingers: comfortable targets, and 16px fields so that iOS does not zoom in. */
 @media (pointer: coarse) {
-  .vdm-btn-primary, .vdm-btn-ghost, .vdm-btn-danger, .vdm-btn-success, .vdm-btn-warning { min-height: 40px; justify-content: center; }
+  .vdm-btn-primary, .vdm-btn-secondary, .vdm-btn-ghost, .vdm-btn-danger, .vdm-btn-success, .vdm-btn-warning { min-height: 40px; justify-content: center; }
   .vdm-input { min-height: 44px; font-size: 16px; }
-  .vdm-menu-item, .vdm-option, .vdm-nav-item { min-height: 44px; }
-  .vdm-option { display: flex; align-items: center; }
+  .vdm-menu-item { min-height: 44px; }
   .vdm-tabs > button, .vdm-day { min-height: 44px; min-width: 44px; }
-  header button { min-height: 40px; }
   .vdm-chip, .vdm-inline-action { min-height: 40px; }
   .vdm-inline-action { padding: 8px; font-size: 13px; }
   input[type="checkbox"] { width: 20px; height: 20px; flex-shrink: 0; }
 }
 
-:where(button, a, [role="button"]):focus-visible { outline: 2px solid #388bfd; outline-offset: 2px; }
+:where(button, a, [role="button"]):focus-visible { outline: 2px solid #2384e8; outline-offset: 2px; }
 
-@keyframes vdm-drawer-in { from { transform: translateX(-100%); } }
-.vdm-drawer { animation: vdm-drawer-in 0.18s ease-out; }
-
-@media (prefers-reduced-motion: reduce) {
-  .vdm-drawer { animation: none; }
-}
+@keyframes sheet-in { from { transform: translateY(12%); opacity: 0.4; } }
+@keyframes drawer-in { from { transform: translateX(-12%); opacity: 0.4; } }
+@keyframes drawer-in-right { from { transform: translateX(8%); opacity: 0.4; } }

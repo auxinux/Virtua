@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { useConfirm } from "@/hooks/useDialog";
-import { powerActions, type GuestKind } from "@/lib/guestActions";
+import { powerActions, type GuestKind, type PowerAction } from "@/lib/guestActions";
 
 const PATHS: Record<GuestKind, string> = { vm: "vms", lxc: "lxc", docker: "docker" };
 const LISTS: Record<GuestKind, string[]> = {
@@ -9,6 +9,9 @@ const LISTS: Record<GuestKind, string[]> = {
   lxc: ["vdm-lxc", "vdm-lxc-all"],
   docker: ["vdm-docker", "vdm-docker-all"],
 };
+
+// Spelled out: Tailwind only keeps the classes it can read.
+const TONES: Record<PowerAction["tone"], string> = { success: "vdm-btn-success", warning: "vdm-btn-secondary", ghost: "vdm-btn-secondary", danger: "vdm-btn-danger" };
 
 /** Power buttons of one guest: only what its state allows, one request at a time. */
 export function PowerButtons({ kind, node, id, name, state, only, className = "" }: {
@@ -34,7 +37,7 @@ export function PowerButtons({ kind, node, id, name, state, only, className = ""
       {powerActions(kind, state, name, node).slice(0, only).map((item) => (
         <button
           key={item.action}
-          className={`vdm-btn-${item.tone} ${className}`}
+          className={`${TONES[item.tone]} ${className}`}
           disabled={run.isPending}
           onClick={async () => {
             if (item.confirm && !(await confirm({ ...item.confirm, confirmLabel: item.label, tone: item.tone === "danger" ? "danger" : "warning" }))) return;

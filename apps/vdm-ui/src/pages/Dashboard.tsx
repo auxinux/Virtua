@@ -1,184 +1,155 @@
-import { useQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { AlertTriangle, CheckCircle2, ChevronRight, Server } from "lucide-react";
 import { api } from "@/api/client";
-import type { VdmSummary, VdmTask } from "@/types/vdm";
+import { TaskLine } from "@/components/Layout/TaskPanel";
+import { MountChips } from "@/components/MountChips";
+import { NodeDot } from "@/components/ui/guest";
+import { MeterBlock, MeterRow, SpaceBar } from "@/components/ui/Meter";
+import { Empty, Loading, PageHeader, SectionTitle } from "@/components/ui/page";
+import { countUp, datacenterTotals, nodeLoad, useMachines, useStorageOverview, useSummary } from "@/hooks/useDatacenter";
+import { useVdmAuth } from "@/hooks/useVdmAuth";
+import { formatBytes, formatDateTime, percentOf } from "@/lib/format";
+import { tr, trn } from "@/lib/i18n";
+import { nodeStatusLabel } from "@/lib/labels";
+import { storageTypeLabel } from "@/lib/storage";
+import type { VdmStorageOverview, VdmSummary, VdmTask } from "@/types/vdm";
 
-function StatCard({ label, value, sub, color = "default" }: { label: string; value: string | number; sub?: string; color?: "green" | "red" | "yellow" | "blue" | "default" }) {
-  const colors = {
-    green: "border-vdm-success/30 bg-vdm-success/5",
-    red: "border-vdm-danger/30 bg-vdm-danger/5",
-    yellow: "border-vdm-warning/30 bg-vdm-warning/5",
-    blue: "border-vdm-accent/30 bg-vdm-accent/5",
-    default: "border-vdm-border",
-  };
+const FULL = 90;
+const more = (to: string, label = tr("See all")): ReactNode => <Link to={to} className="text-xs text-text-500 hover:text-accent-blue-light">{label}</Link>;
 
-  return (
-    <div className={`vdm-card ${colors[color]} p-4`}>
-      <p className="text-xs text-vdm-textMuted uppercase tracking-wider">{label}</p>
-      <p className="text-2xl font-bold text-vdm-text mt-1">{value}</p>
-      {sub && <p className="text-xs text-vdm-textMuted mt-1">{sub}</p>}
-    </div>
-  );
-}
-
-function ProgressBar({ value, max, color = "blue" }: { value: number; max: number; color?: "blue" | "green" | "warning" | "danger" }) {
-  const pct = max === 0 ? 0 : Math.min(100, Math.round(value / max * 100));
-  const cls = { blue: "progress-fill", green: "progress-fill-green", warning: "progress-fill-warning", danger: "progress-fill-danger" }[color];
-  const barColor = pct > 90 ? "danger" : pct > 70 ? "warning" : color;
-  return (
-    <div className="progress-bar">
-      <div className={`${{ blue: "progress-fill", green: "progress-fill-green", warning: "progress-fill-warning", danger: "progress-fill-danger" }[barColor]}`} style={{ width: `${pct}%` }} />
-    </div>
-  );
-}
-
-function formatBytes(bytes: number) {
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+/** What someone has to look at, and where. */
+function attention(summary: VdmSummary | undefined, storage: VdmStorageOverview | undefined, tasks: VdmTask[]): Array<{ key: string; to: string; text: string }> {
+  const found: Array<{ key: string; to: string; text: string }> = [];
+  for (const { node } of summary?.nodes ?? []) {
+    if (node.status !== "online") found.push({ key: `node:${node.name}`, to: `/nodes/${encodeURIComponent(node.name)}`, text: node.status === "offline" ? tr("{{node}} does not answer", { node: node.displayName }) : tr("{{node}} answers irregularly", { node: node.displayName }) });
+  }
+  for (const node of storage?.nodes ?? []) {
+    const full = node.stale ? [] : node.pools.filter((pool) => !pool.shared && (percentOf(pool.usage?.usedBytes, pool.usage?.totalBytes) ?? 0) >= FULL);
+    if (full.length) found.push({ key: `disk:${node.name}`, to: "/local-storage", text: tr("{{node}}: disk almost full ({{pools}})", { node: node.displayName, pools: full.map((pool) => pool.name).join(", ") }) });
+  }
+  for (const share of storage?.shared ?? []) {
+    const to = `/storage/${encodeURIComponent(share.name)}`;
+    if ((percentOf(share.usage?.usedBytes, share.usage?.totalBytes) ?? 0) >= FULL) found.push({ key: `full:${share.name}`, to, text: tr("{{name}} is almost full", { name: share.displayName }) });
+    const missing = share.enabled ? share.mounts.filter((mount) => mount.state === "down" || mount.state === "absent") : [];
+    if (missing.length) found.push({ key: `mount:${share.name}`, to, text: tr("{{name}} is not mounted on {{nodes}}", { name: share.displayName, nodes: missing.map((mount) => mount.nodeDisplayName).join(", ") }) });
+  }
+  const stuck = tasks.filter((task) => task.status === "recovery-required").length;
+  if (stuck) found.push({ key: "tasks", to: "/tasks", text: trn(stuck, "{{count}} interrupted task needs a check", "{{count}} interrupted tasks need a check") });
+  return found;
 }
 
 export default function Dashboard() {
-  const summaryQuery = useQuery<VdmSummary>({
-    queryKey: ["vdm-summary"],
-    queryFn: () => api.get("/api/vdm/summary"),
-    refetchInterval: 15_000,
-  });
-  const tasksQuery = useQuery<VdmTask[]>({
-    queryKey: ["vdm-tasks-recent"],
-    queryFn: () => api.get("/api/vdm/tasks?limit=5"),
-    refetchInterval: 5000,
-  });
+  const { isAdmin } = useVdmAuth();
+  const summaryQuery = useSummary();
+  const storageQuery = useStorageOverview();
+  const machines = useMachines();
+  const tasksQuery = useQuery<VdmTask[]>({ queryKey: ["vdm-tasks-recent"], queryFn: () => api.get("/api/vdm/tasks?limit=5"), refetchInterval: 10_000 });
 
-  if (summaryQuery.isError && !summaryQuery.data) {
+  const summary = summaryQuery.data;
+  const storage = storageQuery.data;
+  if (summaryQuery.isLoading) return <Loading />;
+  if (!summary?.nodes) {
     return (
-      <div className="vdm-card p-6 space-y-3">
-        <p className="text-sm text-vdm-danger">{summaryQuery.error.message}</p>
-        <button className="vdm-btn-ghost" onClick={() => void summaryQuery.refetch()}>Try again</button>
+      <div className="vdm-card"><Empty title={summaryQuery.error?.message ?? tr("Not available")}>
+        <button type="button" className="vdm-btn-secondary" onClick={() => void summaryQuery.refetch()}>{tr("Try again")}</button>
+      </Empty></div>
+    );
+  }
+  if (summary.nodes.length === 0) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title={tr("Dashboard")} />
+        <div className="vdm-card"><Empty icon={<Server className="h-8 w-8" />} title={tr("No nodes registered yet")}>
+          {isAdmin && <Link to="/nodes" className="vdm-btn-primary">{tr("Add your first node")}</Link>}
+        </Empty></div>
       </div>
     );
   }
-  const summary = summaryQuery.data;
-  const tasks = tasksQuery.data ?? [];
 
-  const totalNodes = summary?.nodes.length ?? 0;
-  const onlineNodes = summary?.nodes.filter((n) => n.node.status === "online").length ?? 0;
-  const totalVms = summary?.nodes.reduce((acc, n) => acc + (n.resources?.vms ?? 0), 0) ?? 0;
-  const totalLxc = summary?.nodes.reduce((acc, n) => acc + (n.resources?.lxc ?? 0), 0) ?? 0;
-  const totalDocker = summary?.nodes.reduce((acc, n) => acc + (n.resources?.docker ?? 0), 0) ?? 0;
-  const totalCores = summary?.nodes.reduce((acc, n) => acc + (n.systemInfo?.cpuCores ?? 0), 0) ?? 0;
-  const totalMemory = summary?.nodes.reduce((acc, n) => acc + (n.systemInfo?.memoryTotal ?? 0), 0) ?? 0;
+  const tasks = tasksQuery.data ?? [];
+  const totals = datacenterTotals(summary, storage);
+  const online = summary.nodes.filter((item) => item.node.status === "online").length;
+  const all = countUp(machines.rows);
+  const issues = attention(summary, storage, tasks);
+  const shares = storage?.shared ?? [];
 
   return (
-    <div className="space-y-6 max-w-7xl">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-vdm-text">Dashboard</h1>
-          <p className="text-sm text-vdm-textMuted mt-0.5">Datacenter overview</p>
-        </div>
-        {summaryQuery.isFetching && (
-          <div className="w-4 h-4 border-2 border-vdm-accent border-t-transparent rounded-full animate-spin" />
-        )}
-      </div>
+    <div className="space-y-6">
+      <PageHeader title={tr("Dashboard")} detail={[
+        tr("Nodes online: {{online}} of {{total}}", { online, total: summary.nodes.length }),
+        tr("Machines running: {{up}} of {{total}}", all),
+      ].join(" · ")} />
 
-      {/* Global stats */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <StatCard label="Nodes" value={`${onlineNodes}/${totalNodes}`} sub={`${totalNodes - onlineNodes} offline`} color={onlineNodes < totalNodes ? "red" : "green"} />
-        <StatCard label="VMs" value={totalVms} color="blue" />
-        <StatCard label="LXC" value={totalLxc} color="blue" />
-        <StatCard label="Docker" value={totalDocker} color="blue" />
-        <StatCard label="CPU Cores" value={totalCores} sub="total across nodes" />
-        <StatCard label="Memory" value={formatBytes(totalMemory)} sub="total across nodes" />
-      </div>
-
-      {/* Node cards */}
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-vdm-text">Nodes</h2>
-          <Link to="/nodes" className="text-xs text-vdm-accent hover:text-vdm-accentHover">Manage →</Link>
-        </div>
-        {summaryQuery.isLoading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {[1, 2, 3].map((i) => <div key={i} className="vdm-card p-4 h-40 animate-pulse bg-vdm-surfaceHover" />)}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-            {(summary?.nodes ?? []).map((item) => {
-              const node = item.node;
-              const info = item.systemInfo;
-              const stats = item.systemStats;
-              const memPct = stats && info?.memoryTotal ? Math.round(stats.memoryUsedBytes / info.memoryTotal * 100) : 0;
-              return (
-                <div key={node.name} className="vdm-card p-4 min-w-0">
-                  <div className="flex items-center gap-2 mb-3">
-                    <span className={`status-dot ${node.status === "online" ? "status-online" : "status-offline"}`} />
-                    <span className="min-w-0 truncate font-medium text-vdm-text text-sm">{node.displayName}</span>
-                    <span className={`pill ml-auto ${node.status === "online" ? "pill-green" : "pill-red"}`}>{node.status}</span>
-                  </div>
-                  {item.stale && (
-                    <p className="mb-2 text-xs text-vdm-warning">{item.staleSince ? `No answer — last figures from ${new Date(item.staleSince).toLocaleString()}` : "No answer from this node"}</p>
-                  )}
-                  {info && (
-                    <div className="space-y-1 text-xs text-vdm-textMuted mb-3">
-                      <p>{info.hostname} • {info.cpuCores} cores • {formatBytes(info.memoryTotal)}</p>
-                      <p className="truncate">{info.cpuModel}</p>
-                    </div>
-                  )}
-                  {stats && (
-                    <div className="space-y-2">
-                      <div className="flex justify-between text-xs text-vdm-textMuted">
-                        <span>CPU</span><span>{stats.cpuUsagePercent?.toFixed(1)}%</span>
-                      </div>
-                      <ProgressBar value={stats.cpuUsagePercent ?? 0} max={100} />
-                      <div className="flex justify-between text-xs text-vdm-textMuted">
-                        <span>Memory</span><span>{memPct}%</span>
-                      </div>
-                      <ProgressBar value={memPct} max={100} />
-                    </div>
-                  )}
-                  <div className="flex gap-3 mt-3 text-xs text-vdm-textMuted">
-                    <span>{item.resources?.vms ?? 0} VMs</span>
-                    <span>{item.resources?.lxc ?? 0} LXC</span>
-                    <span>{item.resources?.docker ?? 0} Docker</span>
-                  </div>
-                </div>
-              );
-            })}
-            {(summary?.nodes.length ?? 0) === 0 && (
-              <div className="vdm-card p-8 text-center text-vdm-textMuted col-span-full">
-                <p className="text-sm">No nodes registered yet.</p>
-                <Link to="/nodes" className="text-vdm-accent hover:underline text-sm mt-2 inline-block">Add your first node →</Link>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Recent tasks */}
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-vdm-text">Recent Tasks</h2>
-          <Link to="/tasks" className="text-xs text-vdm-accent hover:text-vdm-accentHover">All tasks →</Link>
-        </div>
-        <div className="vdm-card divide-y divide-vdm-border/50">
-          {tasks.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-vdm-textMuted text-center">No tasks yet</p>
-          ) : tasks.map((task) => (
-            <div key={task.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3">
-              <span className={`pill ${task.status === "completed" ? "pill-green" : task.status === "failed" ? "pill-red" : task.status === "running" ? "pill-blue" : "pill-gray"}`}>
-                {task.status}
-              </span>
-              <span className="text-sm text-vdm-text flex-1 min-w-0 truncate">{task.label}</span>
-              {task.status === "running" && (
-                <div className="flex items-center gap-1.5 text-xs text-vdm-textMuted">
-                  <div className="w-16 progress-bar"><div className="progress-fill" style={{ width: `${task.progress}%` }} /></div>
-                  {task.progress}%
-                </div>
-              )}
-              {task.error && <span className="text-xs text-vdm-danger truncate max-w-full sm:max-w-48" title={task.error}>{task.error}</span>}
-            </div>
+      {issues.length > 0 ? (
+        <section aria-label={tr("To look at")} className="overflow-hidden rounded-lg border border-vdm-warning/40 bg-vdm-warning/5">
+          {issues.map((issue) => (
+            <Link key={issue.key} to={issue.to} className="flex items-center gap-3 px-4 py-2.5 text-sm text-text-200 hover:bg-vdm-warning/10">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-vdm-warning" />
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{issue.text}</span>
+              <ChevronRight className="h-4 w-4 shrink-0 text-text-500" />
+            </Link>
           ))}
+        </section>
+      ) : storage && <p className="flex items-center gap-2 text-sm text-text-400"><CheckCircle2 className="h-4 w-4 text-vdm-success" />{tr("Every node answers, and every storage is mounted.")}</p>}
+
+      <section className="vdm-card grid grid-cols-1 gap-x-10 gap-y-5 p-4 sm:grid-cols-3 sm:p-5">
+        <MeterBlock label={tr("CPU")} percent={totals.cpu} detail={tr("{{count}} cores", { count: totals.cores })} />
+        <MeterBlock label={tr("Memory")} percent={percentOf(totals.memory.usedBytes, totals.memory.totalBytes)} detail={`${formatBytes(totals.memory.usedBytes)} / ${formatBytes(totals.memory.totalBytes)}`} />
+        <MeterBlock label={tr("Storage")} percent={percentOf(totals.storage.usedBytes, totals.storage.totalBytes)} detail={`${formatBytes(totals.storage.usedBytes)} / ${formatBytes(totals.storage.totalBytes)}`} />
+      </section>
+
+      <section>
+        <SectionTitle action={more("/nodes")}>{tr("Nodes")}</SectionTitle>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+          {summary.nodes.map((item) => {
+            const load = nodeLoad(item);
+            const local = storage?.nodes?.find((node) => node.name === item.node.name)?.local;
+            const { up, total } = countUp(machines.byNode.get(item.node.name));
+            return (
+              <Link key={item.node.name} to={`/nodes/${encodeURIComponent(item.node.name)}`} className="vdm-card block min-w-0 p-4 transition-colors hover:border-surface-400">
+                <div className="flex items-center gap-2.5">
+                  <NodeDot status={item.node.status} />
+                  <span className="min-w-0 flex-1 truncate font-medium text-text-100">{item.node.displayName}</span>
+                  {item.node.status === "online"
+                    ? <span className="shrink-0 text-xs tabular-nums text-text-500">{trn(total, "{{up}}/{{count}} machine", "{{up}}/{{count}} machines", { up })}</span>
+                    : <span className={item.node.status === "offline" ? "pill-red" : "pill-yellow"}>{nodeStatusLabel(item.node.status)}</span>}
+                </div>
+                <div className={`mt-4 space-y-2 ${item.stale ? "opacity-50" : ""}`}>
+                  <MeterRow label={tr("CPU")} percent={load.cpu} />
+                  <MeterRow label={tr("Memory")} percent={load.memory} />
+                  <MeterRow label={tr("Disks")} percent={percentOf(local?.usedBytes, local?.totalBytes)} />
+                </div>
+                {item.stale && <p className="mt-3 text-xs text-text-500">{item.staleSince ? tr("Last figures from {{date}}", { date: formatDateTime(item.staleSince) }) : tr("No answer from this node")}</p>}
+              </Link>
+            );
+          })}
         </div>
+      </section>
+
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <section className="min-w-0">
+          <SectionTitle action={more("/storage")}>{tr("Shared storage")}</SectionTitle>
+          <div className="vdm-card divide-y divide-surface-600">
+            {storageQuery.isLoading ? <Loading /> : shares.length === 0 ? <Empty title={storageQuery.error?.message ?? tr("No shared storage")} /> : shares.map((share) => (
+              <Link key={share.name} to={`/storage/${encodeURIComponent(share.name)}`} className="block space-y-2.5 px-4 py-3.5 hover:bg-surface-600/40">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 truncate text-sm font-medium text-text-100">{share.displayName}</span>
+                  <span className="pill-gray">{storageTypeLabel(share.type)}</span>
+                </div>
+                {share.usage && <SpaceBar usage={share.usage} label={share.displayName} />}
+                <MountChips mounts={share.mounts} />
+              </Link>
+            ))}
+          </div>
+        </section>
+        <section className="min-w-0">
+          <SectionTitle action={more("/tasks")}>{tr("Recent tasks")}</SectionTitle>
+          <div className="vdm-card divide-y divide-surface-600 overflow-hidden">
+            {tasksQuery.isLoading ? <Loading /> : tasks.length === 0 ? <Empty title={tasksQuery.error?.message ?? tr("No tasks yet")} /> : tasks.map((task) => <TaskLine key={task.id} task={task} />)}
+          </div>
+        </section>
       </div>
     </div>
   );

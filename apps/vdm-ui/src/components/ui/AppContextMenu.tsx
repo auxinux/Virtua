@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { tr } from "@/lib/i18n";
 import { useNavigate } from "react-router-dom";
 import { ContextMenu, Z_POPOVER, type ContextMenuEntry, type ContextMenuState } from "@/components/ui/ContextMenu";
 
@@ -42,7 +43,7 @@ async function writeClipboard(text: string) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
-    notify("Clipboard write was blocked by the browser");
+    notify(tr("The browser blocked the copy"));
   }
 }
 
@@ -93,7 +94,7 @@ export function AppContextMenu() {
       const readOnly = editable.readOnly || editable.disabled;
       const picked = selectedTextIn(editable);
       entries.push({
-        label: "Cut", icon: ICONS.cut, disabled: !picked || readOnly,
+        label: tr("Cut"), icon: ICONS.cut, disabled: !picked || readOnly,
         onClick: () => {
           const start = editable.selectionStart ?? 0;
           const end = editable.selectionEnd ?? 0;
@@ -101,9 +102,9 @@ export function AppContextMenu() {
           setEditableValue(editable, editable.value.slice(0, start) + editable.value.slice(end), start);
         },
       });
-      entries.push({ label: "Copy", icon: ICONS.copy, disabled: !picked, onClick: () => void writeClipboard(picked) });
+      entries.push({ label: tr("Copy"), icon: ICONS.copy, disabled: !picked, onClick: () => void writeClipboard(picked) });
       entries.push({
-        label: "Paste", icon: ICONS.paste, disabled: readOnly,
+        label: tr("Paste"), icon: ICONS.paste, disabled: readOnly,
         onClick: async () => {
           try {
             const text = await navigator.clipboard.readText();
@@ -111,29 +112,29 @@ export function AppContextMenu() {
             const end = editable.selectionEnd ?? 0;
             setEditableValue(editable, editable.value.slice(0, start) + text + editable.value.slice(end), start + text.length);
           } catch {
-            notify("Clipboard read was blocked by the browser — use Ctrl+V");
+            notify(tr("The browser blocked the paste: use Ctrl+V"));
           }
         },
       });
-      entries.push({ label: "Select all", icon: ICONS.selectAll, onClick: () => { editable.focus(); editable.select(); } });
+      entries.push({ label: tr("Select all"), icon: ICONS.selectAll, onClick: () => { editable.focus(); editable.select(); } });
     } else if (selection) {
-      entries.push({ label: "Copy", icon: ICONS.copy, onClick: () => void writeClipboard(selection) });
+      entries.push({ label: tr("Copy"), icon: ICONS.copy, onClick: () => void writeClipboard(selection) });
     }
 
     if (link) {
       const href = link.href;
       const internal = link.origin === window.location.origin;
       entries.push({
-        label: "Open link", icon: ICONS.open, divider: entries.length > 0,
+        label: tr("Open link"), icon: ICONS.open, divider: entries.length > 0,
         onClick: () => { if (internal) navigate(link.pathname + link.search + link.hash); else window.location.assign(href); },
       });
-      entries.push({ label: "Open in new tab", icon: ICONS.open, onClick: () => window.open(href, "_blank", "noopener,noreferrer") });
-      entries.push({ label: "Copy link address", icon: ICONS.copy, onClick: () => void writeClipboard(href) });
+      entries.push({ label: tr("Open in new tab"), icon: ICONS.open, onClick: () => window.open(href, "_blank", "noopener,noreferrer") });
+      entries.push({ label: tr("Copy link address"), icon: ICONS.copy, onClick: () => void writeClipboard(href) });
     }
 
-    entries.push({ label: "Back", icon: ICONS.back, divider: entries.length > 0, onClick: () => navigate(-1) });
-    entries.push({ label: "Forward", icon: ICONS.forward, onClick: () => navigate(1) });
-    entries.push({ label: "Reload", icon: ICONS.reload, onClick: () => window.location.reload() });
+    entries.push({ label: tr("Back"), icon: ICONS.back, divider: entries.length > 0, onClick: () => navigate(-1) });
+    entries.push({ label: tr("Forward"), icon: ICONS.forward, onClick: () => navigate(1) });
+    entries.push({ label: tr("Reload"), icon: ICONS.reload, onClick: () => window.location.reload() });
     return entries;
   }, [navigate]);
 
