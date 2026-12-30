@@ -95,6 +95,8 @@ describe("desktop API served by the VDM", () => {
   let inventorySweeps = 0;
   let nodeDown = false;
   let busyResource = "";
+  /** More nodes, slower or faster to answer than the first one. */
+  let moreNodes: Array<{ node: VdmNodeRow; delayMs: number; responses: Record<string, unknown> }> = [];
 
   beforeAll(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "vdm-desktop-"));
@@ -115,12 +117,17 @@ describe("desktop API served by the VDM", () => {
       app,
       db,
       getClientIp: () => "10.0.0.9",
-      enabledNodes: () => [node],
+      enabledNodes: () => [...moreNodes.map((extra) => extra.node), node],
       getEnabledNode: (name) => {
         if (name !== node.name) throw Object.assign(new Error("Node not found"), { statusCode: 404 });
         return node;
       },
-      fetchNode: async <T>(_node: VdmNodeRow, pathname: string, init?: RequestInit) => {
+      fetchNode: async <T>(target: VdmNodeRow, pathname: string, init?: RequestInit) => {
+        const extra = moreNodes.find((candidate) => candidate.node.name === target.name);
+        if (extra) {
+          await new Promise((resolve) => setTimeout(resolve, extra.delayMs));
+          return (extra.responses[pathname] ?? []) as T;
+        }
         if (failNextNodeCall) {
           const error = failNextNodeCall;
           failNextNodeCall = null;
@@ -522,6 +529,25 @@ describe("desktop API served by the VDM", () => {
     ]);
     await app.inject({ method: "GET", url: "/api/desktop/resources", headers });
     expect(inventorySweeps).toBe(1);
+  });
+
+  it("lists the machines in the same order whichever node answers first", async () => {
+    const token = (await login("admin", "correct-horse")).json().accessToken;
+    const list = async (delays: [number, number], vms: string[]) => {
+      moreNodes = ["node-c", "node-b"].map((name, index) => ({
+        node: { ...node, id: 10 + index, name },
+        delayMs: delays[index],
+        responses: { "/api/internal/vms": vms.map((vm) => ({ name: vm, state: "shut off" })), "/api/internal/lxc": [{ name: "ct", state: "stopped" }] },
+      }));
+      await new Promise((resolve) => setTimeout(resolve, 2100)); // the previous sweep expires
+      const rows = (await app.inject({ method: "GET", url: "/api/desktop/resources", headers: { authorization: `Bearer ${token}` } })).json() as Array<{ node: string; name: string }>;
+      return rows.map((row) => `${row.node}/${row.name}`);
+    };
+    try {
+      const first = await list([30, 0], ["web10", "web2"]);
+      expect(first.slice(3)).toEqual(["node-b/web2", "node-b/web10", "node-b/ct", "node-c/web2", "node-c/web10", "node-c/ct"]);
+      expect(await list([0, 30], ["web2", "web10"])).toEqual(first);
+    } finally { moreNodes = []; }
   });
 
   it("refuses to create on a node this datacenter does not manage", async () => {

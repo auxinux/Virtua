@@ -4,7 +4,7 @@ import { test, expect, type Page } from "@playwright/test";
  * Cloud mode against a fake Virtua server: in the web preview (no Tauri) the
  * client goes through the dev proxy, which these tests answer.
  */
-async function cloudDesktop(page: Page, { modern = true } = {}) {
+async function cloudDesktop(page: Page, { modern = true, resources = () => [] as unknown[] } = {}) {
   const posts: Array<{ path: string; body: unknown }> = [];
   await page.addInitScript(() => {
     window.localStorage.setItem("auxinux-virtua-desktop-mode", "cloud");
@@ -25,7 +25,7 @@ async function cloudDesktop(page: Page, { modern = true } = {}) {
         capabilities: { isAdmin: true, canCreate: { vm: true, lxc: true, docker: true } },
       });
     }
-    if (path === "/api/desktop/resources" && method === "GET") return json([]);
+    if (path === "/api/desktop/resources" && method === "GET") return json(resources());
     if (path === "/api/desktop/tasks") return json([]);
     if (path === "/api/desktop/templates") return json([]);
     if (path === "/api/desktop/resources/create-options") {
@@ -56,6 +56,30 @@ async function cloudDesktop(page: Page, { modern = true } = {}) {
   });
   return posts;
 }
+
+test("cloud: nodes and machines keep their place when the server answers in another order", async ({ page }) => {
+  const machine = (node: string, name: string, state: string) => ({
+    id: `vm:${node}:${name}`, type: "vm", name, displayName: name, node, state,
+    permissions: { canView: true, canPower: true, canConsole: true },
+  });
+  let answers = 0;
+  await cloudDesktop(page, {
+    resources: () => {
+      answers += 1;
+      const rows = [machine("virtua02", "web10", "running"), machine("virtua01", "db", "stopped"), machine("virtua02", "web2", answers % 2 ? "stopped" : "running"), machine("virtua01", "api", "running")];
+      return answers % 2 ? rows : rows.reverse();
+    },
+  });
+  await page.goto("/#/vms");
+  const names = () => page.locator("a[href*='#/resources/']").allInnerTexts();
+  const expected = ["api", "db", "web2", "web10"];
+  await expect.poll(async () => (await names()).filter((name) => expected.includes(name)).slice(0, 4)).toEqual(expected);
+  const before = await names();
+  const seen = answers;
+  await expect.poll(() => answers, { timeout: 25_000 }).toBeGreaterThan(seen + 1);
+  await page.waitForTimeout(300);
+  expect(await names()).toEqual(before);
+});
 
 test("cloud: a Virtua 0.8.11 server offers machine, period CPU, IDE, NE2000 and floppy", async ({ page }) => {
   const posts = await cloudDesktop(page);

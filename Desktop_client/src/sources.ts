@@ -21,6 +21,21 @@ function nodesFromResources(resources: VirtuaResource[]): VirtuaNode[] {
   return [...nodes.values()];
 }
 
+const kindOrder: Record<ResourceKind, number> = { vm: 0, lxc: 1, docker: 2 };
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/**
+ * By node, then kind, then name ("web2" before "web10"). Servers list machines
+ * in an order that changes: running ones first, and for a VDM the nodes as
+ * they answer. The lists on screen moved at every refresh.
+ */
+export function inFixedOrder(resources: VirtuaResource[]): VirtuaResource[] {
+  return [...resources].sort((a, b) => byName.compare(a.node, b.node)
+    || kindOrder[a.kind] - kindOrder[b.kind]
+    || byName.compare(a.displayName, b.displayName)
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
 export const localSource: InventorySource = {
   key: "local",
   local: true,
@@ -35,10 +50,11 @@ export const localSource: InventorySource = {
       if (!diagnostics.ready) throw new SetupRequiredError("");
       hostArch = diagnostics.hostArch;
     }
-    const [resources, metrics] = await Promise.all([
+    const [found, metrics] = await Promise.all([
       localVirtua.listResources(),
       localVirtua.hostMetrics().catch(() => null),
     ]);
+    const resources = inFixedOrder(found);
     return {
       user: localVirtua.getUser(),
       connection: localVirtua.getConnection(),
@@ -58,7 +74,8 @@ export function cloudSource(connectionId: string): InventorySource {
     local: false,
     async load({ signal, withTasks }) {
       const loaded = await virtuaClient.load({ signal, withTasks });
-      return { ...loaded, nodes: nodesFromResources(loaded.resources) };
+      const resources = inFixedOrder(loaded.resources);
+      return { ...loaded, resources, nodes: nodesFromResources(resources) };
     },
     knownTasks: () => virtuaClient.knownTasks(),
   };

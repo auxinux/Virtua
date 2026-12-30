@@ -313,7 +313,7 @@ export const proxmoxClient = {
       status: "connected",
       username: info.username,
     };
-    return { user, connection, resources, nodes: nextRows.filter((r) => r.type === "node").map((r) => mapNode(r, resources)), tasks: server.tasks };
+    return { user, connection, resources, nodes: nextRows.filter((r) => r.type === "node").map((r) => mapNode(r, resources)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })), tasks: server.tasks };
   },
 
   knownTasks() {

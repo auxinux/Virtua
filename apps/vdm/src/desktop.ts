@@ -132,6 +132,17 @@ export function purgeDesktopRefreshTokens(db: Database.Database, now = Date.now(
 }
 interface AuthContext { userId: number; role: Role; username: string; displayName: string | null; deviceId: string }
 
+const TYPE_ORDER: Record<DesktopResourceType, number> = { vm: 0, lxc: 1, docker: 2 };
+const byLabel = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** By node, then kind, then name ("web2" before "web10"). */
+function inFixedOrder(a: ResourceRow, b: ResourceRow): number {
+  return byLabel.compare(a.node, b.node)
+    || TYPE_ORDER[a.type] - TYPE_ORDER[b.type]
+    || byLabel.compare(a.displayName ?? a.name, b.displayName ?? b.name)
+    || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+}
+
 interface ResourceRow {
   type: DesktopResourceType;
   node: string;
@@ -492,7 +503,9 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     }));
 
     await Promise.all(enrich);
-    return out;
+    // Nodes answer in parallel and each lists its running machines first: in
+    // arrival order, the lists of the Desktop were reshuffled at every refresh.
+    return out.sort(inFixedOrder);
   }
 
   function serializeResource(ctx: AuthContext, row: ResourceRow) {
@@ -539,14 +552,17 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
     const images: Item[] = [];
     const networks: Item[] = [];
     const seen = new Set<string>();
-    const push = (list: Item[], item: Item) => {
+    const keep = (list: Item[], item: Item) => {
       const key = `${list === images ? "i" : "n"}:${item.id}`;
       if (seen.has(key)) return;
       seen.add(key);
       list.push(item);
     };
 
-    await Promise.all(nodes.map(async (node) => {
+    // Kept in the order of the nodes, not in the order they answer.
+    const found = await Promise.all(nodes.map(async (node) => {
+      const items: Array<[Item[], Item]> = [];
+      const push = (list: Item[], item: Item) => { items.push([list, item]); };
       if (type === "vm") {
         const [files, templates, bridges] = await Promise.all([
           deps.tryFetchNode<Array<{ filename?: string; name?: string; displayName?: string; type?: string }>>(node, "/api/internal/storage/isos", []),
@@ -565,7 +581,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
           push(images, { id, name: template.name ?? id, label: template.displayName ?? template.name ?? id, type: "vm", node: node.name });
         }
         for (const bridge of bridges) push(networks, { id: bridge.name, name: bridge.name, label: bridge.name, type: "bridge", node: node.name });
-        return;
+        return items;
       }
       if (type === "lxc") {
         const [templates, bridges] = await Promise.all([
@@ -584,7 +600,7 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
           });
         }
         for (const bridge of bridges) push(networks, { id: bridge.name, name: bridge.name, label: bridge.name, type: "bridge", node: node.name });
-        return;
+        return items;
       }
       const [dockerImages, dockerNetworks] = await Promise.all([
         deps.tryFetchNode<Array<{ id: string; repoTags?: string[] }>>(node, "/api/internal/docker/images", []),
@@ -601,7 +617,9 @@ export function registerVdmDesktopApi(deps: VdmDesktopDeps): void {
       for (const network of dockerNetworks) {
         push(networks, { id: network.name, name: network.name, label: network.driver ? `${network.name} (${network.driver})` : network.name, type: network.driver ?? "docker", node: node.name });
       }
+      return items;
     }));
+    for (const [list, item] of found.flat()) keep(list, item);
 
     const defaults = type === "vm"
       ? { cpu: 2, memory: 2048, disk: 20 }

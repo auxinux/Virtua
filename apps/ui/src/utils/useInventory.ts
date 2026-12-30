@@ -11,14 +11,19 @@ export function sameDockerId(a: string, b: string) {
   return a === b || a.startsWith(b.slice(0, 12)) || b.startsWith(a.slice(0, 12));
 }
 
+const byLabel = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+/** By name: the host lists running machines first, and rows moved at every start or stop. */
+const sorted = <T extends { name: string; displayName?: string }>(rows: T[]) =>
+  [...rows].sort((a, b) => byLabel.compare(a.displayName || a.name, b.displayName || b.name) || byLabel.compare(a.name, b.name));
+
 /**
  * Machine lists, shared by the sidebar, the search palette, the list pages and
  * the console: one query key per kind, so one poll whatever is on screen.
  */
 export const machineQueries = {
-  vms: { queryKey: ["vms", "list"], queryFn: () => apiGet<QemuVm[]>("/api/vms"), refetchInterval: REFRESH_MS },
-  lxc: { queryKey: ["lxc", "list"], queryFn: () => apiGet<LxcContainer[]>("/api/lxc"), refetchInterval: REFRESH_MS },
-  docker: { queryKey: ["docker", "list"], queryFn: () => apiGet<DockerContainer[]>("/api/docker/containers"), refetchInterval: REFRESH_MS },
+  vms: { queryKey: ["vms", "list"], queryFn: () => apiGet<QemuVm[]>("/api/vms").then(sorted), refetchInterval: REFRESH_MS },
+  lxc: { queryKey: ["lxc", "list"], queryFn: () => apiGet<LxcContainer[]>("/api/lxc").then(sorted), refetchInterval: REFRESH_MS },
+  docker: { queryKey: ["docker", "list"], queryFn: () => apiGet<DockerContainer[]>("/api/docker/containers").then(sorted), refetchInterval: REFRESH_MS },
 } as const;
 
 function assigned(capabilities: AuthCapabilities | undefined) {
