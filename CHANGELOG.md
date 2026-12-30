@@ -3,6 +3,25 @@
 Les notes détaillées de chaque version (FR/EN) sont aussi dans l'interface
 (page « À propos »). Ce fichier consigne en priorité les correctifs de sécurité.
 
+## 0.10.0 — 2026-12-30 — Nouvelle interface du VDM
+
+**Gravité : faible.** Le VDM ne suit pas apt : après `apt update && apt upgrade`,
+lancer `sudo vos vdm update` sur l'hôte qui le porte.
+
+### VDM
+- Interface refaite dans le style de Virtua et plus épurée : même menu groupé,
+  mêmes listes déroulantes, thèmes clair et sombre, ordinateur, portable,
+  tablette et téléphone. Toute l'interface existe en français et en anglais.
+- Pensée pour plusieurs nœuds : tableau de bord avec une carte par nœud, et vue
+  d'ensemble des stockages de tous les nœuds.
+- L'ordre des nœuds, des machines et des stockages reste fixe à chaque
+  actualisation. Il suivait l'ordre des réponses des nœuds.
+- Détail d'une VM : les totaux de disque et de réseau depuis le démarrage étaient
+  affichés comme des débits « /s ». Ils sont maintenant présentés comme des totaux.
+
+### Interface web
+- Les listes de machines gardent aussi un ordre fixe.
+
 ## 0.9.1 — 2026-12-29 — Console des VM : la dernière ligne est de nouveau visible
 
 **Gravité : faible.**

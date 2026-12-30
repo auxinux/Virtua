@@ -12,6 +12,24 @@ export default function AboutPage() {
 
   const releases: Array<{ v: string; items: string[] }> = [
     {
+      v: "0.10.0",
+      items: fr
+        ? [
+            "VDM : nouvelle interface dans le style de Virtua, plus épurée, pensée pour plusieurs nœuds. Tableau de bord par nœud et vue d'ensemble de tous les stockages.",
+            "VDM : clair ou sombre, français ou anglais, sur ordinateur, portable, tablette et téléphone.",
+            "Les nœuds et les machines gardent le même ordre à chaque actualisation.",
+            "VDM, détail d'une VM : les totaux de disque et de réseau n'étaient pas des débits ; ils sont maintenant affichés comme des totaux.",
+            "Rappel : « apt upgrade » ne met pas le VDM à jour. Lancez ensuite « sudo vos vdm update » sur l'hôte qui le porte.",
+          ]
+        : [
+            "VDM: new interface in the style of Virtua, cleaner, made for several nodes. Dashboard by node and an overview of all storages.",
+            "VDM: light or dark, French or English, on desktop, laptop, tablet and phone.",
+            "Nodes and machines keep the same order at every refresh.",
+            "VDM, VM details: the disk and network totals were shown as rates; they are now shown as totals.",
+            "Reminder: \"apt upgrade\" does not update the VDM. Run \"sudo vos vdm update\" afterwards on the host that runs it.",
+          ],
+    },
+    {
       v: "0.9.1",
       items: fr
         ? [
