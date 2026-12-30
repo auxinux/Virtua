@@ -107,7 +107,7 @@ fichier privé (0600) des données de l’application. Ne pas exécuter l’inte
 Les installations Linux peuvent nécessiter une reconnexion de session pour
 activer les groupes `docker` et `incus-admin`.
 
-Voir [BUILD_DESKTOP.md](BUILD_DESKTOP.md), [les notes 0.8.0](docs/RELEASE-0.8.0.md), [0.3.7](docs/RELEASE-0.3.7.md),
+Voir [BUILD_DESKTOP.md](BUILD_DESKTOP.md), [les notes 0.8.1](docs/RELEASE-0.8.1.md), [0.8.0](docs/RELEASE-0.8.0.md), [0.3.7](docs/RELEASE-0.3.7.md),
 [0.3.6](docs/RELEASE-0.3.6.md),
 [0.3.5](docs/RELEASE-0.3.5.md), [0.3.4](docs/RELEASE-0.3.4.md),
 [0.3.3](docs/RELEASE-0.3.3.md),
