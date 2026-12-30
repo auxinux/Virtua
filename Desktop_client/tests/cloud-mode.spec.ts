@@ -70,13 +70,14 @@ test("cloud: nodes and machines keep their place when the server answers in anot
       return answers % 2 ? rows : rows.reverse();
     },
   });
+  await page.clock.install();
   await page.goto("/#/vms");
   const names = () => page.locator("a[href*='#/resources/']").allInnerTexts();
   const expected = ["api", "db", "web2", "web10"];
   await expect.poll(async () => (await names()).filter((name) => expected.includes(name)).slice(0, 4)).toEqual(expected);
   const before = await names();
   const seen = answers;
-  await expect.poll(() => answers, { timeout: 25_000 }).toBeGreaterThan(seen + 1);
+  await expect.poll(async () => { await page.clock.runFor(10_000); return answers; }).toBeGreaterThan(seen + 2);
   await page.waitForTimeout(300);
   expect(await names()).toEqual(before);
 });
